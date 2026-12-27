@@ -1,0 +1,22 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pythagraph"
+version = "0.1.0"
+description = "2D/3D graphing calculator accelerated on the GPU"
+requires-python = ">=3.12"
+dependencies = [
+    "PySide6",
+    "wgpu",
+    "rendercanvas",
+    "numpy",
+    "scipy",
+]
+
+[project.scripts]
+pythagraph = "pythagraph.__main__:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/pythagraph"]
