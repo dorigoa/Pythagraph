@@ -136,7 +136,7 @@ class Canvas2D(QRenderWidget):
 
     def _on_pointer_down(self, event: dict) -> None:
         self._drag_last = (float(event["x"]), float(event["y"]))
-        self.setFocus(QtCore.FocusPolicy.MouseFocus)
+        self.setFocus(QtCore.Qt.FocusPolicy.MouseFocus)
 
     def _on_pointer_move(self, event: dict) -> None:
         if self._drag_last is None or 1 not in event.get("buttons", ()):
@@ -160,6 +160,7 @@ class Canvas2D(QRenderWidget):
         ratio = self._sync_size()
         minor, major, axes, labels = self._build_scene(ratio)
 
+        self._lines.begin_frame()
         enc = self._device.create_command_encoder()
         rp = enc.begin_render_pass(
             color_attachments=[

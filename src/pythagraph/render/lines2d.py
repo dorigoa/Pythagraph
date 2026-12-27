@@ -103,12 +103,20 @@ class LineRenderer:
         )
         self._layout = self._pipe.get_bind_group_layout(0)
         self._slots: list[_Slot] = []
-        self._cursor = 0
+        self._index = 0
         self._size_px: tuple[float, float] = (1.0, 1.0)
 
     def set_size(self, width_px: float, height_px: float) -> None:
         """Viewport size in physical pixels, used by the vertex shader."""
         self._size_px = (max(width_px, 1.0), max(height_px, 1.0))
+
+    def begin_frame(self) -> None:
+        """Start a new render pass: draws take buffer slots from the first.
+
+        Slots are reused across frames, never twice in the same pass, because
+        writing a buffer before submit would also change earlier draws.
+        """
+        self._index = 0
 
     def draw(
         self,
@@ -131,21 +139,22 @@ class LineRenderer:
         queue.write_buffer(slot.style_buf, 0, style_data)
         queue.write_buffer(slot.segs_buf, 0, segs.reshape(-1))
 
-        bind_group = self._device.create_bind_group(
-            layout=self._layout,
-            entries=[
-                {"binding": 0, "resource": {"buffer": slot.globals_buf}},
-                {"binding": 1, "resource": {"buffer": slot.style_buf}},
-                {"binding": 2, "resource": {"buffer": slot.segs_buf}},
-            ],
-        )
+        if slot.bind_group is None:
+            slot.bind_group = self._device.create_bind_group(
+                layout=self._layout,
+                entries=[
+                    {"binding": 0, "resource": {"buffer": slot.globals_buf}},
+                    {"binding": 1, "resource": {"buffer": slot.style_buf}},
+                    {"binding": 2, "resource": {"buffer": slot.segs_buf}},
+                ],
+            )
         render_pass.set_pipeline(self._pipe)
-        render_pass.set_bind_group(0, bind_group)
+        render_pass.set_bind_group(0, slot.bind_group)
         render_pass.draw(4, n)
 
     def _next_slot(self, seg_count: int) -> _Slot:
-        if self._cursor >= len(self._slots):
+        while len(self._slots) <= self._index:
             self._slots.append(_Slot(self._device, seg_count))
-        slot = self._slots[self._cursor]
-        self._cursor = (self._cursor + 1) % max(len(self._slots), 1)
+        slot = self._slots[self._index]
+        self._index += 1
         return slot

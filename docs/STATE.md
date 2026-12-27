@@ -21,6 +21,8 @@
 ### render/lines2d.py
 - `LineRenderer(device, target_format)`
 - `LineRenderer.set_size(width_px: float, height_px: float) -> None`
+- `LineRenderer.begin_frame() -> None` — da chiamare a inizio fotogramma:
+  azzera l'indice degli slot di buffer.
 - `LineRenderer.draw(render_pass, segs, color, width_px) -> None`
   — `segs` è `float32`, forma `(n, 2, 2)`, coordinate in pixel fisici.
 
@@ -54,10 +56,17 @@
 
 - Lo shader e le chiamate wgpu ricalcano esattamente lo schema di `PLAN-1.md`
   (verificato con `wgpu` 0.33.0, `rendercanvas` 3.1.2, PySide6).
-- `LineRenderer` tiene una rotazione di slot di buffer: ogni `draw` usa uno
-  slot diverso, così più disegni nello stesso render pass non si scrivono
-  sullo stesso buffer prima del submit; gli slot sono riusati nei frame
-  successivi e il buffer delle segmenti raddoppia quando serve.
+- `LineRenderer` usa un elenco di slot di buffer con un indice azzerato da
+  `begin_frame()` a inizio fotogramma: ogni `draw` dello stesso render pass
+  prende lo slot successivo, così nessuno scrive su un buffer già usato nel
+  fotogramma prima del submit; gli slot si riusano nei frame successivi e il
+  buffer delle segmenti raddoppia quando serve.
+- Gli enum Qt si prendono sempre da `QtCore.Qt.*` (es. `QtCore.Qt.FocusPolicy`):
+  su macOS `QtCore.FocusPolicy` non esiste.
+- Larghezze iniziali del `QSplitter` applicate una volta nello `showEvent`:
+  impostarle prima della finestra viene scalato via da Qt e il pannello resta
+  invisibile; il pulsante di richiusura ha policy verticale `Ignored` per non
+  imporre l'altezza a tutto il splitter.
 - Il passo della griglia usa le unità per **pixel logico** (sx × pixel ratio),
   la geometria va in pixel fisici: le linee restano sottili sugli schermi HiDPI.
 - Le tacche minori escludono le posizioni delle maggiori (niente sovrapposizioni).
