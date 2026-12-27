@@ -38,15 +38,18 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        self._rows: dict[int, ExpressionRow] = {}
+        self._order: list[int] = []
+        # QAbstractScrollArea::setWidget installs the scroll area as event
+        # filter on the widget: all attributes used by eventFilter must
+        # already exist before the call.
         body = QtWidgets.QWidget()
+        self._body = body
         self._rows_layout = QtWidgets.QVBoxLayout(body)
         self._rows_layout.setContentsMargins(4, 6, 8, 6)
         self._rows_layout.setSpacing(2)
         self._rows_layout.addStretch(1)
         self.setWidget(body)
-        self._body = body
-        self._rows: dict[int, ExpressionRow] = {}
-        self._order: list[int] = []
         body.setAcceptDrops(True)
         body.installEventFilter(self)
 
