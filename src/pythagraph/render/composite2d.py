@@ -23,11 +23,16 @@ struct Opacity { value: f32, pad: vec3f };
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> o: Opacity;
 
+struct VOut { @builtin(position) pos: vec4f, @location(0) uv: vec2f };
+
 @vertex
-fn vs(@builtin(vertex_index) vi: u32) -> @location(0) vec2f {
-    let x = select(-1.0, 1.0, (vi == 1u) || (vi == 2u) || (vi == 4u));
-    let y = select(-1.0, 1.0, (vi == 2u) || (vi == 4u) || (vi == 5u));
-    return vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+    let x = select(-1.0, 1.0, (vi == 1u) || (vi == 4u) || (vi == 5u));
+    let y = select(-1.0, 1.0, (vi == 2u) || (vi == 3u) || (vi == 5u));
+    var o: VOut;
+    o.pos = vec4f(x, y, 0.0, 1.0);
+    o.uv = vec2f(x * 0.5 + 0.5, 0.5 - y * 0.5);
+    return o;
 }
 
 @fragment
