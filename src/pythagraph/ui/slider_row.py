@@ -72,7 +72,7 @@ class SliderRow(QtWidgets.QWidget):
         self._speed_spin.setDecimals(1)
         self._speed_spin.setValue(1.0)
         self._speed_spin.setToolTip(strings.SLIDER_SPEED)
-        self._speed_spin.valueChanged.connect(self._speed_changed)
+        self._speed_spin.valueChanged.connect(self.speed_changed)
         top.addWidget(self._speed_spin)
         top.addStretch(1)
 
