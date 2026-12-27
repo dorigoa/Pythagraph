@@ -79,6 +79,9 @@ class _Parser:
         self.text = text
         self.pos = 0
         self.depth = 0
+        # Open "|" of absolute values currently being parsed: a pipe is an
+        # opener when no factor is pending, a closer otherwise.
+        self.pipes = 0
 
     # -- token helpers -------------------------------------------------
 
@@ -236,7 +239,10 @@ class _Parser:
             return True
         if tok.kind == NAME:
             return tok.value not in ("for", "with")
-        return tok.kind == OP and tok.value in ("(", "|")
+        if tok.kind == OP and tok.value == "|":
+            # While an abs is open, the next "|" closes it, never opens.
+            return self.pipes == 0
+        return tok.kind == OP and tok.value == "("
 
     def _expect_operand(self, op_tok: Token) -> None:
         tok = self.cur()
@@ -269,10 +275,10 @@ class _Parser:
                 return self._unary_chain()
         return self.power()
 
-    def power(self) -> Node:
+    def power(self, allow_call: bool = True) -> Node:
         self._enter()
         try:
-            base = self.postfix()
+            base = self.postfix(allow_call)
             if not self.at_op("^"):
                 return base
             op_tok = self.eat()
@@ -291,7 +297,7 @@ class _Parser:
 
     # -- postfix -------------------------------------------------------
 
-    def postfix(self) -> Node:
+    def postfix(self, allow_call: bool = True) -> Node:
         self._enter()
         try:
             node = self.primary()
@@ -331,7 +337,15 @@ class _Parser:
                             open_tok, "}", "manca una graffa di chiusura"
                         )
                         node = Restrict(node, condition, node.start, close.end)
-                elif self.at_op("("):
+                elif (
+                    self.at_op("(")
+                    and allow_call
+                    # Only call-shaped bases swallow the parenthesis; a bare
+                    # number or list next to "(" is an implicit product.
+                    and isinstance(
+                        node, (Name, Prime, Index, Member, Call, CallOrMul)
+                    )
+                ):
                     node = self.call_args(node)
                 else:
                     return node
@@ -418,7 +432,9 @@ class _Parser:
                 return self.list_bracket(tok)
             if tok.value == "|":
                 self.eat()
+                self.pipes += 1
                 inner = self.comparison()
+                self.pipes -= 1
                 self._expect_close(tok, "|", "manca una | di chiusura")
                 return Call(Name("abs", tok.start, tok.end), (inner,), tok.start, inner.end)
             if tok.value == "{":
@@ -445,7 +461,9 @@ class _Parser:
                     negated = True
                 elif self.at_op("+"):
                     self.eat()
-                exponent = self.power()
+                # In "sin^n(x)" the parenthesis after the exponent belongs to
+                # the function, so the exponent base must not call it.
+                exponent = self.power(allow_call=False)
                 if negated:
                     exponent = Unary("-", exponent, op_tok.start, exponent.end)
             return self._function_call(tok, name, exponent)

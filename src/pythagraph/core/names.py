@@ -22,17 +22,21 @@ def _trig_names() -> tuple[str, ...]:
 
 _TRIG = _trig_names()
 
-_OTHER_FUNCTIONS = (
-    "exp ln log sqrt cbrt nthroot abs sign floor ceil round mod gcd lcm "
-    "min max nCr nPr"
-).split()
+_OTHER_FUNCTIONS = tuple(
+    (
+        "exp ln log sqrt cbrt nthroot abs sign floor ceil round mod gcd lcm "
+        "min max nCr nPr"
+    ).split()
+)
 
-_LIST_FUNCTIONS = (
-    "mean median total length stdev stdevp var quantile sort unique join "
-    "shuffle random count corr"
-).split()
+_LIST_FUNCTIONS = tuple(
+    (
+        "mean median total length stdev stdevp var quantile sort unique join "
+        "shuffle random count corr"
+    ).split()
+)
 
-_POINT_FUNCTIONS = ("distance midpoint rgb hsv").split()
+_POINT_FUNCTIONS = tuple("distance midpoint rgb hsv".split())
 
 SPECIAL_FORMS: frozenset[str] = frozenset({"sum", "prod", "int"})
 
