@@ -60,8 +60,12 @@
 ### Fase 1
 - Shader e chiamate wgpu seguono lo schema di `PLAN-1.md` (`wgpu` 0.33.0,
   `rendercanvas` 3.1.2, PySide6). `LineRenderer` usa slot di buffer riusati
-  nei frame; enum Qt sempre da `QtCore.Qt.*`; larghezze `QSplitter` nello
-  `showEvent`; passo griglia in pixel logici, geometria in pixel fisici.
+  nei frame; larghezze `QSplitter` nello `showEvent`; passo griglia in pixel
+  logici, geometria in pixel fisici.
+- Enum Qt sempre da `QtCore.Qt.*`; nel canvas il click chiama
+  `setFocus(QtCore.Qt.FocusReason.MouseFocusReason)` (era `FocusPolicy.MouseFocus`,
+  inesistente: crash al primo click). Il `setFocus` però resta inerte finché il
+  canvas non ha una `setFocusPolicy`: si aggiungerà quando servirà la tastiera.
 - Etichette con `QWidget` trasparente figlio del canvas (`render/gpu.py` non
   importa Qt).
 

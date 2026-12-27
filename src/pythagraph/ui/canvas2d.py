@@ -136,7 +136,9 @@ class Canvas2D(QRenderWidget):
 
     def _on_pointer_down(self, event: dict) -> None:
         self._drag_last = (float(event["x"]), float(event["y"]))
-        self.setFocus(QtCore.Qt.FocusPolicy.MouseFocus)
+        # setFocus() takes a Qt.FocusReason; Qt.FocusPolicy is only for
+        # setFocusPolicy().
+        self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
 
     def _on_pointer_move(self, event: dict) -> None:
         if self._drag_last is None or 1 not in event.get("buttons", ()):
