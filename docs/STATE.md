@@ -82,8 +82,8 @@
 
 ## Problemi noti
 
-- Fattore di zoom e passo minimo della griglia non ancora provati a mano:
-  potrebbero servire ritocchi dopo i test dell'utente.
+- Fase 1 approvata dall'utente dopo le correzioni su macOS (enum Qt, layout,
+  buffer); zoom, griglia ed etichette provati a mano e giudicati buoni.
 - Gli eventi touch non sono gestiti (il backend Qt di rendercanvas non li
   invia).
 - Il pannello sinistro è un `QWidget` vuoto: solo la colonna di pulsante lo
