@@ -1,12 +1,16 @@
-"""Main window: collapsible empty panel on the left, 2D canvas on the right."""
+"""Main window: expression panel on the left, 2D canvas on the right."""
 
 from __future__ import annotations
 
 # PySide6 must be imported before rendercanvas.qt (imported via canvas2d).
 from PySide6 import QtCore, QtWidgets
 
+from ..core.document import Document
+from ..core.workspace import Workspace
 from . import strings
 from .canvas2d import Canvas2D
+from .controller import Controller
+from .expression_panel import ExpressionPanel
 
 _PANEL_WIDTH = 360
 _TOGGLE_WIDTH = 22
@@ -25,9 +29,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas = Canvas2D(self)
         self.canvas.setSizePolicy(expanding, expanding)
 
-        self._panel = QtWidgets.QWidget()
-        self._panel.setMinimumWidth(0)
-        self._panel.setSizePolicy(expanding, expanding)
+        self.panel = ExpressionPanel()
+
+        self._panel_container = QtWidgets.QWidget()
+        container_layout = QtWidgets.QVBoxLayout(self._panel_container)
+        container_layout.setContentsMargins(0, 0, 0, 0)
+        container_layout.setSpacing(0)
+        container_layout.addWidget(self.panel)
+        self._panel_container.setMinimumWidth(0)
+        self._panel_container.setSizePolicy(expanding, expanding)
 
         # A plain fixed-width column: the vertical policy must stay Ignored,
         # otherwise this button dictates the height of the whole splitter.
@@ -43,7 +53,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self._splitter.setSizePolicy(expanding, expanding)
-        self._splitter.addWidget(self._panel)
+        self._splitter.addWidget(self._panel_container)
         self._splitter.addWidget(self._toggle)
         self._splitter.addWidget(self.canvas)
         self._splitter.setStretchFactor(0, 0)
@@ -57,8 +67,11 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addWidget(self._splitter, 1)
         self.setCentralWidget(central)
 
+        self.controller = Controller(Document(), Workspace(), self.panel, self.canvas, self)
+
         self._sizes_applied = False
         self._make_menus()
+        self.controller.start()
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt method
         super().showEvent(event)
@@ -82,8 +95,8 @@ class MainWindow(QtWidgets.QMainWindow):
         reset_action.triggered.connect(self.canvas.reset_view)
 
     def _toggle_panel(self) -> None:
-        visible = not self._panel.isVisible()
-        self._panel.setVisible(visible)
+        visible = not self._panel_container.isVisible()
+        self._panel_container.setVisible(visible)
         self._toggle.setText("❯" if visible else "❮")
         self._toggle.setToolTip(
             strings.PANEL_TOGGLE_HIDE if visible else strings.PANEL_TOGGLE_SHOW

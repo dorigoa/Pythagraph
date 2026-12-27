@@ -1,0 +1,169 @@
+"""Scrollable vertical list of expression rows.
+
+The panel owns the widgets, the controller owns the data: ``sync_rows``
+aligns one row per document item, the methods below update one row.
+All signals carry the row id.  Dragging a handle reorders the rows and
+emits ``order_changed`` with the new list of ids.
+"""
+
+from __future__ import annotations
+
+from PySide6 import QtCore, QtWidgets
+
+from ..core.document import ExpressionItem, LineStyle, SliderSpec
+from .expression_row import DRAG_MIME, ExpressionRow, _drag_source_id
+from .slider_row import SliderRow
+
+
+class ExpressionPanel(QtWidgets.QScrollArea):
+    """The notebook lines on the left of the window."""
+
+    text_changed = QtCore.Signal(int, str)
+    line_enter = QtCore.Signal(int)
+    line_backspace_empty = QtCore.Signal(int)
+    line_delete = QtCore.Signal(int)
+    visibility_toggled = QtCore.Signal(int)
+    style_requested = QtCore.Signal(int)
+    style_applied = QtCore.Signal(int, object)  # LineStyle
+    create_slider = QtCore.Signal(int, object)  # id, name or None
+    order_changed = QtCore.Signal(list)  # list[int]
+    slider_value = QtCore.Signal(int, float)
+    slider_limits = QtCore.Signal(int)
+    slider_play = QtCore.Signal(int, bool)
+    slider_mode = QtCore.Signal(int, str)
+    slider_speed = QtCore.Signal(int, float)
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWidgetResizable(True)
+        self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        body = QtWidgets.QWidget()
+        self._rows_layout = QtWidgets.QVBoxLayout(body)
+        self._rows_layout.setContentsMargins(4, 6, 8, 6)
+        self._rows_layout.setSpacing(2)
+        self._rows_layout.addStretch(1)
+        self.setWidget(body)
+        self._body = body
+        self._rows: dict[int, ExpressionRow] = {}
+        self._order: list[int] = []
+        body.setAcceptDrops(True)
+        body.installEventFilter(self)
+
+    # -- structure -----------------------------------------------------------
+
+    def sync_rows(self, items: list[ExpressionItem]) -> None:
+        """One row per item, same order; existing rows are kept."""
+        wanted = {item.id for item in items}
+        for id in [i for i in self._order if i not in wanted]:
+            row = self._rows.pop(id)
+            self._rows_layout.removeWidget(row)
+            row.deleteLater()
+        index = 0
+        for item in items:
+            row = self._rows.get(item.id)
+            if row is None:
+                row = self._make_row(item.id)
+            self._rows[item.id] = row
+            if self._rows_layout.indexOf(row) != index:
+                self._rows_layout.insertWidget(index, row)
+            index += 1
+            row.set_text(item.text)
+            row.set_style(item.style)
+        self._order = [item.id for item in items]
+
+    def _make_row(self, id: int) -> ExpressionRow:
+        row = ExpressionRow(id)
+        row.changed.connect(lambda text, i=id: self.text_changed.emit(i, text))
+        row.enter_pressed.connect(lambda i=id: self.line_enter.emit(i))
+        row.backspace_empty_pressed.connect(lambda i=id: self.line_backspace_empty.emit(i))
+        row.delete_clicked.connect(lambda i=id: self.line_delete.emit(i))
+        row.visibility_clicked.connect(lambda i=id: self.visibility_toggled.emit(i))
+        row.style_requested.connect(lambda i=id: self.style_requested.emit(i))
+        row.style_applied.connect(lambda s, i=id: self.style_applied.emit(i, s))
+        row.create_slider_clicked.connect(lambda n, i=id: self.create_slider.emit(i, n))
+        row.drop_requested.connect(self._on_drop)
+        row.move_up_pressed.connect(lambda i=id: self._move_focus(i, -1))
+        row.move_down_pressed.connect(lambda i=id: self._move_focus(i, +1))
+        row.slider_value.connect(lambda v, i=id: self.slider_value.emit(i, v))
+        row.slider_limits.connect(lambda i=id: self.slider_limits.emit(i))
+        row.slider_play.connect(lambda p, i=id: self.slider_play.emit(i, p))
+        row.slider_mode.connect(lambda m, i=id: self.slider_mode.emit(i, m))
+        row.slider_speed.connect(lambda s, i=id: self.slider_speed.emit(i, s))
+        return row
+
+    def _on_drop(self, source: int, target: int, before: bool) -> None:
+        if source not in self._order:
+            return
+        order = [i for i in self._order if i != source]
+        pos = order.index(target) + (0 if before else 1)
+        order.insert(pos, source)
+        self._order = order
+        self.order_changed.emit(list(order))
+
+    # -- per-row updates -------------------------------------------------------
+
+    def row(self, id: int) -> ExpressionRow | None:
+        return self._rows.get(id)
+
+    def set_text(self, id: int, text: str) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.set_text(text)
+
+    def set_info(self, id: int, text: str, is_error: bool, missing: tuple[str, ...]) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.set_info(text, is_error)
+            row.set_missing(missing)
+
+    def set_style(self, id: int, style: LineStyle) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.set_style(style)
+
+    def set_slider(self, id: int, spec: SliderSpec | None, value: float | None = None) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.set_slider(spec, value)
+
+    def slider_row(self, id: int) -> SliderRow | None:
+        row = self._rows.get(id)
+        return row.slider_row() if row is not None else None
+
+    def focus_row(self, id: int) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.editor.focus_end()
+            self.ensureWidgetVisible(row)
+
+    # -- drop on empty space: append at the end -------------------------------
+
+    def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if watched is self._body and event.type() in (
+            QtCore.QEvent.Type.DragEnter,
+            QtCore.QEvent.Type.DragMove,
+        ):
+            if event.mimeData().hasFormat(DRAG_MIME):  # type: ignore[attr-defined]
+                event.acceptProposedAction()  # type: ignore[attr-defined]
+                return True
+        elif watched is self._body and event.type() == QtCore.QEvent.Type.Drop:
+            drop_event = event  # QDropEvent: mimeData is read only on drop
+            source = _drag_source_id(drop_event.mimeData())
+            if source is not None and source in self._order:
+                order = [i for i in self._order if i != source]
+                order.append(source)
+                self._order = order
+                self.order_changed.emit(list(order))
+                event.acceptProposedAction()  # type: ignore[attr-defined]
+                return True
+        return super().eventFilter(watched, event)
+
+    # -- keyboard navigation -----------------------------------------------------
+
+    def _move_focus(self, id: int, delta: int) -> None:
+        if id not in self._order:
+            return
+        index = self._order.index(id) + delta
+        if 0 <= index < len(self._order):
+            self.focus_row(self._order[index])

@@ -8,16 +8,22 @@ Redraws only on request, never in a continuous loop.
 from __future__ import annotations
 
 import math
+from typing import TYPE_CHECKING
 
 # PySide6 must be imported before rendercanvas.qt.
 from PySide6 import QtCore, QtGui, QtWidgets
+
+if TYPE_CHECKING:
+    import wgpu
+    from wgpu.gpu import GPUEncoder, GPURenderPassEncoder
 
 import numpy as np
 from rendercanvas.qt import QRenderWidget
 
 from ..render import grid2d
+from ..render.composite2d import Composite2D
 from ..render.gpu import get_adapter, get_device
-from ..render.lines2d import LineRenderer
+from ..render.lines2d import CurveSpec, LineRenderer
 from ..render.view2d import View2D
 
 CLEAR_COLOR = (1.0, 1.0, 1.0, 1.0)
@@ -81,7 +87,11 @@ class _LabelOverlay(QtWidgets.QWidget):
 
 
 class Canvas2D(QRenderWidget):
-    """The cartesian plane: grid, axes and labels, drawn with wgpu."""
+    """The cartesian plane: grid, axes, labels and curves, drawn with wgpu."""
+
+    # Emitted after the view actually changed (pan, zoom, resize): the
+    # controller resamples every visible curve and calls ``set_curves``.
+    view_changed = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent, update_mode="ondemand")
@@ -92,11 +102,13 @@ class Canvas2D(QRenderWidget):
         self._fmt = self.ctx.get_preferred_format(adapter).removesuffix("-srgb")
         self.ctx.configure(device=self._device, format=self._fmt)
         self._lines = LineRenderer(self._device, self._fmt)
+        self._composite = Composite2D(self._device, self._fmt)
 
         width_px, height_px = self.get_physical_size()
         self.view = View2D(width_px, height_px)
         self._overlay = _LabelOverlay(self)
 
+        self._curves: list[CurveSpec] = []
         self._drag_last: tuple[float, float] | None = None
 
         self.add_event_handler(self._on_wheel, "wheel")
@@ -107,10 +119,16 @@ class Canvas2D(QRenderWidget):
         self.add_event_handler(self._on_resize, "resize")
         self.request_draw(self.draw)
 
-    # -- public API used by the window -------------------------------------
+    # -- public API used by the window and the controller ---------------------
 
     def reset_view(self) -> None:
         self.view.reset()
+        self.view_changed.emit()
+        self.request_draw()
+
+    def set_curves(self, specs: list[CurveSpec]) -> None:
+        """Curve batches in world coordinates; redraws immediately."""
+        self._curves = specs
         self.request_draw()
 
     # -- event handlers ------------------------------------------------------
@@ -132,6 +150,7 @@ class Canvas2D(QRenderWidget):
             axis = "both"
         ratio = self.get_pixel_ratio()
         self.view.zoom_at(event["x"] * ratio, event["y"] * ratio, factor, axis=axis)
+        self.view_changed.emit()
         self.request_draw()
 
     def _on_pointer_down(self, event: dict) -> None:
@@ -147,6 +166,7 @@ class Canvas2D(QRenderWidget):
         x, y = float(event["x"]), float(event["y"])
         self.view.pan((x - self._drag_last[0]) * ratio, (y - self._drag_last[1]) * ratio)
         self._drag_last = (x, y)
+        self.view_changed.emit()
         self.request_draw()
 
     def _on_pointer_up(self, event: dict) -> None:
@@ -154,6 +174,7 @@ class Canvas2D(QRenderWidget):
 
     def _on_double_click(self, event: dict) -> None:
         self.view.reset()
+        self.view_changed.emit()
         self.request_draw()
 
     # -- drawing -------------------------------------------------------------
@@ -161,26 +182,92 @@ class Canvas2D(QRenderWidget):
     def draw(self) -> None:
         ratio = self._sync_size()
         minor, major, axes, labels = self._build_scene(ratio)
+        w_px, h_px = self.view.width_px, self.view.height_px
 
         self._lines.begin_frame()
+        self._composite.begin_frame()
+        self._composite.ensure_size(w_px, h_px)
         enc = self._device.create_command_encoder()
+
+        # Render passes cannot nest: the canvas target is opened again with
+        # load "load" between the grid pass and every offscreen pass.
+        texture = self.ctx.get_current_texture()
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
-                    "view": self.ctx.get_current_texture().create_view(),
+                    "view": texture.create_view(),
                     "load_op": "clear",
                     "store_op": "store",
                     "clear_value": CLEAR_COLOR,
                 }
             ]
         )
-        self._lines.set_size(self.view.width_px, self.view.height_px)
+        self._lines.set_size(w_px, h_px)
         self._lines.draw(rp, minor, MINOR_COLOR, MINOR_WIDTH_PX)
         self._lines.draw(rp, major, MAJOR_COLOR, MAJOR_WIDTH_PX)
         self._lines.draw(rp, axes, AXIS_COLOR, AXIS_WIDTH_PX)
         rp.end()
+
+        for spec in self._curves:
+            prepared = self._prepare_curve(spec, w_px, h_px)
+            if prepared is None:
+                continue
+            segs32, arc32 = prepared
+            self._draw_curve(enc, texture, spec, segs32, arc32)
         self._device.queue.submit([enc.finish()])
         self._overlay.set_labels(labels)
+
+    def _prepare_curve(
+        self, spec: CurveSpec, w_px: int, h_px: int
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Pixel segments in float64, culling beyond one screen, then float32."""
+        if spec.segs.size == 0:
+            return None
+        px = self.view.world_to_px(spec.segs)  # (n, 2, 2) float64
+        culled = _cull(px, spec.groups, w_px, h_px)
+        if culled is None:
+            return None
+        segs, groups = culled
+        arc = _arc_lengths(segs, groups)
+        return (
+            np.ascontiguousarray(segs, np.float32),
+            np.ascontiguousarray(arc, np.float32),
+        )
+
+    def _draw_curve(
+        self,
+        enc: wgpu.GPUCommandEncoder,
+        texture: wgpu.GPUTexture,
+        spec: CurveSpec,
+        segs32: np.ndarray,
+        arc32: np.ndarray,
+    ) -> None:
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": texture.create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            ]
+        )
+        if spec.opacity >= 1.0:
+            self._lines.draw(
+                rp, segs32, (*spec.color, 1.0), spec.width_px, arc32,
+                spec.dash_on, spec.dash_off,
+            )
+            rp.end()
+            return
+        # Opaque into the offscreen texture, then the whole texture at the
+        # requested opacity: joints between segments stay flat.
+        op = self._composite.begin_pass(enc)
+        self._lines.draw(
+            op, segs32, (*spec.color, 1.0), spec.width_px, arc32,
+            spec.dash_on, spec.dash_off,
+        )
+        op.end()
+        self._composite.blit(rp, spec.opacity)
+        rp.end()
 
     def _sync_size(self) -> float:
         """Keep view and overlay in step with the widget; return pixel ratio."""
@@ -188,6 +275,7 @@ class Canvas2D(QRenderWidget):
         width_px, height_px = self.get_physical_size()
         if (width_px, height_px) != (self.view.width_px, self.view.height_px):
             self.view.resize(width_px, height_px)
+            self.view_changed.emit()
         logical_w, logical_h = self.get_logical_size()
         self._overlay.setGeometry(0, 0, int(logical_w), int(logical_h))
         self._overlay.raise_()
@@ -303,3 +391,43 @@ def _minor_ticks(lo: float, hi: float, step: float, divisions: int) -> np.ndarra
         k = np.rint(values / minor_step).astype(np.int64)
         values = values[k % divisions != 0]
     return values
+
+
+def _cull(
+    px_segs: np.ndarray, groups: np.ndarray, width_px: int, height_px: int
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Drop pixel segments lying more than one full screen outside the view.
+
+    Returns ``(segs, groups)`` or ``None`` when nothing survives.
+    """
+    if px_segs.size == 0:
+        return None
+    xmin = np.minimum(px_segs[:, 0, 0], px_segs[:, 1, 0])
+    xmax = np.maximum(px_segs[:, 0, 0], px_segs[:, 1, 0])
+    ymin = np.minimum(px_segs[:, 0, 1], px_segs[:, 1, 1])
+    ymax = np.maximum(px_segs[:, 0, 1], px_segs[:, 1, 1])
+    keep = (
+        (xmax >= -float(width_px))
+        & (xmin <= 2.0 * width_px)
+        & (ymax >= -float(height_px))
+        & (ymin <= 2.0 * height_px)
+    )
+    if not keep.any():
+        return None
+    if not keep.all():
+        return px_segs[keep], groups[keep]
+    return px_segs, groups
+
+
+def _arc_lengths(px_segs: np.ndarray, groups: np.ndarray) -> np.ndarray:
+    """Per-segment ``(start, end)`` arc length in px, reset on each polyline.
+
+    ``groups`` must be sorted (contiguous runs): true for segments coming
+    out of sampling and preserved by culling.
+    """
+    seglen = np.linalg.norm(px_segs[:, 1] - px_segs[:, 0], axis=1)
+    cum = np.cumsum(seglen) - seglen  # global start offset of each segment
+    new_group = np.r_[True, groups[1:] != groups[:-1]]
+    group_no = np.cumsum(new_group) - 1  # 0-based index of each run
+    starts = cum - cum[np.nonzero(new_group)[0]][group_no]
+    return np.stack([starts, starts + seglen], axis=1)

@@ -274,6 +274,24 @@ class Workspace:
             self._static[id] = out
         return out
 
+    def plot_value(self, id: int, samples: Mapping[str, np.ndarray]) -> Value:
+        """Sampled value for plotting; a function definition evaluates its body."""
+        info = self._info.get(id)
+        if info is None:
+            raise MathError(f"riga inesistente: {id}")
+        if info.error is not None:
+            raise info.error
+        params = self._params.get(id, ())
+        if not params:
+            return self.value(id, samples)
+        if len(params) != 1 or params[0] not in samples:
+            raise MathError("parametro della curva mancante")
+        node = self._value_node.get(id)
+        if node is None or isinstance(node, Empty):
+            raise MathError("questa riga non ha un valore da calcolare")
+        env = Env(samples, globals=self._globals(samples))
+        return evaluate(node, env)
+
     def _globals(self, samples: Mapping[str, np.ndarray]) -> Mapping[str, Value]:
         return _Globals(self, samples)
 

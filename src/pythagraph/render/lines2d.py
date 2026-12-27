@@ -3,10 +3,14 @@
 One pipeline; buffers are reused across frames. Inside a single render pass
 every call uses its own set of buffers: writing the same buffer twice before
 submit would also change the earlier draw.
+
+Each segment carries its cumulative arc length in pixels (``arc``, reset at
+the start of every polyline): the fragment shader uses it to cut dashes.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -17,14 +21,16 @@ if TYPE_CHECKING:
 
 WGSL = """
 struct Globals { size_px: vec2f, pad: vec2f };
-struct Style { color: vec4f, width_px: f32, p0: f32, p1: f32, p2: f32 };
+struct Style { color: vec4f, width_px: f32, dash_on: f32, dash_off: f32, pad: f32 };
 @group(0) @binding(0) var<uniform> g: Globals;
 @group(0) @binding(1) var<uniform> style: Style;
 @group(0) @binding(2) var<storage, read> pts: array<vec2f>;
+@group(0) @binding(3) var<storage, read> arcs: array<vec2f>;
 
 struct VOut { @builtin(position) pos: vec4f, @location(0) p: vec2f,
               @location(1) @interpolate(flat) a: vec2f,
-              @location(2) @interpolate(flat) b: vec2f };
+              @location(2) @interpolate(flat) b: vec2f,
+              @location(3) s: vec2f };
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
@@ -39,23 +45,49 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let p = ends + n * select(-r, r, (vi & 2u) == 2u);
     var o: VOut;
     o.pos = vec4f(p.x / g.size_px.x * 2.0 - 1.0, 1.0 - p.y / g.size_px.y * 2.0, 0.0, 1.0);
-    o.p = p; o.a = a; o.b = b;
+    o.p = p; o.a = a; o.b = b; o.s = arcs[2u * ii];
     return o;
 }
 
 @fragment
 fn fs(i: VOut) -> @location(0) vec4f {
     let ab = i.b - i.a;
-    let h = clamp(dot(i.p - i.a, ab) / max(dot(ab, ab), 1e-12), 0.0, 1.0);
+    let along = dot(i.p - i.a, ab) / max(dot(ab, ab), 1e-12);
+    let h = clamp(along, 0.0, 1.0);
     let dist = length(i.p - i.a - ab * h);
-    let alpha = style.color.a * clamp(0.5 * style.width_px + 0.5 - dist, 0.0, 1.0);
+    var alpha = style.color.a * clamp(0.5 * style.width_px + 0.5 - dist, 0.0, 1.0);
+    let period = style.dash_on + style.dash_off;
+    if (period > 0.0) {
+        let s = mix(i.s.x, i.s.y, h);
+        let m = s - period * floor(s / period);
+        let fw = max(fwidth(s), 0.75);
+        alpha *= clamp((min(m, style.dash_on - m) + 0.5 * fw) / fw, 0.0, 1.0);
+    }
     return vec4f(style.color.rgb * alpha, alpha);
 }
 """
 
 
+@dataclass(frozen=True, slots=True)
+class CurveSpec:
+    """One styled polyline batch to draw, in world coordinates.
+
+    ``segs`` is ``(n, 2, 2)`` float64 world points, ``groups`` ``(n,)`` int:
+    consecutive segments with the same group form one polyline (arc length
+    resets there, so dashes restart on each curve of a family).
+    """
+
+    segs: np.ndarray
+    groups: np.ndarray
+    color: tuple[float, float, float]
+    width_px: float = 2.5
+    opacity: float = 1.0
+    dash_on: float = 0.0
+    dash_off: float = 0.0
+
+
 class _Slot:
-    """One set of buffers (globals, style, segments) reused across frames."""
+    """One set of buffers (globals, style, segments, arcs) reused across frames."""
 
     def __init__(self, device: wgpu.GPUDevice, seg_capacity: int) -> None:
         self.device = device
@@ -67,11 +99,17 @@ class _Slot:
         )
         self.capacity = max(seg_capacity, 16)
         self.segs_buf = self._make_segs_buf()
+        self.arcs_buf = self._make_arcs_buf()
         self.bind_group: wgpu.GPUBindGroup | None = None
 
     def _make_segs_buf(self) -> wgpu.GPUBuffer:
         return self.device.create_buffer(
             size=self.capacity * 16, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST
+        )
+
+    def _make_arcs_buf(self) -> wgpu.GPUBuffer:
+        return self.device.create_buffer(
+            size=self.capacity * 8, usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_DST
         )
 
     def ensure_capacity(self, seg_count: int) -> None:
@@ -80,11 +118,12 @@ class _Slot:
         while self.capacity < seg_count:
             self.capacity *= 2
         self.segs_buf = self._make_segs_buf()
+        self.arcs_buf = self._make_arcs_buf()
         self.bind_group = None
 
 
 class LineRenderer:
-    """Draws batches of segments with a color and a pixel width."""
+    """Draws batches of segments with a color, a pixel width and dashes."""
 
     def __init__(self, device: wgpu.GPUDevice, target_format: str) -> None:
         self._device = device
@@ -124,8 +163,16 @@ class LineRenderer:
         segs: np.ndarray,
         color: tuple[float, float, float, float],
         width_px: float,
+        arc: np.ndarray | None = None,
+        dash_on: float = 0.0,
+        dash_off: float = 0.0,
     ) -> None:
-        """Draw ``segs`` (float32, shape (n, 2, 2)) given in physical pixels."""
+        """Draw ``segs`` (float32, shape (n, 2, 2)) given in physical pixels.
+
+        ``arc`` (float32, (n, 2)) is each segment's start and end cumulative
+        arc length in pixels; dashes use it, ``dash_on``/``dash_off`` are the
+        lit and gap lengths in pixels (``dash_on <= 0`` means a solid line).
+        """
         n = int(segs.shape[0]) if segs.size else 0
         if n == 0:
             return
@@ -133,11 +180,19 @@ class LineRenderer:
         slot.ensure_capacity(n)
 
         globals_data = np.array([self._size_px[0], self._size_px[1], 0.0, 0.0], np.float32)
-        style_data = np.array([*color, width_px, 0.0, 0.0, 0.0], np.float32)
+        style_data = np.array(
+            [*color, width_px, max(dash_on, 0.0), max(dash_off, 0.0), 0.0], np.float32
+        )
+        arc_data = (
+            np.ascontiguousarray(arc, np.float32).reshape(-1)
+            if arc is not None
+            else np.zeros(n * 2, np.float32)
+        )
         queue = self._device.queue
         queue.write_buffer(slot.globals_buf, 0, globals_data)
         queue.write_buffer(slot.style_buf, 0, style_data)
         queue.write_buffer(slot.segs_buf, 0, segs.reshape(-1))
+        queue.write_buffer(slot.arcs_buf, 0, arc_data)
 
         if slot.bind_group is None:
             slot.bind_group = self._device.create_bind_group(
@@ -146,6 +201,7 @@ class LineRenderer:
                     {"binding": 0, "resource": {"buffer": slot.globals_buf}},
                     {"binding": 1, "resource": {"buffer": slot.style_buf}},
                     {"binding": 2, "resource": {"buffer": slot.segs_buf}},
+                    {"binding": 3, "resource": {"buffer": slot.arcs_buf}},
                 ],
             )
         render_pass.set_pipeline(self._pipe)

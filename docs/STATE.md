@@ -2,12 +2,15 @@
 
 ## Fasi completate
 
-- Fase 1: progetto impacchettato (`src/`), finestra con pannello vuoto e piano
+- Fase 1: progetto impacchettato (`src/`), finestra con pannello e piano
   cartesiano 2D: griglia, assi, etichette, trascinamento, zoom, vista iniziale.
-- Fase 2: linguaggio matematico in `core/` (solo matematica): lexer con
-  posizioni, parser a discesa ricorsiva, AST, nomi riservati, printer AST→testo.
-- Fase 3: valutazione numerica vettoriale su NumPy (`values/builtins/evaluator`),
-  workspace con simboli, dipendenze, cache, e classificazione di ogni riga.
+- Fase 2: linguaggio matematico in `core/`: lexer con posizioni, parser a
+  discesa ricorsiva, AST, nomi riservati, printer AST→testo.
+- Fase 3: valutazione numerica vettoriale su NumPy, workspace con simboli,
+  dipendenze, cache, e classificazione di ogni riga.
+- Fase 4: pannello espressioni (righe trascinabili, pastiglia stile, slider),
+  documento salvabile in `core/document.py`, controller, campionamento
+  uniforme e disegno curve (tratteggi, opacità) su GPU.
 
 ## Interfacce pubbliche
 
@@ -19,108 +22,100 @@
 - Come in fase 2: `tokenize`, `parse(text) -> Node`, `to_text`, insiemi di nomi,
   nodi dataclass frozen con `walk` / `transform`.
 
-### core/values.py (fase 3)
-- `Value(kind, data, is_list)`; kind `NUMBER | POINT | COLOR | FUNCTION`.
-  Numeri `(S,)`, liste `(n, S)`, punti tuple di 2-3 array (`(n, S)` se
-  `is_list`), colori tuple `(r, g, b)`. `FunctionSpec(params, body)` interno.
-- Costruttori `number/boolean/numeric/point/color/function`;
-  `expect_number/expect_point/truth/sample_count/align`;
-  `combine(a, b, op, fn)`, `divide`, `power(a, b, fraction)`, `compare`.
-
-### core/builtins.py
-- `BUILTINS: dict[str, BuiltinFn]`, `BuiltinFn(list[Value], BuiltinCtx) -> Value`;
-  `BuiltinCtx(size, rng)`. Tutte le funzioni riservate di `names.FUNCTIONS`
-  tranne `sum/prod/int` (forme speciali) implementate su NumPy.
-
-### core/evaluator.py
-- `evaluate(node, env) -> Value`; `Env(samples, globals, local, active, state,
-  rng)` con `child/with_active/spend/enter_call/lookup`;
-  `SAMPLED_NAMES = (x,y,z,t,u,v,r,theta)`; limiti `MAX_CALLS=500`,
-  `MAX_OPS`, `MAX_REDUCE_TERMS=1e6`, `MAX_LIST_ELEMENTS=10_000`.
-- `sys.setrecursionlimit(30000)` una sola volta all'import.
-
-### core/calculus.py (provvisorio, sostituito in fase 9)
-- `central_derivative(evaluate, body, var, env, order)` (ordine 1-2);
-  `gauss_integral(evaluate, body, var, env, low, high)` (32 nodi).
+### core/values.py · core/builtins.py · core/evaluator.py · core/calculus.py
+- Come in fase 3 (numeri `(S,)`, liste `(n, S)`, punti tuple, colori tuple;
+  `BUILTINS`; `evaluate`; `Env`; `SAMPLED_NAMES`; `central_derivative`,
+  `gauss_integral` provvisori).
 
 ### core/classify.py
-- `LineKind` (enum con i tipi del piano), `ClassResult(kind, plot_as,
-  inequality, slider)`; `classify(node, defined) -> ClassResult` con
-  `defined: nome -> "variable"|"function"`; `free_names(node) -> set[str]`
-  (nomi esterni, già depurati dai vincoli locali di `with/sum/prod/int/for`).
+- `LineKind`, `ClassResult(kind, plot_as, inequality, slider)`,
+  `classify(node, defined)`, `free_names(node)`.
 
 ### core/workspace.py
-- `Workspace`: `set_line(id, text)`, `remove_line(id)`, `set_order(ids)`,
-  `set_number(id, value)` (slider, niente parsing), `update() -> set[int]`,
-  `info(id) -> LineInfo | None`, `value(id, samples=None) -> Value`,
-  `order()`, `symbols: dict[str, int]`.
+- `Workspace`: `set_line`, `remove_line`, `set_order`, `set_number`,
+  `update() -> set[int]`, `info(id) -> LineInfo | None`,
+  `value(id, samples=None)`, `plot_value(id, samples) -> Value` (valore
+  campionato: per una `FUNCTION_DEF` valuta il corpo con il parametro
+  nell'ambiente dei campioni), `order()`, `symbols`.
 - `LineInfo(id, text, kind, node, error, missing, depends_on, result, slider)`.
 
-### render/ · ui/ (fase 1)
-- Invariati: `LineRenderer`, `View2D`, `grid2d`, `Canvas2D`, `MainWindow`.
+### core/document.py (fase 4, nessun Qt)
+- `LineStyle(color "#rrggbb", width=2.5, opacity=1.0, dash="solid"|"dashed"|
+  "dotted", visible=True)`; `SliderSpec(min=-10, max=10, step=None, playing,
+  mode="bounce"|"loop"|"once", speed=1.0)`; `ExpressionItem(id, text, style,
+  slider)`; `Item = ExpressionItem` (unione: nuovi tipi = nuove dataclass con
+  `id`; tutto il resto lavora su `id`).
+- `View2DState(cx, cy, sx, sy)`; `Document(items, view2d, next_id)` con
+  `add_expression`, `item`, `remove`, `index`, `ids`, `move`,
+  `to_dict`/`from_dict`.
+
+### sampling/explicit.py (fase 4)
+- `sample_uniform_y(f, x_lo, x_hi, n)` e `sample_uniform_x(f, y_lo, y_hi, n)`:
+  `f` riceve i campioni uniformi e restituisce `(S,)` o `(k, S)`; restituisce
+  `(segs (n,2,2) float64 in coordinate mondo, groups (n,) int32)`; segmenti
+  consecutivi con lo stesso gruppo formano una polilinea; segmento scartato
+  se un estremo è NaN/inf. Costanti `SAMPLES_PER_PX = 2`, `MARGIN_PX = 2`.
+
+### render/ (aggiornamenti fase 4)
+- `LineRenderer.draw(pass, segs, color, width_px, arc=None, dash_on=0,
+  dash_off=0)`: `arc` è la lunghezza d'arco cumulata in pixel `(n, 2)` float32;
+  il frammento taglia i tratteggi con `mod(s, dash_on+dash_off)`.
+- `CurveSpec(segs, groups, color rgb, width_px, opacity, dash_on, dash_off)`
+  in `render/lines2d.py` (coordinate mondo float64).
+- `Composite2D(device, fmt)` in `render/composite2d.py`: texture offscreen
+  canvas-size; `begin_frame`, `ensure_size`, `begin_pass(encoder)` (pass
+  offscreen trasparente), `blit(pass, opacity)` (quad a schermo intero premoltiplicato).
+- `View2D.world_to_px/px_to_world/bounds` invariati.
+
+### ui/ (fase 4)
+- `Canvas2D`: segnale `view_changed` (pan, zoom, resize, reset),
+  `set_curves(list[CurveSpec])`; disegno: conversione in pixel float64, taglio
+  dei segmenti oltre 1 schermo fuori vista, poi float32; pass separati perché
+  i render pass wgpu non si possono annidare.
+- `ExpressionPanel` (segnali con id di riga), `ExpressionRow` (interfaccia
+  `FormulaEditor` per l'editor: `text`, `set_text`, `focus_end`, segnali
+  `changed`, `enter`, `backspace_empty`, `move_up`, `move_down`; fase 13
+  sostituisce l'implementazione), `SliderRow`, `StylePopup`,
+  `PALETTE` (8 colori Okabe-Ito adattati).
+- `Controller(document, workspace, panel, canvas)`: `start()` avvia;
+  digitazione aggiornata dopo 60 ms, slider al massimo un ridisegno per
+  fotogramma, riproduzione con un solo `QTimer` a passo temporale.
 
 ## Decisioni
 
-### Fase 1
-- `wgpu` 0.33.0 + `rendercanvas` 3.1.2 + PySide6; pixel fisici float64; enum Qt
-  da `QtCore.Qt.*`; etichette come `QWidget` figli del canvas.
-
-### Fase 2
-- Parser a discesa scritto a mano; `[` dopo fattore = indice; `d/dx` token
-  unico; `sin^-1` → `asin` in parse; pedici con greco in ASCII; round-trip
-  sull'AST.
-
-### Fase 3
-- Convenzione forme unica del piano: `(S,)`, `(n, S)`, punti tuple. Il tipo
-  booleano è un numero con `dtype=bool`; la NaN vince: ogni operazione
-  aritmetica converte `inf` in `NaN`, `x/0` è `NaN`, `0^0 = 1`.
-- `a^b` con base negativa: definito se l'esponente runtime è intero, o se
-  l'AST è una frazione costante `p/q` con `q` dispari (dopo riduzione); valore
-  `sign(a)^p · |a|^(p/q)` (quindi `(-8)^(2/3) = 4`).
-- Ricorsione dei `{ }`: `Env.active` arriva invariato; dentro ogni `Piecewise`
-  la maschera `remaining` si restringe ramo per ramo. Un ramo si valuta solo
-  se un campione ancora libero lo sceglie: `f(n) = {n<=1: 1, n f(n-1)}`
-  termina perché ai livelli profondi il ramo base copre tutti i campioni;
-  altrove scatta `MAX_CALLS` → "ricorsione troppo profonda".
-- `CallOrMul` risolto in `Workspace.update()` (i simboli sono noti): chiamata
-  se nome-funzione, prodotto esplicito se variabile/campione; l'evaluator ha
-  una risoluzione dinamica equivalente per l'uso diretto.
-- Archi di dipendenza: gli spigoli "chiamata di funzione" non contano per le
-  ciclicità (auto-ricorsione ammessa) ma contano per invalidare la cache.
-  Cicli tra variabili: `MathError` su tutte le righe del ciclo (Tarjan
-  iterativo). Definizioni duplicate: errore su entrambe.
-- Parametri di funzione possono chiamarsi `x` o `t`: la lookup è
-  locali → campioni → globali, quindi i locali coprono i campioni (serve
-  anche a `d/dx`).
-- `y/x/z/r` a sinistra di `=` sono assi della curva, mai definizioni di
-  simbolo: `y = sin(x)` non dà errore; definire `t/theta/u/v` è errore.
-- Un nome multi-lettera non riservato viene spezzato dal lexer (`zzz` =
-  `z·z·z`): l'errore "nome sconosciuto" scatta solo per lettere singole o
-  nomi con pedice (`p_1`).
-- Slider: `set_number` riusa il parsing in cache del testo e sostituisce solo
-  il lato destro (`Equation(left, Num)`), così il simbolo resta definito.
-- `sum/prod`: estremi arrotondati; sempre vettorizzati a blocchi di indice
-  (funziona anche con estremi dipendenti dai campioni), limite 1e6 termini;
-  estremo alto < basso → 0 per `sum`, 1 per `prod`.
-- Liste per comprensione: cicli Python, limite 10.000 elementi, il primo
-  indice varia più velocemente; `[a...c]` usa lo stesso limite (NaN di
-  riempimento). Indici 1-based, filtro booleano compattato con NaN.
-- `log_b`/`ln_b`: base da lettera/cifre nel pedice, letterale o nome di una
-  variabile numerica. `join` non ha senso numerico → `MathError`.
-- `scipy` usata per `gamma` (fattoriale), `gammaln` (nCr/nPr), `leggauss`.
+- Fase 1–3: invariate (parser a discesa; NaN vince, `inf`→NaN; potenze
+  negative frazionarie; cicli Tarjan; `CallOrMul` risolto in `update()`;
+  slider = override del lato destro senza parsing).
+- Fase 4: `plot_value` aggiunto a `Workspace` perché `value()` su una
+  `FUNCTION_DEF` restituisce il valore funzione, non il corpo valutato.
+- Famiglie da liste: una riga produce k polilinee (gruppi); i tratteggi
+  ripartono a ogni polilinea perché l'arco cumulato riparte a inizio gruppo.
+- Opacità < 1: curva disegnata opaca in texture offscreen poi composta; le
+  curve semitrasparenti sono disegnate dopo tutte le opache (z-order tra
+  opache e trasparenti approssimato).
+- Slider: il trascinamento aggiorna il testo della riga e chiama
+  `Workspace.set_number` (niente parsing); se il valore esce dai limiti, i
+  limiti si allargano. Cifre decimali: da `step` o da corsa/1000.
+- Riproduzione: un solo `QTimer` (16 ms) per tutti gli slider, passo da
+  `tempo trascorso × velocità`, corsa completa in 3 s a velocità 1.
+- Riordino: `QDrag` con mime proprietario; le righe accettano il rilascio
+  (indicatore sopra/sotto), lo spazio vuoto sotto le riga accoda.
+- I passi di rendering del canvas sono sequenziali (clear+griglia, poi un
+  pass di "load" per ogni curva) perché wgpu non ammette pass annidati.
 
 ## Problemi noti
 
-- Nessun'interfaccia usa ancora il workspace (fase 4+); i test di fase 3 sono
-  comandi `python -c`: eseguiti su richiesta dell'utente, 12/12 passati.
-- `calculus.py` provvisorio: differenze centrali (ordine 1-2, oltre → errore)
-  e Gauss-Legendre fissa a 32 nodi.
-- Disuguaglianze non esplicite (`x^2 < y`) sono `INEQUALITY` senza operatore
-  canonico; conservato solo il tipo.
-- `unique/sort/shuffle/quantile/corr/random` girano per campione (lento con
-  S grande); le liste di lunghezza variabile sono riempite di NaN.
-- `sum/prod` con estremi variabili calcolano il numero massimo di termini su
-  tutti i campioni (lavoro in più oltre al limite).
-- Nei rami dei `{ }` il valore deve essere un numero, non un punto.
-- Fase 1: niente touch; pannello sinistro vuoto; doppio clic sempre
-  "ripristina vista".
+- Nessun salvataggio su file: `to_dict`/`from_dict` pronti, manca il menu.
+- I render pass per singola curva (necessari ai semitrasparenti) costano un
+  poco quando le curve sono molte: si potrà raggruppare le opache.
+- Zoom estremo: sopra ~1e13 la conversione in float32 dei pixel perde
+  dettaglio; il taglio a 1 schermo mitizza.
+- Slider con passi non binari: la posizione interna è 0..divisions, il
+  valore ricreato può discostare dall'ultimo decimale.
+- Trascinamento riga: l'anteprima è uno screenshot statico (nessun indicatore
+  animato); su touch la pressione lunga apre lo stile ma non il riordino.
+- `calculus.py` provvisorio; disuguaglianze non esplicite e tipi oltre le
+  curve (parametriche, polari, implicite, punti) mostrano "tipo non ancora
+  disegnato".
+- I tasti freccia dentro l'editor cambiano sempre riga (niente navigazione
+  intra-riga finché l'editor non cresce, fase 13).
