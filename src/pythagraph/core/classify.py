@@ -183,11 +183,12 @@ def _inequality(node: Compare) -> str | None:
     if len(node.operands) != 2:
         return None
     op = node.ops[0]
-    left_y = isinstance(node.left, Name) and node.left.name == "y"
-    right_y = isinstance(node.right, Name) and node.right.name == "y"
-    if left_y and "y" not in free_names(node.right):
+    left, right = node.operands
+    left_y = isinstance(left, Name) and left.name == "y"
+    right_y = isinstance(right, Name) and right.name == "y"
+    if left_y and "y" not in free_names(right):
         return op
-    if right_y and "y" not in free_names(node.left):
+    if right_y and "y" not in free_names(left):
         return _LINE_FLIP[op]
     return None
 
@@ -198,14 +199,18 @@ def _classify_equation(node: Equation, defined: Mapping[str, str]) -> ClassResul
         plot = LineKind.EXPLICIT_Y if params == ("x",) else None
         return ClassResult(LineKind.FUNCTION_DEF, plot_as=plot)
     if isinstance(node.right, Point):
-        result = _classify_coords(node.right)
-        if result.kind is not LineKind.POINT:
-            return result
+        return _classify_coords(node.right)
     if isinstance(node.left, Name):
         return _classify_named(node.left.name, node.right)
-    if isinstance(node.right, Point):
-        return _classify_coords(node.right)
-    return _classify_expression(node.right)
+    # General relation like ``x^2 + y^2 = 1``.
+    free = free_names((node.left, node.right)) & LINE_SAMPLED
+    if "z" in free:
+        return ClassResult(LineKind.IMPLICIT_3D)
+    if free & {"x", "y"}:
+        return ClassResult(LineKind.IMPLICIT)
+    if free and free <= {"r", "theta"}:
+        return ClassResult(LineKind.POLAR)
+    return ClassResult(LineKind.VALUE)
 
 
 def _classify_named(name: str, rhs: Node) -> ClassResult:

@@ -42,6 +42,8 @@ from .parser import parse
 from .values import Value, function as function_value
 
 RESERVED_FOR_DEFINITION = SAMPLED_SET | CONSTANTS | CONTROL_WORDS
+# These on the left of "=" are curve axes, never symbol definitions.
+CURVE_HEAD_NAMES = frozenset({"x", "y", "z", "r"})
 
 
 @dataclass(slots=True)
@@ -298,6 +300,8 @@ class Workspace:
             return None, None, None
         params: tuple[str, ...] = ()
         if isinstance(node.left, Name):
+            if node.left.name in CURVE_HEAD_NAMES:
+                return None, None, None  # "y = ..." is a curve, not a symbol
             name = node.left.name
         elif isinstance(node.left, (CallOrMul, Call)) and isinstance(node.left.func, Name):
             name = node.left.func.name
@@ -370,9 +374,13 @@ class Workspace:
             if isinstance(value.left, (CallOrMul, Call)):
                 for arg in value.left.args:
                     self._collect(arg, bound, refs, as_call)
-                self._collect(value.right, bound | {a.name for a in value.left.args if isinstance(a, Name)}, refs, as_call)
+                inner = bound | {a.name for a in value.left.args if isinstance(a, Name)}
+                self._collect(value.right, inner, refs, as_call)
             else:
-                self._collect(value.left, bound, refs, as_call)
+                # The left Name of a variable definition is the definition,
+                # not a use: a use of the same name on the right is a cycle.
+                if not isinstance(value.left, Name):
+                    self._collect(value.left, bound, refs, as_call)
                 self._collect(value.right, bound, refs, as_call)
             return
         if isinstance(value, Node) or hasattr(value, "__dataclass_fields__"):

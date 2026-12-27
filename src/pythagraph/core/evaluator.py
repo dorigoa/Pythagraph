@@ -171,6 +171,13 @@ class Env:
         return BuiltinCtx(size=self.size, rng=self.rng)
 
 
+def _size(v: Value) -> int:
+    """Number of scalar entries in a value (point data is a tuple)."""
+    if isinstance(v.data, tuple):
+        return sum(int(np.size(c)) for c in v.data)
+    return int(np.size(v.data))
+
+
 def _missing(name: str) -> MathError:
     err = MathError(f"nome sconosciuto: {name}")
     err.missing = [name]  # type: ignore[attr-defined]
@@ -244,7 +251,7 @@ def _unary(node: Unary, env: Env) -> Value:
         if v.kind == "point":
             minus = number(np.full(env.size, -1.0))
             out = combine(minus, v, "*", np.multiply)
-            env.spend(np.size(out.data))
+            env.spend(_size(out))
             return out
         return _wrap(env, -expect_number(v))
     with np.errstate(all="ignore"):
@@ -260,7 +267,7 @@ def _wrap(env: Env, data: np.ndarray) -> Value:
 
 def _arith(env: Env, a: Value, b: Value, op: str, fn: object) -> Value:
     out = combine(a, b, op, fn)  # type: ignore[arg-type]
-    env.spend(out.data.size)
+    env.spend(_size(out))
     return out
 
 
@@ -275,11 +282,11 @@ def _binary(node: Binary, env: Env) -> Value:
         return _arith(env, a, b, "*", np.multiply)
     if node.op == "/":
         out = divide(a, b)
-        env.spend(out.data.size)
+        env.spend(_size(out))
         return out
     if node.op == "^":
         out = power(a, b, _odd_fraction(node.right))
-        env.spend(out.data.size)
+        env.spend(_size(out))
         return out
     raise MathError("operatore non supportato", node.start, node.end)
 
@@ -358,7 +365,7 @@ def _call(func: Node, args: tuple[Node, ...], env: Env, node: Node) -> Value:
         if builtin is not None:
             vals = [evaluate(a, env) for a in args]
             out = builtin(vals, env.ctx())
-            env.spend(np.size(out.data))
+            env.spend(_size(out))
             return out
         if name in CONSTANTS:
             raise MathError(f"{name} non è una funzione", node.start, node.end)

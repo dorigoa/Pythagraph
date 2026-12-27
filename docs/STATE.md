@@ -92,6 +92,11 @@
 - Parametri di funzione possono chiamarsi `x` o `t`: la lookup è
   locali → campioni → globali, quindi i locali coprono i campioni (serve
   anche a `d/dx`).
+- `y/x/z/r` a sinistra di `=` sono assi della curva, mai definizioni di
+  simbolo: `y = sin(x)` non dà errore; definire `t/theta/u/v` è errore.
+- Un nome multi-lettera non riservato viene spezzato dal lexer (`zzz` =
+  `z·z·z`): l'errore "nome sconosciuto" scatta solo per lettere singole o
+  nomi con pedice (`p_1`).
 - Slider: `set_number` riusa il parsing in cache del testo e sostituisce solo
   il lato destro (`Equation(left, Num)`), così il simbolo resta definito.
 - `sum/prod`: estremi arrotondati; sempre vettorizzati a blocchi di indice
@@ -106,8 +111,8 @@
 
 ## Problemi noti
 
-- Nessun'interfaccia usa ancora il workspace (fase 4+): i test di fase 3 sono
-  comandi `python -c` (vedi messaggio di fine fase).
+- Nessun'interfaccia usa ancora il workspace (fase 4+); i test di fase 3 sono
+  comandi `python -c`: eseguiti su richiesta dell'utente, 12/12 passati.
 - `calculus.py` provvisorio: differenze centrali (ordine 1-2, oltre → errore)
   e Gauss-Legendre fissa a 32 nodi.
 - Disuguaglianze non esplicite (`x^2 < y`) sono `INEQUALITY` senza operatore
