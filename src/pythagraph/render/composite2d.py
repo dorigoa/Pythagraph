@@ -31,8 +31,8 @@ fn vs(@builtin(vertex_index) vi: u32) -> @location(0) vec2f {
 }
 
 @fragment
-fn fs(i: @location(0) vec2f) -> @location(0) vec4f {
-    let c = textureSample(tex, samp, i);
+fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {
+    let c = textureSample(tex, samp, uv);
     return vec4f(c.rgb * o.value, c.a * o.value);
 }
 """
