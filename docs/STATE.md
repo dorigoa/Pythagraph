@@ -97,10 +97,9 @@
   `submit(job)` (scarta i vecchi), `forget(id)`, `stop()`; non tocca Qt.
 
 ### ui/ (fasi 5–6)
-- `Canvas2D`: + `set_regions(list[RegionSpec])`, disegnate in un pass
-  separato con `load` fra griglia e curve; texture maschera cachate per riga
-  (`write_texture` con `bytes_per_row` reale, senza allineamento a 256).
-  Fase 5 invariata: punti, maniglie, trace, priorità del puntatore.
+- `Canvas2D`: + `set_regions(list[RegionSpec])`, in un pass separato `load`
+  fra griglia e curve; texture maschera cachate per riga (`write_texture` con
+  `bytes_per_row` reale). Fase 5 invariata: punti, maniglie, trace, puntatore.
 - `Controller`: `DRAWABLE` += IMPLICIT, INEQUALITY; celle 2px durante il
   trascinamento, 1px dopo `FINE_DELAY_MS=180`; punti degeneri = puntini
   raggio 2.5px; bordi `<`/`>` tratteggiati, `<=`/`>=` continui; stato
