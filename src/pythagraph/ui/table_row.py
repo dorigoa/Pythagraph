@@ -238,7 +238,8 @@ class TableRow(QtWidgets.QWidget):
 
         self.model = TableValueModel(item, document.new_column_id, self)
         self.model.changed.connect(self.changed)
-        self.view = QtWidgets.QTableView(self.model)
+        self.view = QtWidgets.QTableView(self)
+        self.view.setModel(self.model)
         self.view.horizontalHeader().setVisible(False)
         self.view.verticalHeader().setDefaultSectionSize(22)
         self.view.verticalHeader().setSectionResizeMode(
