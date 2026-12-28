@@ -3,12 +3,19 @@
 Grid, axes and labels over a wgpu canvas: drag to pan, wheel to zoom at the
 cursor (Shift = only x, Ctrl = only y), double click to reset the view.
 Redraws only on request, never in a continuous loop.
+
+Pointer priority: a press inside ``GRAB_PX`` logical pixels of a point
+handle starts a point drag (``handle_grabbed``/``handle_moved``/
+``handle_released``); a press that stays still for ``HOLD_MS`` on a curve
+(checked by the controller's ``press_fn``) starts the trace, which follows
+the cursor until release.  Only then does plain dragging pan the view.
 """
 
 from __future__ import annotations
 
 import math
-from typing import TYPE_CHECKING
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Callable
 
 # PySide6 must be imported before rendercanvas.qt.
 from PySide6 import QtCore, QtGui, QtWidgets
@@ -24,12 +31,14 @@ from ..render import grid2d
 from ..render.composite2d import Composite2D
 from ..render.gpu import get_adapter, get_device
 from ..render.lines2d import CurveSpec, LineRenderer
+from ..render.points2d import FillRenderer, PointRenderer, PointSpec, shape_id
 from ..render.view2d import View2D
 
 CLEAR_COLOR = (1.0, 1.0, 1.0, 1.0)
 MINOR_COLOR = (0.87, 0.87, 0.89, 1.0)
 MAJOR_COLOR = (0.70, 0.70, 0.74, 1.0)
 AXIS_COLOR = (0.16, 0.16, 0.20, 1.0)
+TRACE_COLOR = (0.13, 0.13, 0.16, 1.0)
 MINOR_WIDTH_PX = 1.0
 MAJOR_WIDTH_PX = 1.2
 AXIS_WIDTH_PX = 1.8
@@ -37,12 +46,26 @@ AXIS_WIDTH_PX = 1.8
 # Wheel zoom: exponential in dy (one mouse notch is about 120 units).
 ZOOM_RATE = 0.002
 
+GRAB_PX = 12.0  # logical pixels around a draggable point
+HOLD_MS = 350  # still press that turns into a trace
+HOLD_MOVE_PX = 6.0  # motion that cancels the hold
+
 _LABEL_PX = 12
 _LABEL_COLOR = QtGui.QColor(90, 90, 95)
+_TRACE_LABEL_COLOR = QtGui.QColor(20, 20, 26)
 
 # Label alignments.
 _LEFT, _CENTER, _RIGHT = 0, 1, 2
 _TOP, _MIDDLE, _BOTTOM = 0, 1, 2
+
+
+@dataclass(frozen=True, slots=True)
+class Handle:
+    """A draggable point the canvas can hit-test (world coordinates)."""
+
+    key: object
+    x: float
+    y: float
 
 
 class _LabelOverlay(QtWidgets.QWidget):
@@ -55,10 +78,10 @@ class _LabelOverlay(QtWidgets.QWidget):
         super().__init__(parent)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground)
-        # Each label: (x, y, text, halign, valign) in logical pixels.
-        self._labels: list[tuple[float, float, str, int, int]] = []
+        # Each label: (x, y, text, halign, valign, color) in logical pixels.
+        self._labels: list[tuple[float, float, str, int, int, QtGui.QColor]] = []
 
-    def set_labels(self, labels: list[tuple[float, float, str, int, int]]) -> None:
+    def set_labels(self, labels: list[tuple[float, float, str, int, int, QtGui.QColor]]) -> None:
         self._labels = labels
         self.update()
 
@@ -67,9 +90,8 @@ class _LabelOverlay(QtWidgets.QWidget):
         font = painter.font()
         font.setPixelSize(_LABEL_PX)
         painter.setFont(font)
-        painter.setPen(_LABEL_COLOR)
         metrics = QtGui.QFontMetrics(font)
-        for x, y, text, halign, valign in self._labels:
+        for x, y, text, halign, valign, color in self._labels:
             tw = metrics.horizontalAdvance(text)
             th = metrics.height()
             left = {
@@ -82,16 +104,20 @@ class _LabelOverlay(QtWidgets.QWidget):
                 _MIDDLE: y - th / 2.0,
                 _BOTTOM: y - th,
             }[valign]
+            painter.setPen(color)
             painter.drawText(QtCore.QRectF(left, top, tw, th), 0, text)
         painter.end()
 
 
 class Canvas2D(QRenderWidget):
-    """The cartesian plane: grid, axes, labels and curves, drawn with wgpu."""
+    """The cartesian plane: grid, axes, labels, curves and points, wgpu."""
 
     # Emitted after the view actually changed (pan, zoom, resize): the
     # controller resamples every visible curve and calls ``set_curves``.
     view_changed = QtCore.Signal()
+    handle_grabbed = QtCore.Signal(object)
+    handle_moved = QtCore.Signal(object, float, float)  # key, world x, world y
+    handle_released = QtCore.Signal(object)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent, update_mode="ondemand")
@@ -103,13 +129,33 @@ class Canvas2D(QRenderWidget):
         self.ctx.configure(device=self._device, format=self._fmt)
         self._lines = LineRenderer(self._device, self._fmt)
         self._composite = Composite2D(self._device, self._fmt)
+        self._markers = PointRenderer(self._device, self._fmt)
+        self._fills = FillRenderer(self._device, self._fmt)
 
         width_px, height_px = self.get_physical_size()
         self.view = View2D(width_px, height_px)
         self._overlay = _LabelOverlay(self)
 
         self._curves: list[CurveSpec] = []
+        self._points: list[PointSpec] = []
+        self._point_labels: list[tuple[float, float, str]] = []  # world x, y
+        self._handles: list[Handle] = []
+        self._trace: tuple[float, float, str] | None = None  # physical px
+
         self._drag_last: tuple[float, float] | None = None
+        self._drag_handle: object | None = None
+        self._tracing = False
+        self._hold_press: tuple[float, float] | None = None
+        self._hold_timer = QtCore.QTimer(self)
+        self._hold_timer.setSingleShot(True)
+        self._hold_timer.setInterval(HOLD_MS)
+        self._hold_timer.timeout.connect(self._on_hold_fired)
+
+        # Controller callbacks: press_fn(px, py) -> took the press (trace),
+        # trace_fn(px, py) updates the trace point, trace_end_fn() closes it.
+        self.press_fn: Callable[[float, float], bool] | None = None
+        self.trace_fn: Callable[[float, float], None] | None = None
+        self.trace_end_fn: Callable[[], None] | None = None
 
         self.add_event_handler(self._on_wheel, "wheel")
         self.add_event_handler(self._on_pointer_down, "pointer_down")
@@ -129,6 +175,23 @@ class Canvas2D(QRenderWidget):
     def set_curves(self, specs: list[CurveSpec]) -> None:
         """Curve batches in world coordinates; redraws immediately."""
         self._curves = specs
+        self.request_draw()
+
+    def set_points(self, specs: list[PointSpec]) -> None:
+        """Point rows in world coordinates; redraws immediately."""
+        self._points = specs
+        self.request_draw()
+
+    def set_point_labels(self, labels: list[tuple[float, float, str]]) -> None:
+        self._point_labels = labels
+        self.request_draw()
+
+    def set_handles(self, handles: list[Handle]) -> None:
+        self._handles = handles
+
+    def set_trace(self, px: float | None, py: float = 0.0, text: str = "") -> None:
+        """The trace marker at physical pixel coordinates, or ``None``."""
+        self._trace = None if px is None else (float(px), float(py), text)
         self.request_draw()
 
     # -- event handlers ------------------------------------------------------
@@ -154,28 +217,81 @@ class Canvas2D(QRenderWidget):
         self.request_draw()
 
     def _on_pointer_down(self, event: dict) -> None:
-        self._drag_last = (float(event["x"]), float(event["y"]))
+        x, y = float(event["x"]), float(event["y"])
+        self._drag_last = (x, y)
+        self._hold_press = (x, y)
+        self._hold_timer.stop()
+        self._tracing = False
         # setFocus() takes a Qt.FocusReason; Qt.FocusPolicy is only for
         # setFocusPolicy().
         self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
+        key = self._nearest_handle(x, y)
+        if key is not None:
+            self._drag_handle = key
+            self.handle_grabbed.emit(key)
+            return
+        self._drag_handle = None
+        if self.press_fn is not None:
+            self._hold_timer.start(HOLD_MS)
 
     def _on_pointer_move(self, event: dict) -> None:
-        if self._drag_last is None or 1 not in event.get("buttons", ()):
-            return
         ratio = self.get_pixel_ratio()
         x, y = float(event["x"]), float(event["y"])
+        if self._drag_handle is not None:
+            wx, wy = self.view.px_to_world((x * ratio, y * ratio))
+            self.handle_moved.emit(self._drag_handle, float(wx), float(wy))
+            return
+        if self._tracing:
+            if self.trace_fn is not None:
+                self.trace_fn(x * ratio, y * ratio)
+            return
+        if self._drag_last is None or 1 not in event.get("buttons", ()):
+            return
+        if self._hold_timer.isActive() and self._hold_press is not None:
+            moved = math.hypot(x - self._hold_press[0], y - self._hold_press[1])
+            if moved > HOLD_MOVE_PX:
+                self._hold_timer.stop()
         self.view.pan((x - self._drag_last[0]) * ratio, (y - self._drag_last[1]) * ratio)
         self._drag_last = (x, y)
         self.view_changed.emit()
         self.request_draw()
 
     def _on_pointer_up(self, event: dict) -> None:
+        self._hold_timer.stop()
+        if self._drag_handle is not None:
+            self.handle_released.emit(self._drag_handle)
+            self._drag_handle = None
+        if self._tracing:
+            self._tracing = False
+            self._trace = None
+            if self.trace_end_fn is not None:
+                self.trace_end_fn()
+            self.request_draw()
         self._drag_last = None
 
     def _on_double_click(self, event: dict) -> None:
         self.view.reset()
         self.view_changed.emit()
         self.request_draw()
+
+    def _on_hold_fired(self) -> None:
+        if self._hold_press is None or self.press_fn is None:
+            return
+        ratio = self.get_pixel_ratio()
+        x, y = self._hold_press
+        if self.press_fn(x * ratio, y * ratio):
+            self._tracing = True
+
+    def _nearest_handle(self, x_logical: float, y_logical: float) -> object | None:
+        if not self._handles:
+            return None
+        ratio = self.get_pixel_ratio()
+        world = np.array([[h.x, h.y] for h in self._handles], dtype=np.float64)
+        px = self.view.world_to_px(world)
+        target = np.array([x_logical * ratio, y_logical * ratio], dtype=np.float64)
+        d = np.linalg.norm(px - target, axis=1)
+        best = int(np.argmin(d))
+        return self._handles[best].key if d[best] <= GRAB_PX * ratio else None
 
     # -- drawing -------------------------------------------------------------
 
@@ -186,6 +302,8 @@ class Canvas2D(QRenderWidget):
 
         self._lines.begin_frame()
         self._composite.begin_frame()
+        self._markers.begin_frame()
+        self._fills.begin_frame()
         self._composite.ensure_size(w_px, h_px)
         enc = self._device.create_command_encoder()
 
@@ -214,8 +332,65 @@ class Canvas2D(QRenderWidget):
                 continue
             segs32, arc32 = prepared
             self._draw_curve(enc, texture, spec, segs32, arc32)
+
+        self._draw_points(enc, texture, w_px, h_px)
         self._device.queue.submit([enc.finish()])
         self._overlay.set_labels(labels)
+
+    def _draw_points(
+        self,
+        enc: GPUEncoder,
+        texture: wgpu.GPUTexture,
+        w_px: int,
+        h_px: int,
+    ) -> None:
+        if not self._points and self._trace is None:
+            return
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": texture.create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            ]
+        )
+        self._markers.set_size(w_px, h_px)
+        self._fills.set_size(w_px, h_px)
+        for spec in self._points:
+            self._draw_point_spec(rp, spec)
+        if self._trace is not None:
+            tx, ty, _text = self._trace
+            radius = 4.0 * self.get_pixel_ratio()
+            self._markers.draw(
+                rp, np.array([[tx, ty]], np.float32), 0, (*TRACE_COLOR[:3], 1.0), radius
+            )
+        rp.end()
+
+    def _draw_point_spec(self, rp: GPURenderPassEncoder, spec: PointSpec) -> None:
+        pts_px = self.view.world_to_px(spec.points)  # (n, 2) float64 physical
+        keep = np.isfinite(pts_px).all(axis=1)
+        if not keep.any():
+            return
+        pts32 = np.ascontiguousarray(pts_px[keep], np.float32)
+        color = (*spec.color, spec.opacity)
+        if spec.tri is not None and spec.tri.size:
+            idx = spec.tri
+            valid = idx[(idx < pts32.shape[0]).all(axis=1)]
+            if valid.size:
+                tri = pts32[valid].reshape(-1, 2)
+                self._fills.draw(rp, tri, color)
+        if spec.join is not None:
+            prepared = self._prepare_curve(spec.join, self.view.width_px, self.view.height_px)
+            if prepared is not None:
+                segs32, arc32 = prepared
+                self._lines.set_size(self.view.width_px, self.view.height_px)
+                self._lines.draw(
+                    rp, segs32, (*spec.join.color, 1.0), spec.join.width_px,
+                    arc32, spec.join.dash_on, spec.join.dash_off,
+                )
+        radius = max(spec.radius_px * self.get_pixel_ratio(), 2.0)
+        self._markers.draw(rp, pts32, shape_id(spec.shape), color, radius)
 
     def _prepare_curve(
         self, spec: CurveSpec, w_px: int, h_px: int
@@ -283,7 +458,7 @@ class Canvas2D(QRenderWidget):
 
     def _build_scene(
         self, ratio: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[float, float, str, int, int]]]:
+    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[float, float, str, int, int, QtGui.QColor]]]:
         """Segments in physical pixels plus labels in logical pixels."""
         view = self.view
         w_px, h_px = view.width_px, view.height_px
@@ -343,9 +518,9 @@ class Canvas2D(QRenderWidget):
         ratio: float,
         width_lw: float,
         height_lw: float,
-    ) -> list[tuple[float, float, str, int, int]]:
+    ) -> list[tuple[float, float, str, int, int, QtGui.QColor]]:
         view = self.view
-        labels: list[tuple[float, float, str, int, int]] = []
+        labels: list[tuple[float, float, str, int, int, QtGui.QColor]] = []
         axis_y_lx = (view.cy / view.sy + view.height_px / 2.0) / ratio  # logical y of x axis
         axis_x_lx = (-view.cx / view.sx + view.width_px / 2.0) / ratio  # logical x of y axis
         pad = _LABEL_PX + 3
@@ -360,7 +535,10 @@ class Canvas2D(QRenderWidget):
             if value == 0.0:
                 continue
             x = ((float(value) - view.cx) / view.sx + view.width_px / 2.0) / ratio
-            labels.append((x, line_y, grid2d.format_number(float(value), step_x), _CENTER, valign))
+            labels.append(
+                (x, line_y, grid2d.format_number(float(value), step_x), _CENTER, valign,
+                 _LABEL_COLOR)
+            )
 
         # Numbers along the y axis, stuck to the edges when it is out of view.
         if axis_x_lx <= 2.0:
@@ -373,12 +551,28 @@ class Canvas2D(QRenderWidget):
             if value == 0.0:
                 continue
             y = ((view.cy - float(value)) / view.sy + view.height_px / 2.0) / ratio
-            labels.append((line_x, y, grid2d.format_number(float(value), step_y), halign, _MIDDLE))
+            labels.append(
+                (line_x, y, grid2d.format_number(float(value), step_y), halign, _MIDDLE,
+                 _LABEL_COLOR)
+            )
 
         # A single "0" at the origin, only when both axes are visible.
         if 0.0 <= axis_x_lx <= width_lw and 2.0 <= axis_y_lx <= height_lw - 2.0:
             labels.append(
-                (axis_x_lx - 4.0, min(axis_y_lx + 3.0, height_lw - pad), "0", _RIGHT, _TOP)
+                (axis_x_lx - 4.0, min(axis_y_lx + 3.0, height_lw - pad), "0", _RIGHT, _TOP,
+                 _LABEL_COLOR)
+            )
+
+        # Point labels and the trace coordinates.
+        for wx, wy, text in self._point_labels:
+            x = ((wx - view.cx) / view.sx + view.width_px / 2.0) / ratio + 8.0
+            y = ((view.cy - wy) / view.sy + view.height_px / 2.0) / ratio - 8.0
+            labels.append((x, y, text, _LEFT, _BOTTOM, _LABEL_COLOR))
+        if self._trace is not None:
+            tx, ty, text = self._trace
+            labels.append(
+                (tx / ratio + 10.0, ty / ratio - 10.0, text, _LEFT, _BOTTOM,
+                 _TRACE_LABEL_COLOR)
             )
         return labels
 

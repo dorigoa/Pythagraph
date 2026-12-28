@@ -32,6 +32,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     slider_play = QtCore.Signal(int, bool)
     slider_mode = QtCore.Signal(int, str)
     slider_speed = QtCore.Signal(int, float)
+    t_range_changed = QtCore.Signal(int, str, str)
+    label_changed = QtCore.Signal(int, str)
+    point_options_changed = QtCore.Signal(int, str, bool, bool)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -93,6 +96,11 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.slider_play.connect(lambda p, i=id: self.slider_play.emit(i, p))
         row.slider_mode.connect(lambda m, i=id: self.slider_mode.emit(i, m))
         row.slider_speed.connect(lambda s, i=id: self.slider_speed.emit(i, s))
+        row.t_range_changed.connect(lambda a, b, i=id: self.t_range_changed.emit(i, a, b))
+        row.label_changed.connect(lambda text, i=id: self.label_changed.emit(i, text))
+        row.point_options_changed.connect(
+            lambda s, j, f, i=id: self.point_options_changed.emit(i, s, j, f)
+        )
         return row
 
     def _on_drop(self, source: int, target: int, before: bool) -> None:
@@ -133,6 +141,18 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     def slider_row(self, id: int) -> SliderRow | None:
         row = self._rows.get(id)
         return row.slider_row() if row is not None else None
+
+    def set_options(
+        self,
+        id: int,
+        t_range: tuple[str, str] | None = None,
+        label: str | None = None,
+        point: tuple[str, bool, bool] | None = None,
+        t_hint: tuple[str, str] = ("0", "1"),
+    ) -> None:
+        row = self._rows.get(id)
+        if row is not None:
+            row.set_options(t_range, label, point, t_hint)
 
     def focus_row(self, id: int) -> None:
         row = self._rows.get(id)

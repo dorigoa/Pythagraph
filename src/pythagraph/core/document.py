@@ -20,6 +20,10 @@ class LineStyle:
     opacity: float = 1.0
     dash: str = "solid"  # "solid" | "dashed" | "dotted"
     visible: bool = True
+    # Point rows only (phase 5): marker shape and list options.
+    point_shape: str = "circle"  # "circle" | "ring" | "cross" | "square" | "diamond"
+    point_join: bool = False
+    point_fill: bool = False
 
 
 @dataclass
@@ -38,6 +42,12 @@ class ExpressionItem:
     text: str = ""
     style: LineStyle = field(default_factory=LineStyle)
     slider: SliderSpec | None = None
+    # Parameter interval of parametric/polar rows, as expression texts
+    # ("2pi" is fine); None means the default (0..1, or 0..period/12pi).
+    t_min: str | None = None
+    t_max: str | None = None
+    # Optional point label; ${name} is replaced by the value of `name`.
+    label: str | None = None
 
 
 Item = ExpressionItem
@@ -119,4 +129,7 @@ def _item_from_dict(data: dict[str, Any]) -> Item:
         text=str(data.get("text", "")),
         style=LineStyle(**(data.get("style") or {})),
         slider=SliderSpec(**slider) if slider else None,
+        t_min=data.get("t_min"),
+        t_max=data.get("t_max"),
+        label=data.get("label"),
     )

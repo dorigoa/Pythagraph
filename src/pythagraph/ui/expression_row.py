@@ -195,6 +195,9 @@ class ExpressionRow(QtWidgets.QWidget):
     slider_play = QtCore.Signal(bool)
     slider_mode = QtCore.Signal(str)
     slider_speed = QtCore.Signal(float)
+    t_range_changed = QtCore.Signal(str, str)  # min, max texts
+    label_changed = QtCore.Signal(str)
+    point_options_changed = QtCore.Signal(str, bool, bool)  # shape, join, fill
 
     def __init__(self, row_id: int, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -256,10 +259,70 @@ class ExpressionRow(QtWidgets.QWidget):
         self._slider.hide()
         grid.addWidget(self._slider, 3, 1, 1, 3)
 
-        grid.setRowStretch(4, 1)
+        self._options = self._make_options_bar()
+        grid.addWidget(self._options, 4, 1, 1, 3)
+
+        grid.setRowStretch(5, 1)
         grid.setColumnStretch(2, 1)
 
         self._popup: StylePopup | None = None
+
+    def _make_options_bar(self) -> QtWidgets.QWidget:
+        """Parameter interval, label and point options; shown per kind."""
+        bar = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+
+        self._t_caption = QtWidgets.QLabel(strings.ROW_T_RANGE + ":")
+        self._t_min = QtWidgets.QLineEdit()
+        self._t_min.setPlaceholderText("0")
+        self._t_min.setFixedWidth(64)
+        self._t_max = QtWidgets.QLineEdit()
+        self._t_max.setPlaceholderText("1")
+        self._t_max.setFixedWidth(64)
+        self._t_min.editingFinished.connect(self._emit_range)
+        self._t_max.editingFinished.connect(self._emit_range)
+        layout.addWidget(self._t_caption)
+        layout.addWidget(self._t_min)
+        self._t_dash = QtWidgets.QLabel("…")
+        layout.addWidget(self._t_dash)
+        layout.addWidget(self._t_max)
+
+        self._label_caption = QtWidgets.QLabel(strings.ROW_LABEL + ":")
+        self._label_edit = QtWidgets.QLineEdit()
+        self._label_edit.setPlaceholderText("${a}")
+        self._label_edit.editingFinished.connect(
+            lambda: self.label_changed.emit(self._label_edit.text())
+        )
+        layout.addWidget(self._label_caption)
+        layout.addWidget(self._label_edit, 1)
+
+        self._join_check = QtWidgets.QCheckBox(strings.POINT_JOIN)
+        self._fill_check = QtWidgets.QCheckBox(strings.POINT_FILL)
+        self._shape_combo = QtWidgets.QComboBox()
+        for key, label in strings.POINT_SHAPES:
+            self._shape_combo.addItem(label, key)
+        for widget in (self._join_check, self._fill_check, self._shape_combo):
+            widget.setStyleSheet("QCheckBox, QComboBox { color: #555; }")
+        self._join_check.stateChanged.connect(self._emit_point_options)
+        self._fill_check.stateChanged.connect(self._emit_point_options)
+        self._shape_combo.currentIndexChanged.connect(self._emit_point_options)
+        layout.addWidget(self._join_check)
+        layout.addWidget(self._fill_check)
+        layout.addWidget(self._shape_combo)
+
+        bar.hide()
+        return bar
+
+    def _emit_range(self) -> None:
+        self.t_range_changed.emit(self._t_min.text(), self._t_max.text())
+
+    def _emit_point_options(self) -> None:
+        shape = self._shape_combo.currentData() or "circle"
+        self.point_options_changed.emit(
+            str(shape), self._join_check.isChecked(), self._fill_check.isChecked()
+        )
 
     # -- public -----------------------------------------------------------------
 
@@ -312,6 +375,59 @@ class ExpressionRow(QtWidgets.QWidget):
         else:
             self._slider.set_spec(spec, value)
             self._slider.show()
+
+    def set_options(
+        self,
+        t_range: tuple[str, str] | None = None,
+        label: str | None = None,
+        point: tuple[str, bool, bool] | None = None,
+        t_hint: tuple[str, str] = ("0", "1"),
+    ) -> None:
+        """Show the parameter interval (parametric/polar), the label editor
+        (points) or the point options; ``None`` hides each group.
+        ``t_hint`` is the placeholder pair shown when the limits are empty."""
+        widgets = [
+            (
+                t_range is not None,
+                [self._t_caption, self._t_min, self._t_dash, self._t_max],
+            ),
+            (label is not None, [self._label_caption, self._label_edit]),
+            (
+                point is not None,
+                [self._join_check, self._fill_check, self._shape_combo],
+            ),
+        ]
+        any_visible = False
+        for visible, group in widgets:
+            for w in group:
+                w.setVisible(visible)
+            any_visible = any_visible or visible
+        if t_range is not None:
+            for w, text, hint in (
+                (self._t_min, t_range[0], t_hint[0]),
+                (self._t_max, t_range[1], t_hint[1]),
+            ):
+                w.setPlaceholderText(hint)
+                w.blockSignals(True)
+                if w.text() != text:
+                    w.setText(text)
+                w.blockSignals(False)
+        if label is not None:
+            self._label_edit.blockSignals(True)
+            if self._label_edit.text() != label:
+                self._label_edit.setText(label)
+            self._label_edit.blockSignals(False)
+        if point is not None:
+            shape, join, fill = point
+            self._shape_combo.blockSignals(True)
+            index = self._shape_combo.findData(shape)
+            self._shape_combo.setCurrentIndex(max(index, 0))
+            self._shape_combo.blockSignals(False)
+            for check, checked in ((self._join_check, join), (self._fill_check, fill)):
+                check.blockSignals(True)
+                check.setChecked(checked)
+                check.blockSignals(False)
+        self._options.setVisible(any_visible)
 
     def slider_row(self) -> SliderRow:
         return self._slider

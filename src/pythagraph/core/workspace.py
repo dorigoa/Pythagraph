@@ -252,6 +252,15 @@ class Workspace:
     def info(self, id: int) -> LineInfo | None:
         return self._info.get(id)
 
+    def value_node(self, id: int) -> Node | None:
+        """Right-hand node actually computed for the line (slider overrides
+        already applied), for snapshotting outside the UI-thread loop."""
+        return self._value_node.get(id)
+
+    def params(self, id: int) -> tuple[str, ...]:
+        """Parameter names when the line defines a function."""
+        return self._params.get(id, ())
+
     def value(self, id: int, samples: Mapping[str, np.ndarray] | None = None) -> Value:
         """Compute the value of a line (raises ``MathError`` if invalid)."""
         info = self._info.get(id)

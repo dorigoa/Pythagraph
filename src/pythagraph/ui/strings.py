@@ -21,6 +21,20 @@ ROW_PILL_STYLE = "cambia lo stile (tasto destro o pressione lunga)"
 ROW_NOT_DRAWN = "tipo non ancora disegnato"
 ROW_CREATE_SLIDER = "crea slider"
 ROW_CREATE_SLIDER_ALL = "tutti"
+ROW_T_RANGE = "intervallo di t"
+ROW_LABEL = "etichetta"
+
+POINT_JOIN = "unisci con linee"
+POINT_FILL = "riempi poligono"
+POINT_SHAPES: tuple[tuple[str, str], ...] = (
+    ("circle", "pieno"),
+    ("ring", "vuoto"),
+    ("cross", "croce"),
+    ("square", "quadrato"),
+    ("diamond", "rombo"),
+)
+
+TRACE_FORMAT = "({x}, {y})"
 
 STYLE_TITLE = "Stile della riga"
 STYLE_COLOR = "Colore"

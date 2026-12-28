@@ -1,23 +1,31 @@
-"""Glues document, workspace, sampling and canvas together.
+"""Glues document, workspace, background computation and canvas together.
 
 The panel edits the ``Document``; the document feeds the ``Workspace``;
-lines classified as curves are sampled uniformly and handed to the canvas
-as ``CurveSpec`` batches.  Typing refreshes 60 ms after the last key,
-slider drags refresh at most once per frame, pan and zoom resample every
-visible curve.
+drawable lines are snapshotted into jobs and computed in a single worker
+thread (:mod:`.compute`).  While the worker runs, the canvas keeps drawing
+the previous geometry transformed with the new view, so panning and zooming
+stay fluid.  Typing refreshes 60 ms after the last key; view changes
+resubmit sampling after a short debounce.
+
+The controller also handles the two canvas interactions that need the
+math: dragging points whose coordinates are literals or sliders, and the
+trace that follows the cursor along a curve, recomputed with the function
+at every move.
 """
 
 from __future__ import annotations
 
+import re
 import time
 
 import numpy as np
 from PySide6 import QtCore
 
-from ..core.ast import Equation, Name
+from ..core.ast import Equation, Name, Node, Num, Point, Unary
 from ..core.classify import LineKind
 from ..core.document import Document, ExpressionItem, LineStyle, SliderSpec
 from ..core.errors import MathError
+from ..core.printer import to_text
 from ..core.values import (
     KIND_COLOR,
     KIND_FUNCTION,
@@ -28,17 +36,41 @@ from ..core.values import (
 )
 from ..core.workspace import LineInfo, Workspace
 from ..render.lines2d import CurveSpec
-from ..sampling.explicit import MARGIN_PX, SAMPLES_PER_PX, sample_uniform_x, sample_uniform_y
+from ..render.points2d import PointSpec
+from ..sampling.triangulate import triangulate_polygon
 from . import strings
-from .canvas2d import Canvas2D
+from .canvas2d import Canvas2D, Handle
+from .compute import (
+    ComputeWorker,
+    CurveResult,
+    PointResult,
+    TraceInfo,
+    build_job,
+)
 from .expression_panel import ExpressionPanel
 from .style_popup import PALETTE, parse_hex
 
 DEBOUNCE_MS = 60
+VIEW_DEBOUNCE_MS = 60
 PLAY_INTERVAL_MS = 16
 PLAY_RUN_SECONDS = 3.0  # a speed-1 slider takes min -> max in 3 s
+MAX_FILLED_POLYGON = 2000
 
-DRAWABLE = {LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X, LineKind.FUNCTION_DEF}
+DRAWABLE = {
+    LineKind.EXPLICIT_Y,
+    LineKind.EXPLICIT_X,
+    LineKind.FUNCTION_DEF,
+    LineKind.PARAMETRIC,
+    LineKind.POLAR,
+    LineKind.POINT,
+}
+_TRACE_KINDS = {
+    LineKind.EXPLICIT_Y,
+    LineKind.EXPLICIT_X,
+    LineKind.PARAMETRIC,
+    LineKind.POLAR,
+}
+_PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 
 
 class Controller(QtCore.QObject):
@@ -59,17 +91,36 @@ class Controller(QtCore.QObject):
         self.canvas = canvas
 
         self._specs: dict[int, CurveSpec] = {}
+        self._point_specs: dict[int, PointSpec] = {}
+        self._geoms: dict[int, CurveResult | PointResult] = {}
+        self._traces: dict[int, TraceInfo] = {}
+        self._handles: dict[int, Handle] = {}
+        self._labels: list[tuple[float, float, str]] = []
+        self._seq: dict[int, int] = {}
         self._color_index = 0
         self._play_dirs: dict[int, int] = {}
         self._play_last = 0.0
+
+        self._worker = ComputeWorker(self)
+        self._worker.result_ready.connect(self._on_result)
+
+        self._trace_id: int | None = None
+        self._trace_grid_px: np.ndarray | None = None  # cached for nearest-t
+        self._trace_t: np.ndarray | None = None
+        self._drag_modes: tuple[object, object] | None = None
+        self._drag_modes_map: dict[int, tuple[object, object]] = {}
 
         self._sync_timer = QtCore.QTimer(self)
         self._sync_timer.setSingleShot(True)
         self._sync_timer.timeout.connect(self._sync_workspace)
 
+        self._view_timer = QtCore.QTimer(self)
+        self._view_timer.setSingleShot(True)
+        self._view_timer.timeout.connect(self._resample_all)
+
         self._draw_timer = QtCore.QTimer(self)
         self._draw_timer.setSingleShot(True)
-        self._draw_timer.timeout.connect(self._emit_curves)
+        self._draw_timer.timeout.connect(self._emit)
 
         self._play_timer = QtCore.QTimer(self)
         self._play_timer.setInterval(PLAY_INTERVAL_MS)
@@ -95,10 +146,23 @@ class Controller(QtCore.QObject):
         p.slider_play.connect(self._on_slider_play)
         p.slider_mode.connect(self._on_slider_mode)
         p.slider_speed.connect(self._on_slider_speed)
+        p.t_range_changed.connect(self._on_t_range)
+        p.label_changed.connect(self._on_label)
+        p.point_options_changed.connect(self._on_point_options)
         self.canvas.view_changed.connect(self._on_view_changed)
+        self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
+        self.canvas.handle_moved.connect(self._on_handle_moved)
+        self.canvas.handle_released.connect(self._on_handle_released)
+        self.canvas.press_fn = self._on_press
+        self.canvas.trace_fn = self._on_trace_move
+        self.canvas.trace_end_fn = self._on_trace_end
 
     def start(self) -> None:
         """Push the initial document into the workspace and draw."""
+        self._worker.start()
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._worker.stop)
         if not self.doc.items:
             self._new_item()
         self.panel.sync_rows(self.doc.items)
@@ -130,8 +194,9 @@ class Controller(QtCore.QObject):
         self._ensure_sliders()
         for id in changed:
             self._refresh_row(id)
+            self._sync_options(id)
         self._resample(changed)
-        self._schedule_curves()
+        self._schedule_emit()
 
     def _on_enter(self, id: int) -> None:
         self._sync_workspace()
@@ -154,6 +219,7 @@ class Controller(QtCore.QObject):
         index = self.doc.index(id)
         self.doc.remove(id)
         self.ws.remove_line(id)
+        self._forget(id)
         self._ensure_trailing_blank()
         for item in self.doc.items:
             self.ws.set_line(item.id, item.text)
@@ -180,6 +246,12 @@ class Controller(QtCore.QObject):
         self.ws.set_order(self.doc.ids())
         self._sync_workspace()
 
+    def _forget(self, id: int) -> None:
+        for store in (self._specs, self._point_specs, self._geoms, self._traces,
+                      self._handles, self._seq):
+            store.pop(id, None)
+        self._worker.forget(id)
+
     # -- style / visibility ---------------------------------------------------------
 
     def _on_visibility(self, id: int) -> None:
@@ -188,8 +260,15 @@ class Controller(QtCore.QObject):
             return
         item.style.visible = not item.style.visible
         self.panel.set_style(id, item.style)
-        self._resample({id})
-        self._emit_curves()
+        if item.style.visible:
+            self._rebuild_drawable(id)  # old geometry, while sampling runs
+            self._resample({id})
+        else:
+            self._specs.pop(id, None)
+            self._point_specs.pop(id, None)
+            self._handles.pop(id, None)
+            self._refresh_labels()
+            self._emit()
 
     def _on_style_requested(self, id: int) -> None:
         item = self.doc.item(id)
@@ -203,10 +282,13 @@ class Controller(QtCore.QObject):
         if item is None:
             return
         style.visible = item.style.visible
+        style.point_shape = item.style.point_shape
+        style.point_join = item.style.point_join
+        style.point_fill = item.style.point_fill
         item.style = style
         self.panel.set_style(id, item.style)
-        self._resample({id})
-        self._emit_curves()
+        self._rebuild_drawable(id)
+        self._emit()
 
     # -- create-slider buttons -------------------------------------------------------
 
@@ -261,7 +343,7 @@ class Controller(QtCore.QObject):
         self._expand_limits(id)
         self._refresh_all_infos()
         self._resample_all()
-        self._schedule_curves()
+        self._schedule_emit()
 
     def _expand_limits(self, id: int) -> None:
         item = self.doc.item(id)
@@ -353,10 +435,6 @@ class Controller(QtCore.QObject):
 
     # -- info labels -------------------------------------------------------------------
 
-    def _refresh_all(self) -> None:
-        for item in self.doc.items:
-            self._refresh_row(item.id)
-
     def _refresh_all_infos(self) -> None:
         for item in self.doc.items:
             info = self.ws.info(item.id)
@@ -432,80 +510,344 @@ class Controller(QtCore.QObject):
             return f"{v:.6g}"
         return f"{v:.4f}".rstrip("0").rstrip(".")
 
-    # -- curves ------------------------------------------------------------------------
+    # -- geometry from the worker -------------------------------------------------------
 
     def _is_drawable(self, info: LineInfo | None) -> bool:
         if info is None or info.error is not None:
             return False
         return (info.result.plot_as or info.kind) in DRAWABLE
 
+    def _view_state(self) -> tuple[float, float, float, float, float, float]:
+        view = self.canvas.view
+        xmin, ymin, xmax, ymax = view.bounds()
+        return (xmin, ymin, xmax, ymax, view.sx, view.sy)
+
     def _resample(self, ids: set[int]) -> None:
         for id in ids:
-            self._specs.pop(id, None)
             info = self.ws.info(id)
             item = self.doc.item(id)
             if not self._is_drawable(info) or item is None or not item.style.visible:
+                self._specs.pop(id, None)
+                self._point_specs.pop(id, None)
+                self._handles.pop(id, None)
                 continue
-            spec = self._build_spec(id, info, item)
-            if spec is not None:
-                self._specs[id] = spec
+            seq = self._seq[id] = self._seq.get(id, 0) + 1
+            try:
+                built = build_job(self.ws, item, info, seq, self._view_state())
+            except MathError:
+                built = None
+            if built is None:
+                self._specs.pop(id, None)
+                self._point_specs.pop(id, None)
+                self._handles.pop(id, None)
+                continue
+            self._worker.submit(built.job)
+            if built.trace is not None:
+                self._traces[id] = built.trace
 
     def _resample_all(self) -> None:
+        self._view_timer.stop()
         self._resample(set(self.ws.order()))
 
     def _on_view_changed(self) -> None:
-        self._resample_all()
-        self._emit_curves()
+        if self._trace_id is not None:
+            self._on_trace_end()
+        self._view_timer.start(VIEW_DEBOUNCE_MS)
 
-    def _schedule_curves(self) -> None:
+    def _on_result(self, id: int, seq: int, payload: object) -> None:
+        if self.doc.item(id) is None or seq != self._seq.get(id):
+            return
+        if payload is None:
+            self._geoms.pop(id, None)
+        elif isinstance(payload, (CurveResult, PointResult)):
+            self._geoms[id] = payload
+        else:
+            return
+        self._rebuild_drawable(id)
+        self._emit()
+
+    def _rebuild_drawable(self, id: int) -> None:
+        item = self.doc.item(id)
+        info = self.ws.info(id)
+        payload = self._geoms.get(id)
+        self._specs.pop(id, None)
+        self._point_specs.pop(id, None)
+        self._handles.pop(id, None)
+        if item is None or info is None or payload is None or not item.style.visible:
+            return
+        kind = info.result.plot_as or info.kind
+        if isinstance(payload, CurveResult) and kind in _TRACE_KINDS:
+            dash_on, dash_off = _dash_params(item.style)
+            self._specs[id] = CurveSpec(
+                segs=payload.segs,
+                groups=payload.groups,
+                color=parse_hex(item.style.color),
+                width_px=item.style.width,
+                opacity=item.style.opacity,
+                dash_on=dash_on,
+                dash_off=dash_off,
+            )
+        elif isinstance(payload, PointResult):
+            self._point_specs[id] = self._make_point_spec(item, payload)
+            handle = self._make_handle(id, item, info, payload)
+            if handle is not None:
+                self._handles[id] = handle
+        self._refresh_labels()
+
+    def _make_point_spec(self, item: ExpressionItem, result: PointResult) -> PointSpec:
+        style = item.style
+        pts = result.points
+        join = None
+        if style.point_join and pts.shape[0] >= 2:
+            segs = np.stack([pts[:-1], pts[1:]], axis=1)
+            groups = np.zeros(segs.shape[0], np.int32)
+            join = CurveSpec(
+                segs=segs, groups=groups, color=parse_hex(style.color),
+                width_px=style.width, opacity=style.opacity,
+            )
+        tri = None
+        if style.point_fill and 3 <= pts.shape[0] <= MAX_FILLED_POLYGON:
+            tri = triangulate_polygon(pts)
+            if tri.size == 0:
+                tri = None
+        return PointSpec(
+            points=pts,
+            shape=style.point_shape,
+            color=parse_hex(style.color),
+            opacity=style.opacity,
+            tri=tri,
+            join=join,
+        )
+
+    def _emit(self) -> None:
+        self._draw_timer.stop()
+        order = self.ws.order()
+        self.canvas.set_curves([self._specs[i] for i in order if i in self._specs])
+        self.canvas.set_points([self._point_specs[i] for i in order if i in self._point_specs])
+        self.canvas.set_handles(list(self._handles.values()))
+
+    def _schedule_emit(self) -> None:
         if not self._draw_timer.isActive():
             self._draw_timer.start()
 
-    def _emit_curves(self) -> None:
-        self._draw_timer.stop()
-        specs = [self._specs[i] for i in self.ws.order() if i in self._specs]
-        self.canvas.set_curves(specs)
+    # -- labels ---------------------------------------------------------------------
 
-    def _build_spec(
-        self, id: int, info: LineInfo, item: ExpressionItem
-    ) -> CurveSpec | None:
-        view = self.canvas.view
+    def _refresh_labels(self) -> None:
+        labels: list[tuple[float, float, str]] = []
+        for item in self.doc.items:
+            if not item.label or not item.style.visible:
+                continue
+            result = self._geoms.get(item.id)
+            if not isinstance(result, PointResult) or result.points.shape[0] == 0:
+                continue
+            text = self._expand_label(item.label)
+            x, y = result.points[0]
+            labels.append((float(x), float(y), text))
+        self._labels = labels
+        self.canvas.set_point_labels(labels)
+
+    def _expand_label(self, template: str) -> str:
+        def value_of(match: re.Match[str]) -> str:
+            line = self.ws.symbols.get(match.group(1))
+            if line is None:
+                return match.group(0)
+            try:
+                arr = expect_number(self.ws.value(line)).reshape(-1)
+            except MathError:
+                return match.group(0)
+            if arr.size == 0:
+                return match.group(0)
+            return self._format_number(float(arr[0]))
+
+        return _PLACEHOLDER.sub(value_of, template)
+
+    # -- options bar (t range, label, point options) ------------------------------------
+
+    def _sync_options(self, id: int) -> None:
+        item = self.doc.item(id)
+        info = self.ws.info(id)
+        if item is None or info is None:
+            return
         kind = info.result.plot_as or info.kind
-        n_samples = SAMPLES_PER_PX * (view.width_px + 2 * MARGIN_PX) + 1
-        xmin, ymin, xmax, ymax = view.bounds()
-        try:
-            if kind is LineKind.EXPLICIT_Y:
-                margin = MARGIN_PX * view.sx
-                segs, groups = sample_uniform_y(
-                    lambda x: expect_number(self.ws.plot_value(id, {"x": x})),
-                    xmin - margin,
-                    xmax + margin,
-                    n_samples,
-                )
-            elif kind is LineKind.EXPLICIT_X:
-                margin = MARGIN_PX * view.sy
-                segs, groups = sample_uniform_x(
-                    lambda y: expect_number(self.ws.plot_value(id, {"y": y})),
-                    ymin - margin,
-                    ymax + margin,
-                    n_samples,
-                )
+        t_range = None
+        t_hint = ("0", "1")
+        if kind in (LineKind.PARAMETRIC, LineKind.POLAR):
+            default = ("0", "1") if kind is LineKind.PARAMETRIC else ("0", "")
+            t_hint = ("0", "1") if kind is LineKind.PARAMETRIC else ("0", "periodo")
+            t_range = (
+                item.t_min if item.t_min is not None else default[0],
+                item.t_max if item.t_max is not None else default[1],
+            )
+        label = item.label if kind is LineKind.POINT else None
+        point = None
+        if kind is LineKind.POINT:
+            point = (item.style.point_shape, item.style.point_join, item.style.point_fill)
+        self.panel.set_options(id, t_range, label, point, t_hint)
+
+    def _on_t_range(self, id: int, lo: str, hi: str) -> None:
+        item = self.doc.item(id)
+        if item is None:
+            return
+        item.t_min = lo.strip() or None
+        item.t_max = hi.strip() or None
+        self._resample({id})
+
+    def _on_label(self, id: int, text: str) -> None:
+        item = self.doc.item(id)
+        if item is None:
+            return
+        item.label = text.strip() or None
+        self._refresh_labels()
+
+    def _on_point_options(self, id: int, shape: str, join: bool, fill: bool) -> None:
+        item = self.doc.item(id)
+        if item is None:
+            return
+        item.style.point_shape = shape
+        item.style.point_join = join
+        item.style.point_fill = fill
+        self._rebuild_drawable(id)
+        self._emit()
+
+    # -- draggable points ---------------------------------------------------------------
+
+    def _coord_mode(self, node: Node | None) -> tuple[str, int] | None:
+        """``("literal", -1)`` or ``("slider", line id)`` for a coordinate."""
+        if isinstance(node, Num):
+            return ("literal", -1)
+        if isinstance(node, Unary) and node.op == "-" and isinstance(node.operand, Num):
+            return ("literal", -1)
+        if isinstance(node, Name):
+            line = self.ws.symbols.get(node.name)
+            if line is not None:
+                info = self.ws.info(line)
+                if info is not None and info.slider:
+                    return ("slider", line)
+        return None
+
+    def _make_handle(
+        self, id: int, item: ExpressionItem, info: LineInfo, result: PointResult
+    ) -> Handle | None:
+        node = self.ws.value_node(id)
+        if not isinstance(node, Point) or len(node.coords) != 2:
+            return None
+        if result.points.shape[0] != 1:
+            return None
+        modes = (self._coord_mode(node.coords[0]), self._coord_mode(node.coords[1]))
+        if modes[0] is None and modes[1] is None:
+            return None
+        self._drag_modes_map[id] = modes
+        x, y = result.points[0]
+        return Handle(id, float(x), float(y))
+
+    def _on_handle_grabbed(self, key: object) -> None:
+        if isinstance(key, int):
+            self._drag_modes = self._drag_modes_map.get(key)
+
+    def _on_handle_moved(self, key: object, wx: float, wy: float) -> None:
+        if not isinstance(key, int) or self._drag_modes is None:
+            return
+        item = self.doc.item(key)
+        if item is None:
+            return
+        modes = self._drag_modes
+        for index, (value, mode) in enumerate(zip((wx, wy), modes, strict=True)):
+            if mode is None:
+                continue  # locked coordinate: stays put
+            kind, line_id = mode
+            if kind == "slider":
+                self._on_slider_value(line_id, float(value))
             else:
-                return None
-        except (MathError, ValueError, ZeroDivisionError):
-            return None
-        if segs.shape[0] == 0:
-            return None
-        dash_on, dash_off = _dash_params(item.style)
-        return CurveSpec(
-            segs=segs,
-            groups=groups,
-            color=parse_hex(item.style.color),
-            width_px=item.style.width,
-            opacity=item.style.opacity,
-            dash_on=dash_on,
-            dash_off=dash_off,
+                self._replace_literal(key, index, float(value))
+
+    def _on_handle_released(self, key: object) -> None:
+        self._drag_modes = None
+
+    def _replace_literal(self, id: int, index: int, value: float) -> None:
+        """Write a dragged coordinate back into the row text."""
+        item = self.doc.item(id)
+        node = self.ws.value_node(id)
+        if item is None or not isinstance(node, Point) or len(node.coords) != 2:
+            return
+        coords = list(node.coords)
+        coords[index] = Num(round(value, 10))
+        new_point = Point(tuple(coords), node.start, node.end)
+        info = self.ws.info(id)
+        original = info.node if info is not None else None
+        if isinstance(original, Equation) and isinstance(original.left, Name):
+            new_node: Node = Equation(original.left, new_point, original.start, original.end)
+        else:
+            new_node = new_point
+        item.text = to_text(new_node)
+        self.panel.set_text(id, item.text)
+        self.ws.set_line(id, item.text)
+        changed = self.ws.update()
+        self._after_update(changed | {id})
+
+    # -- trace ------------------------------------------------------------------------
+
+    def _on_press(self, px: float, py: float) -> bool:
+        """Press on a curve? The trace then follows the cursor."""
+        view = self.canvas.view
+        best_id: int | None = None
+        best_d = 10.0 * self.canvas.get_pixel_ratio()
+        for id, payload in self._geoms.items():
+            if not isinstance(payload, CurveResult) or id not in self._specs:
+                continue
+            pts = view.world_to_px(payload.segs.reshape(-1, 2))
+            d = np.linalg.norm(pts - np.array([px, py]), axis=1)
+            m = float(d.min()) if d.size else np.inf
+            if m < best_d:
+                best_d, best_id = m, id
+        if best_id is None:
+            return False
+        self._trace_id = best_id
+        self._trace_grid_px = None
+        self._trace_t = None
+        info = self._traces.get(best_id)
+        if info is not None and info.kind in (LineKind.PARAMETRIC, LineKind.POLAR):
+            payload = self._geoms[best_id]
+            assert isinstance(payload, CurveResult)
+            self._trace_t = payload.t
+            # Cache the curve at the grid points: the nearest one to the
+            # cursor picks the parameter, whose value is then recomputed.
+            self._trace_grid_px = view.world_to_px(
+                info.world(payload.t)[0].T
+            )
+        self._on_trace_move(px, py)
+        return True
+
+    def _on_trace_move(self, px: float, py: float) -> None:
+        if self._trace_id is None or self._trace_id not in self._traces:
+            return
+        info = self._traces[self._trace_id]
+        view = self.canvas.view
+        wx, wy = view.px_to_world((px, py))
+        if info.kind is LineKind.EXPLICIT_Y:
+            t = np.array([float(wx)], dtype=np.float64)
+        elif info.kind is LineKind.EXPLICIT_X:
+            t = np.array([float(wy)], dtype=np.float64)
+        else:
+            if self._trace_grid_px is None or self._trace_t is None:
+                return
+            d = np.linalg.norm(self._trace_grid_px - np.array([px, py]), axis=1)
+            t = self._trace_t[int(np.argmin(d)) : int(np.argmin(d)) + 1]
+        coords = info.world(t)[0, :, 0]  # re-evaluated, never interpolated
+        x, y = float(coords[0]), float(coords[1])
+        if not np.isfinite([x, y]).all():
+            self.canvas.set_trace(None)
+            return
+        point_px = view.world_to_px(np.array([x, y]))
+        text = strings.TRACE_FORMAT.format(
+            x=self._format_number(x), y=self._format_number(y)
         )
+        self.canvas.set_trace(float(point_px[0]), float(point_px[1]), text)
+
+    def _on_trace_end(self) -> None:
+        self._trace_id = None
+        self._trace_grid_px = None
+        self._trace_t = None
+        self.canvas.set_trace(None)
 
 
 def _dash_params(style: LineStyle) -> tuple[float, float]:
