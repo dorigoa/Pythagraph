@@ -35,6 +35,7 @@ from ..core.values import (
     expect_number,
 )
 from ..core.workspace import LineInfo, Workspace
+from ..render.fill2d import RegionSpec
 from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..sampling.triangulate import triangulate_polygon
@@ -43,7 +44,9 @@ from .canvas2d import Canvas2D, Handle
 from .compute import (
     ComputeWorker,
     CurveResult,
+    ImplicitResult,
     PointResult,
+    RegionResult,
     TraceInfo,
     build_job,
 )
@@ -52,9 +55,12 @@ from .style_popup import PALETTE, parse_hex
 
 DEBOUNCE_MS = 60
 VIEW_DEBOUNCE_MS = 60
+FINE_DELAY_MS = 180  # quiet time after a drag before sampling at 1 px
 PLAY_INTERVAL_MS = 16
 PLAY_RUN_SECONDS = 3.0  # a speed-1 slider takes min -> max in 3 s
 MAX_FILLED_POLYGON = 2000
+REGION_OPACITY = 0.25  # fill opacity of inequality regions
+DEGENERATE_DOT_PX = 2.5  # radius of isolated degenerate solutions
 
 DRAWABLE = {
     LineKind.EXPLICIT_Y,
@@ -63,6 +69,8 @@ DRAWABLE = {
     LineKind.PARAMETRIC,
     LineKind.POLAR,
     LineKind.POINT,
+    LineKind.IMPLICIT,
+    LineKind.INEQUALITY,
 }
 _TRACE_KINDS = {
     LineKind.EXPLICIT_Y,
@@ -90,9 +98,11 @@ class Controller(QtCore.QObject):
         self.panel = panel
         self.canvas = canvas
 
-        self._specs: dict[int, CurveSpec] = {}
+        self._specs: dict[int, list[CurveSpec]] = {}
         self._point_specs: dict[int, PointSpec] = {}
-        self._geoms: dict[int, CurveResult | PointResult] = {}
+        self._regions: dict[int, RegionSpec] = {}
+        self._geoms: dict[int, object] = {}
+        self._coarse = False  # dragging: implicit cells of 2 px instead of 1
         self._traces: dict[int, TraceInfo] = {}
         self._handles: dict[int, Handle] = {}
         self._labels: list[tuple[float, float, str]] = []
@@ -117,6 +127,10 @@ class Controller(QtCore.QObject):
         self._view_timer = QtCore.QTimer(self)
         self._view_timer.setSingleShot(True)
         self._view_timer.timeout.connect(self._resample_all)
+
+        self._fine_timer = QtCore.QTimer(self)
+        self._fine_timer.setSingleShot(True)
+        self._fine_timer.timeout.connect(self._go_fine)
 
         self._draw_timer = QtCore.QTimer(self)
         self._draw_timer.setSingleShot(True)
@@ -247,8 +261,8 @@ class Controller(QtCore.QObject):
         self._sync_workspace()
 
     def _forget(self, id: int) -> None:
-        for store in (self._specs, self._point_specs, self._geoms, self._traces,
-                      self._handles, self._seq):
+        for store in (self._specs, self._point_specs, self._regions,
+                      self._geoms, self._traces, self._handles, self._seq):
             store.pop(id, None)
         self._worker.forget(id)
 
@@ -266,6 +280,7 @@ class Controller(QtCore.QObject):
         else:
             self._specs.pop(id, None)
             self._point_specs.pop(id, None)
+            self._regions.pop(id, None)
             self._handles.pop(id, None)
             self._refresh_labels()
             self._emit()
@@ -342,6 +357,7 @@ class Controller(QtCore.QObject):
             self.panel.set_text(id, item.text)
         self._expand_limits(id)
         self._refresh_all_infos()
+        self._mark_coarse()
         self._resample_all()
         self._schedule_emit()
 
@@ -463,6 +479,14 @@ class Controller(QtCore.QObject):
         kind = info.result.plot_as or info.kind
         if kind in (LineKind.VALUE, LineKind.VALUE_DEF):
             return self._value_text(id)
+        if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
+            payload = self._geoms.get(id)
+            status = getattr(payload, "status", None)
+            if status == "identity":
+                return strings.ROW_ALWAYS_TRUE, False
+            if status == "undefined":
+                return strings.ROW_UNDEFINED, False
+            return "", False
         if kind in DRAWABLE or kind is LineKind.EMPTY:
             return "", False
         return strings.ROW_NOT_DRAWN, False
@@ -529,16 +553,20 @@ class Controller(QtCore.QObject):
             if not self._is_drawable(info) or item is None or not item.style.visible:
                 self._specs.pop(id, None)
                 self._point_specs.pop(id, None)
+                self._regions.pop(id, None)
                 self._handles.pop(id, None)
                 continue
             seq = self._seq[id] = self._seq.get(id, 0) + 1
             try:
-                built = build_job(self.ws, item, info, seq, self._view_state())
+                built = build_job(
+                    self.ws, item, info, seq, self._view_state(), self._coarse
+                )
             except MathError:
                 built = None
             if built is None:
                 self._specs.pop(id, None)
                 self._point_specs.pop(id, None)
+                self._regions.pop(id, None)
                 self._handles.pop(id, None)
                 continue
             self._worker.submit(built.job)
@@ -552,18 +580,33 @@ class Controller(QtCore.QObject):
     def _on_view_changed(self) -> None:
         if self._trace_id is not None:
             self._on_trace_end()
+        self._mark_coarse()
         self._view_timer.start(VIEW_DEBOUNCE_MS)
+
+    def _mark_coarse(self) -> None:
+        """While dragging, heavy lines sample at 2 px; after the quiet
+        period :meth:`_go_fine` re-samples them at 1 px."""
+        self._coarse = True
+        self._fine_timer.start(FINE_DELAY_MS)
+
+    def _go_fine(self) -> None:
+        if self._coarse:
+            self._coarse = False
+            self._resample_all()
 
     def _on_result(self, id: int, seq: int, payload: object) -> None:
         if self.doc.item(id) is None or seq != self._seq.get(id):
             return
         if payload is None:
             self._geoms.pop(id, None)
-        elif isinstance(payload, (CurveResult, PointResult)):
+        elif isinstance(payload, (CurveResult, PointResult, ImplicitResult, RegionResult)):
             self._geoms[id] = payload
         else:
             return
         self._rebuild_drawable(id)
+        info = self.ws.info(id)
+        if info is not None and info.kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
+            self._refresh_row(id)  # status messages like "sempre vera"
         self._emit()
 
     def _rebuild_drawable(self, id: int) -> None:
@@ -572,13 +615,62 @@ class Controller(QtCore.QObject):
         payload = self._geoms.get(id)
         self._specs.pop(id, None)
         self._point_specs.pop(id, None)
+        self._regions.pop(id, None)
         self._handles.pop(id, None)
         if item is None or info is None or payload is None or not item.style.visible:
             return
         kind = info.result.plot_as or info.kind
         if isinstance(payload, CurveResult) and kind in _TRACE_KINDS:
             dash_on, dash_off = _dash_params(item.style)
-            self._specs[id] = CurveSpec(
+            self._specs[id] = [
+                CurveSpec(
+                    segs=payload.segs,
+                    groups=payload.groups,
+                    color=parse_hex(item.style.color),
+                    width_px=item.style.width,
+                    opacity=item.style.opacity,
+                    dash_on=dash_on,
+                    dash_off=dash_off,
+                )
+            ]
+        elif isinstance(payload, PointResult):
+            self._point_specs[id] = self._make_point_spec(item, payload)
+            handle = self._make_handle(id, item, info, payload)
+            if handle is not None:
+                self._handles[id] = handle
+        elif isinstance(payload, ImplicitResult):
+            self._specs[id] = self._implicit_specs(item, payload)
+            if payload.points.shape[0]:
+                self._point_specs[id] = PointSpec(
+                    points=payload.points,
+                    shape="circle",
+                    color=parse_hex(item.style.color),
+                    opacity=item.style.opacity,
+                    radius_px=DEGENERATE_DOT_PX,
+                )
+        elif isinstance(payload, RegionResult):
+            self._specs[id] = self._border_specs(item, payload)
+            color = parse_hex(item.style.color)
+            opacity = REGION_OPACITY * item.style.opacity
+            if payload.tri is not None and payload.tri.size:
+                self._regions[id] = RegionSpec(
+                    tri=payload.tri, color=color, opacity=opacity
+                )
+            elif payload.mask is not None:
+                self._regions[id] = RegionSpec(
+                    mask=payload.mask, snap=payload.snap, color=color,
+                    opacity=opacity,
+                )
+        self._refresh_labels()
+
+    def _implicit_specs(
+        self, item: ExpressionItem, payload: ImplicitResult
+    ) -> list[CurveSpec]:
+        if payload.status != "ok" or payload.segs.shape[0] == 0:
+            return []
+        dash_on, dash_off = _dash_params(item.style)
+        return [
+            CurveSpec(
                 segs=payload.segs,
                 groups=payload.groups,
                 color=parse_hex(item.style.color),
@@ -587,12 +679,33 @@ class Controller(QtCore.QObject):
                 dash_on=dash_on,
                 dash_off=dash_off,
             )
-        elif isinstance(payload, PointResult):
-            self._point_specs[id] = self._make_point_spec(item, payload)
-            handle = self._make_handle(id, item, info, payload)
-            if handle is not None:
-                self._handles[id] = handle
-        self._refresh_labels()
+        ]
+
+    def _border_specs(
+        self, item: ExpressionItem, payload: RegionResult
+    ) -> list[CurveSpec]:
+        if payload.status not in ("ok",):
+            return []
+        specs = []
+        for segs, groups, strict in payload.borders:
+            if segs.shape[0] == 0:
+                continue
+            if strict:
+                dash_on, dash_off = 9.0, 6.0
+            else:
+                dash_on, dash_off = _dash_params(item.style)
+            specs.append(
+                CurveSpec(
+                    segs=segs,
+                    groups=groups,
+                    color=parse_hex(item.style.color),
+                    width_px=item.style.width,
+                    opacity=item.style.opacity,
+                    dash_on=dash_on,
+                    dash_off=dash_off,
+                )
+            )
+        return specs
 
     def _make_point_spec(self, item: ExpressionItem, result: PointResult) -> PointSpec:
         style = item.style
@@ -622,7 +735,13 @@ class Controller(QtCore.QObject):
     def _emit(self) -> None:
         self._draw_timer.stop()
         order = self.ws.order()
-        self.canvas.set_curves([self._specs[i] for i in order if i in self._specs])
+        curves: list[CurveSpec] = []
+        for i in order:
+            curves.extend(self._specs.get(i, ()))
+        self.canvas.set_curves(curves)
+        self.canvas.set_regions(
+            [self._regions[i] for i in order if i in self._regions]
+        )
         self.canvas.set_points([self._point_specs[i] for i in order if i in self._point_specs])
         self.canvas.set_handles(list(self._handles.values()))
 

@@ -23,6 +23,7 @@ import numpy as np
 from PySide6 import QtCore
 
 from ..core.ast import (
+    Binary,
     Compare,
     Equation,
     Name,
@@ -42,7 +43,9 @@ from ..core.values import Value, expect_number, expect_point
 from ..core.workspace import LineInfo, Workspace
 from ..sampling.adaptive import MARGIN_PX, SamplingCancelled
 from ..sampling.explicit import sample_explicit_x, sample_explicit_y
+from ..sampling.implicit import DRAG_CELL_PX, FINAL_CELL_PX, sample_implicit
 from ..sampling.parametric import polar_period, sample_parametric, sample_polar
+from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
 
 MAX_INLINE_NODES = 30_000
 MAX_POINTS = 50_000
@@ -62,6 +65,34 @@ class CurveResult:
 @dataclass
 class PointResult:
     points: np.ndarray  # (n, 2) world float64, non-finite rows removed
+
+
+@dataclass
+class ImplicitResult:
+    """Curve of ``F(x, y) = 0``: segments, isolated degenerate dots, and
+    a status (``"ok"``, ``"identity"``, ``"undefined"``)."""
+
+    segs: np.ndarray  # (n, 2, 2) world float64
+    groups: np.ndarray  # (n,) int32, contiguous runs
+    points: np.ndarray  # (p, 2) world float64
+    status: str
+
+
+@dataclass
+class RegionResult:
+    """Filled region of an inequality plus its borders.
+
+    ``tri`` (world float64) fills explicit bands, ``mask`` the general
+    condition on 2-px cells; ``snap`` is the view captured with the mask.
+    Each border is ``(segs, groups, strict)`` with strict meaning the
+    dashed kind.
+    """
+
+    tri: np.ndarray | None
+    mask: np.ndarray | None
+    snap: tuple[float, float, float, float, float, float] | None
+    borders: list[tuple[np.ndarray, np.ndarray, bool]]
+    status: str
 
 
 @dataclass
@@ -221,15 +252,121 @@ def _world_fn(node: Node, gsnap: dict[str, Value], var: str, kind: LineKind) -> 
     return world
 
 
+# -- implicit curves and inequalities ----------------------------------------
+
+_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
+_CMP = {"<": np.less, ">": np.greater, "<=": np.less_equal, ">=": np.greater_equal}
+# The evaluator counts operations per Env: large grids are evaluated in
+# chunks with a fresh Env each, so a big screen never hits MAX_OPS.
+_EVAL_CHUNK = 1_000_000
+
+
+def _xy_fn(node: Node, gsnap: dict[str, Value]) -> Callable:
+    """Vectorized ``F(x, y)`` over float64 arrays of any shape."""
+
+    def f(xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        xs = np.asarray(xs, dtype=np.float64)
+        ys = np.asarray(ys, dtype=np.float64)
+        shape = xs.shape
+        flat_x = xs.reshape(-1)
+        flat_y = ys.reshape(-1)
+        out = np.empty(flat_x.shape, dtype=np.float64)
+        for start in range(0, out.size, _EVAL_CHUNK):
+            sl = slice(start, min(start + _EVAL_CHUNK, out.size))
+            with np.errstate(all="ignore"):
+                data = expect_number(
+                    evaluate(node, Env({"x": flat_x[sl], "y": flat_y[sl]},
+                                       globals=gsnap))
+                )
+            arr = np.asarray(data, dtype=np.float64)
+            out[sl] = np.broadcast_to(arr, flat_x[sl].shape).reshape(-1)
+        return out.reshape(shape)
+
+    return f
+
+
+def _atomic_comparisons(nodes: list[Node]) -> list[tuple[Node, Node, str]]:
+    """Every adjacent ``left OP right`` pair, deduplicated."""
+    seen: list[tuple[Node, Node, str]] = []
+    for node in nodes:
+        for n in walk(node):
+            if not isinstance(n, Compare):
+                continue
+            for op, left, right in zip(n.ops, n.operands, n.operands[1:], strict=True):
+                key = (left, right, op)
+                if key not in seen:
+                    seen.append(key)
+    return seen
+
+
+def _restriction_comparisons(node: Node) -> list[tuple[Node, Node, str]]:
+    """Comparisons coming from ``{ ... }`` restrictions only."""
+    conditions: list[Node] = []
+    for n in walk(node):
+        if isinstance(n, Restrict):
+            conditions.append(n.condition)
+    return _atomic_comparisons(conditions)
+
+
+def _condition_fn(
+    atomics: list[tuple[Node, Node, str]], gsnap: dict[str, Value]
+) -> Callable[[np.ndarray], np.ndarray]:
+    """Bool mask of the conjunction of ``atomics`` at world points."""
+
+    def cond(pts: np.ndarray) -> np.ndarray:
+        pts = np.asarray(pts, dtype=np.float64)
+        out = np.ones(pts.shape[0], dtype=bool)
+        for start in range(0, pts.shape[0], _EVAL_CHUNK):
+            sl = slice(start, min(start + _EVAL_CHUNK, pts.shape[0]))
+            xs, ys = pts[sl, 0], pts[sl, 1]
+            acc = np.ones(xs.shape, dtype=bool)
+            with np.errstate(all="ignore"):
+                for left, right, op in atomics:
+                    env = Env({"x": xs, "y": ys}, globals=gsnap)
+                    a = np.asarray(expect_number(evaluate(left, env)), dtype=np.float64)
+                    b = np.asarray(expect_number(evaluate(right, env)), dtype=np.float64)
+                    a, b = np.broadcast_arrays(a, b)
+                    acc &= _CMP[op](a, b)
+            out[sl] = acc
+        return out
+
+    return cond
+
+
+def _find_equation(node: Node) -> Equation | None:
+    for n in walk(node):
+        if isinstance(n, Equation):
+            return n
+    return None
+
+
+def _explicit_form(node: Node) -> tuple[str, str, Node] | None:
+    """``("x" | "y", op, g)`` meaning ``var OP g(other)``, else ``None``."""
+    if not isinstance(node, Compare) or len(node.ops) != 1:
+        return None
+    op = node.ops[0]
+    left, right = node.operands
+    for known, other, flip in ((left, right, op), (right, left, _FLIP[op])):
+        if (
+            isinstance(known, Name)
+            and known.name in ("x", "y")
+            and known.name not in free_names(other)
+        ):
+            return (known.name, flip, other)
+    return None
+
+
 def build_job(
     ws: Workspace,
     item: ExpressionItem,
     info: LineInfo,
     seq: int,
     view: ViewState,
+    coarse: bool = False,
 ) -> Built | None:
     """Prepare a snapshot job for one drawable line; ``None`` when the
-    line cannot be turned into geometry."""
+    line cannot be turned into geometry.  ``coarse`` samples while the
+    slider or the view is being dragged (larger final cells)."""
     kind = info.result.plot_as or info.kind
     node = ws.value_node(info.id)
     if node is None:
@@ -237,6 +374,7 @@ def build_job(
     xmin, ymin, xmax, ymax, sx, sy = view
     mx = MARGIN_PX * sx
     my = MARGIN_PX * sy
+    target_px = DRAG_CELL_PX if coarse else FINAL_CELL_PX
     gsnap = _globals_snapshot(ws)
     node = _inline_variables(node, _var_nodes(ws))
 
@@ -315,6 +453,82 @@ def build_job(
             pts = np.stack(cols[:2], axis=1)[:MAX_POINTS]
             keep = np.isfinite(pts).all(axis=1)
             return PointResult(pts[keep])
+
+    elif kind is LineKind.IMPLICIT:
+        eq = _find_equation(node)
+        if eq is None:
+            return None
+        curve = _xy_fn(Binary("-", eq.left, eq.right, eq.start, eq.end), gsnap)
+        restr = _restriction_comparisons(node)
+        clip = _condition_fn(restr, gsnap) if restr else None
+
+        def compute(cancel: Callable[[], bool]) -> ImplicitResult:
+            segs, groups, dots, status = sample_implicit(
+                curve, xmin, ymin, xmax, ymax, sx, sy,
+                target_px=target_px, cancel=cancel,
+            )
+            if status == "ok" and clip is not None:
+                segs, groups = clip_segments(segs, groups, clip)
+                if dots.shape[0]:
+                    dots = dots[clip(dots)]
+            return ImplicitResult(segs, groups, dots, status)
+
+    elif kind is LineKind.INEQUALITY:
+        top = node.expr if isinstance(node, Restrict) else node
+        has_restriction = any(isinstance(n, Restrict) for n in walk(node))
+        atomics = _atomic_comparisons([node])
+        if not atomics:
+            return None
+        cond = _condition_fn(atomics, gsnap)
+
+        def compute(cancel: Callable[[], bool]) -> RegionResult:
+            explicit = None if has_restriction else _explicit_form(top)
+            if explicit is not None:
+                var, op, gnode = explicit
+                dep = _number_fn(gnode, gsnap, var)
+                anchors = constant_bounds(gnode, var)
+                if var == "x":
+                    csegs, cgroups, _ = sample_explicit_y(
+                        dep, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my,
+                        anchors, cancel,
+                    )
+                    axis, edge = 1, (ymin if op in ("<", "<=") else ymax)
+                else:
+                    csegs, cgroups, _ = sample_explicit_x(
+                        dep, ymin - my, ymax + my, sx, sy, xmin - mx, xmax + mx,
+                        anchors, cancel,
+                    )
+                    axis, edge = 0, (xmin if op in ("<", "<=") else xmax)
+                tri = bands(csegs, cgroups, axis, edge)
+                strict = op in ("<", ">")
+                return RegionResult(
+                    tri=tri, mask=None, snap=None,
+                    borders=[(csegs, cgroups, strict)], status="ok",
+                )
+            cx = 0.5 * (xmin + xmax)
+            cy = 0.5 * (ymin + ymax)
+            w_px = max(int(round((xmax - xmin) / sx)), 1)
+            h_px = max(int(round((ymax - ymin) / sy)), 1)
+            mask = mask_grid(cond, cx, cy, sx, sy, w_px, h_px)
+            if not mask.any():
+                return RegionResult(None, None, None, [], "empty")
+            if bool(mask.all()):
+                return RegionResult(None, None, None, [], "identity")
+            borders: list[tuple[np.ndarray, np.ndarray, bool]] = []
+            for left, right, op in atomics:
+                if cancel():
+                    raise SamplingCancelled
+                fn = _xy_fn(Binary("-", left, right, left.start, right.end), gsnap)
+                bs, bg, _dots, status = sample_implicit(
+                    fn, xmin, ymin, xmax, ymax, sx, sy,
+                    target_px=target_px, cancel=cancel,
+                )
+                if status != "ok" or bs.shape[0] == 0:
+                    continue
+                keep = border_keep(bs, cond, fn, sx, sy)
+                borders.append((bs[keep], bg[keep], op in ("<", ">")))
+            snap = (cx, cy, float(sx), float(sy), float(w_px), float(h_px))
+            return RegionResult(None, mask, snap, borders, "ok")
 
     else:
         return None

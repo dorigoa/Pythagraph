@@ -1,7 +1,8 @@
 """Interactive 2D cartesian plane widget.
 
-Grid, axes and labels over a wgpu canvas: drag to pan, wheel to zoom at the
-cursor (Shift = only x, Ctrl = only y), double click to reset the view.
+Grid, inequality regions, curves and points over a wgpu canvas: drag to
+pan, wheel to zoom at the cursor (Shift = only x, Ctrl = only y), double
+click to reset the view.
 Redraws only on request, never in a continuous loop.
 
 Pointer priority: a press inside ``GRAB_PX`` logical pixels of a point
@@ -29,6 +30,7 @@ from rendercanvas.qt import QRenderWidget
 
 from ..render import grid2d
 from ..render.composite2d import Composite2D
+from ..render.fill2d import RegionRenderer, RegionSpec, mask_uv_transform
 from ..render.gpu import get_adapter, get_device
 from ..render.lines2d import CurveSpec, LineRenderer
 from ..render.points2d import FillRenderer, PointRenderer, PointSpec, shape_id
@@ -131,12 +133,16 @@ class Canvas2D(QRenderWidget):
         self._composite = Composite2D(self._device, self._fmt)
         self._markers = PointRenderer(self._device, self._fmt)
         self._fills = FillRenderer(self._device, self._fmt)
+        self._regions_gpu = RegionRenderer(self._device, self._fmt)
+        # One r8unorm texture per inequality row, reused across frames.
+        self._mask_texs: list[tuple[int, int, wgpu.GPUTexture]] = []
 
         width_px, height_px = self.get_physical_size()
         self.view = View2D(width_px, height_px)
         self._overlay = _LabelOverlay(self)
 
         self._curves: list[CurveSpec] = []
+        self._regions: list[RegionSpec] = []
         self._points: list[PointSpec] = []
         self._point_labels: list[tuple[float, float, str]] = []  # world x, y
         self._handles: list[Handle] = []
@@ -175,6 +181,11 @@ class Canvas2D(QRenderWidget):
     def set_curves(self, specs: list[CurveSpec]) -> None:
         """Curve batches in world coordinates; redraws immediately."""
         self._curves = specs
+        self.request_draw()
+
+    def set_regions(self, specs: list[RegionSpec]) -> None:
+        """Inequality regions (triangles or mask snapshots) under curves."""
+        self._regions = specs
         self.request_draw()
 
     def set_points(self, specs: list[PointSpec]) -> None:
@@ -304,6 +315,7 @@ class Canvas2D(QRenderWidget):
         self._composite.begin_frame()
         self._markers.begin_frame()
         self._fills.begin_frame()
+        self._regions_gpu.begin_frame()
         self._composite.ensure_size(w_px, h_px)
         enc = self._device.create_command_encoder()
 
@@ -326,6 +338,8 @@ class Canvas2D(QRenderWidget):
         self._lines.draw(rp, axes, AXIS_COLOR, AXIS_WIDTH_PX)
         rp.end()
 
+        self._draw_regions(enc, texture, w_px, h_px)
+
         for spec in self._curves:
             prepared = self._prepare_curve(spec, w_px, h_px)
             if prepared is None:
@@ -336,6 +350,72 @@ class Canvas2D(QRenderWidget):
         self._draw_points(enc, texture, w_px, h_px)
         self._device.queue.submit([enc.finish()])
         self._overlay.set_labels(labels)
+
+    def _draw_regions(
+        self,
+        enc: GPUEncoder,
+        texture: wgpu.GPUTexture,
+        w_px: int,
+        h_px: int,
+    ) -> None:
+        if not self._regions:
+            return
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": texture.create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            ]
+        )
+        self._fills.set_size(w_px, h_px)
+        view = self.view
+        for index, spec in enumerate(self._regions):
+            if spec.tri is not None and spec.tri.size:
+                pts_px = view.world_to_px(spec.tri.reshape(-1, 2))
+                keep = np.isfinite(pts_px).all(axis=1)
+                if keep.any():
+                    self._fills.draw(
+                        rp,
+                        np.ascontiguousarray(pts_px[keep], np.float32),
+                        (*spec.color, spec.opacity),
+                    )
+            if spec.mask is not None and spec.snap is not None:
+                texture_mask = self._ensure_mask_texture(index, spec.mask)
+                base, slope = mask_uv_transform(
+                    spec.snap,
+                    view.cx,
+                    view.cy,
+                    view.sx,
+                    view.sy,
+                    float(view.width_px),
+                    float(view.height_px),
+                )
+                self._regions_gpu.draw_mask(
+                    rp, texture_mask, base, slope, (*spec.color, spec.opacity)
+                )
+        rp.end()
+
+    def _ensure_mask_texture(self, index: int, mask: np.ndarray) -> wgpu.GPUTexture:
+        """One cached r8unorm texture per region slot, refilled each frame."""
+        h, w = int(mask.shape[0]), int(mask.shape[1])
+        entry = self._mask_texs[index] if index < len(self._mask_texs) else None
+        if entry is None or entry[0] != w or entry[1] != h:
+            texture = self._regions_gpu.create_mask_texture(w, h)
+            if entry is None:
+                self._mask_texs.append((w, h, texture))
+            else:
+                self._mask_texs[index] = (w, h, texture)
+            entry = self._mask_texs[index]
+        data = np.ascontiguousarray(mask, np.uint8)
+        self._device.queue.write_texture(
+            {"texture": entry[2], "origin": (0, 0, 0)},
+            data,
+            {"bytes_per_row": w},
+            (w, h, 1),
+        )
+        return entry[2]
 
     def _draw_points(
         self,

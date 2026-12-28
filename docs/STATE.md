@@ -3,148 +3,148 @@
 ## Fasi completate
 
 - Fase 1: progetto impacchettato (`src/`), finestra con pannello e piano
-  cartesiano 2D: griglia, assi, etichette, trascinamento, zoom, vista iniziale.
-- Fase 2: linguaggio matematico in `core/`: lexer con posizioni, parser a
-  discesa ricorsiva, AST, nomi riservati, printer AST→testo.
-- Fase 3: valutazione numerica vettoriale su NumPy, workspace con simboli,
-  dipendenze, cache, e classificazione di ogni riga.
-- Fase 4: pannello espressioni (righe trascinabili, pastiglia stile, slider),
-  documento salvabile in `core/document.py`, controller, campionamento
-  uniforme e disegno curve (tratteggi, opacità) su GPU.
-- Fase 5: campionamento adattivo per livelli in `sampling/adaptive.py`, curve
-  parametriche e polari, punti (forme instanziate, linee di congiunzione,
-  riempimento poligono, etichette), punti trascinabili, trace sulla curva,
-  calcolo in un thread di lavoro con snapshot per riga.
+  cartesiano 2D: griglia, assi, etichette, pan, zoom, vista iniziale.
+- Fase 2: linguaggio in `core/`: lexer con posizioni, parser a discesa
+  ricorsiva, AST, nomi riservati, printer AST→testo.
+- Fase 3: valutazione vettoriale su NumPy, workspace con simboli, dipendenze,
+  cache, classificazione di ogni riga.
+- Fase 4: pannello espressioni (righe trascinabili, stile, slider), documento
+  `core/document.py`, campionamento uniforme e disegno curve su GPU.
+- Fase 5: campionamento adattivo `sampling/adaptive.py`, parametriche e
+  polari, punti (forme, congiunzione, riempimento, etichette), maniglie,
+  trace, calcolo in thread di lavoro con snapshot per riga.
+- Fase 6: curve implicite in `sampling/implicit.py` (marching squares +
+  regula falsi + Gauss-Newton) e disequazioni in `sampling/regions.py`
+  (strisce, maschera r8unorm, restrizioni `{...}`, stati "sempre vera" ecc.).
 
 ## Interfacce pubbliche
 
 ### core/errors.py · lexer · parser · printer · names · ast
-- `MathError(message, start=None, end=None)` (+ `missing: list[str]` per nomi
-  sconosciuti); fase 2 invariata: `tokenize`, `parse(text) -> Node`, `to_text`,
-  insiemi di nomi, nodi dataclass frozen con `walk` / `transform`.
+- `MathError(message, start=None, end=None)` (+ `missing` per nomi sconosciuti);
+  fase 2 invariata: `tokenize`, `parse(text) -> Node`, `to_text`, insiemi di
+  nomi, nodi dataclass frozen con `walk` / `transform`.
 
 ### core/values.py · core/builtins.py · core/evaluator.py · core/calculus.py
-- Come in fase 3 (numeri `(S,)`, liste `(k, S)`, punti tuple, colori tuple;
-  `BUILTINS`; `evaluate`; `Env(samples, globals)`; `SAMPLED_NAMES`; `expect_number`).
+- Come in fase 3: `BUILTINS`, `evaluate`, `Env(samples, globals)`,
+  `SAMPLED_NAMES`, `expect_number` (numeri `(S,)`, liste `(k, S)`, punti tuple).
 
 ### core/classify.py
-- `LineKind`, `ClassResult(kind, plot_as, inequality, slider)`,
-  `classify(node, defined)`, `free_names(node)`.
+- `LineKind`, `ClassResult(kind, plot_as, inequality, slider)`, `classify(node,
+  defined)`, `free_names(node)`; fase 6: una riga con `Restrict` in testa è
+  classificata dal nodo interno (curva `{y>0}` → IMPLICIT, confronto → INEQUALITY).
 
 ### core/workspace.py
 - `Workspace`: `set_line`, `remove_line`, `set_order`, `set_number`,
   `update() -> set[int]`, `info(id)`, `value(id, samples=None)`,
-  `plot_value(id, samples)`, `order()`, `symbols`; fase 5:
-  `value_node(id) -> Node | None` (nodo con l'override dello slider già
-  applicato) e `params(id) -> tuple[str, ...]`.
-- `LineInfo(id, text, kind, node, error, missing, depends_on, result, slider)`.
+  `plot_value(id, samples)`, `order()`, `symbols`,
+  `value_node(id) -> Node | None`, `params(id) -> tuple[str, ...]`;
+  `LineInfo(id, text, kind, node, error, missing, depends_on, result, slider)`.
 
 ### core/document.py
-- `LineStyle(color, width, opacity, dash, visible)` + fase 5: `point_shape`
-  ("circle"|"ring"|"cross"|"square"|"diamond"), `point_join`, `point_fill`.
-- `ExpressionItem(id, text, style, slider)` + fase 5: `t_min`, `t_max`
-  (testi di espressione; `None` = default) e `label` (con segnaposto
-  `${nome}`).
-- `View2DState`, `Document` invariati.
+- `LineStyle(color, width, opacity, dash, visible, point_shape, point_join,
+  point_fill)`; `ExpressionItem(id, text, style, slider, t_min, t_max, label)`;
+  `View2DState`, `Document` invariati.
 
-### sampling/adaptive.py (fase 5, nessun Qt)
+### sampling/adaptive.py · explicit · parametric · triangulate (fase 5, nessun Qt)
 - `refine(f, t0, sx, sy, *, extend=None, param_is_x=True, cancel=None) ->
-  (segs (n,2,2) float64 mondo, groups (n,) int32, t (m,))`: `f(t) -> (k,2,S)`;
-  `t0` griglia ancorata (mutabile, estesa in place). Livelli vettoriali: a
-  ogni livello vengono raffinati solo gli intervalli "cattivi" (distanza
-  corda/pixel > `FLAT_TOL_PX` o cambio di definizione). `cancel()` solleva
-  `SamplingCancelled`. Costanti: `PX_PER_SAMPLE=2`, `MARGIN_PX=2`,
-  `MAX_LEVELS=8`, `MAX_SAMPLES=200_000`, `EDGE_BISECTIONS=20`.
-- Il motore classifica salti/asintoti/pendenze ripide con sonde ai quarti;
-  ai bordi definito/non definito fa 20 bisezioni vettoriali sul parametro
-  (`sqrt(x)` tocca lo 0); asintoti prolungati fino al bordo vista (`extend =
-  (asse, lo, hi)`); intervalli ancora attivi al livello massimo diventano
-  bande verticali per colonna di pixel (oscillazione).
-
-### sampling/explicit.py (fase 5)
+  (segs (n,2,2) float64 mondo, groups (n,) int32, t (m,))`: raffina solo gli
+  intervalli "cattivi"; `cancel()` solleva `SamplingCancelled`. Costanti:
+  `PX_PER_SAMPLE=2`, `MARGIN_PX=2`, `MAX_LEVELS=8`, `MAX_SAMPLES=200_000`.
 - `sample_explicit_y(f, x_lo, x_hi, sx, sy, ymin, ymax, anchors=(), cancel=None)`
-  e `sample_explicit_x(...)` simmetrico; `anchors` = discontinuità note da
-  mettere in griglia. Ritorno come fase 4.
+  e `sample_explicit_x(...)` simmetrico; `anchors` = discontinuità note.
+- `sample_parametric(fx, gy, t_lo, t_hi, sx, sy, cancel=None)`,
+  `sample_polar(rf, ...)`, `polar_period(rf, samples=64)`, `INITIAL_SAMPLES=512`;
+  `triangulate_polygon(vertices) -> (m,3) int32`, `MAX_VERTICES = 2000`.
 
-### sampling/parametric.py (fase 5)
-- `sample_parametric(fx, gy, t_lo, t_hi, sx, sy, cancel=None)`;
-  `sample_polar(rf, ...)` -> `(x, y) = (r cosθ, r sinθ)`;
-  `polar_period(rf, samples=64) -> 2π | 4π | None`. `INITIAL_SAMPLES=512`.
+### sampling/implicit.py (fase 6, nessun Qt)
+- `sample_implicit(F, xmin, ymin, xmax, ymax, sx, sy, *, target_px, cancel=None)
+  -> (segs (n,2,2) f64 mondo, groups (n,) int32, points (p,2) f64,
+  status)` con `status` = "ok" | "identity" | "undefined": `F(xs, ys)` =
+  sinistro−destro (NaN = non definito); griglia 8px ancorata + margine, 3
+  livelli, valuta solo i vertici nuovi; casi degeneri senza cambio di segno
+  (`(x-y)^2=0`) con Gauss-Newton, i punti isolati finiscono in `points`.
+  Costanti: `CELL_PX0=8`, `FINAL_CELL_PX=1`, `DRAG_CELL_PX=2`,
+  `MAX_FINAL_CELLS=400_000`, `MAX_GRID_POINTS=12_000_000`.
 
-### sampling/triangulate.py (fase 5)
-- `triangulate_polygon(vertices (n,2) float64) -> (m,3) int32` (orecchie, CCW
-  forzato; se non trova un orecchio tiene il parziale), `MAX_VERTICES = 2000`.
+### sampling/regions.py (fase 6, nessun Qt)
+- `bands(segs, groups, axis, edge) -> (m,3,2)` triangoli curva→bordo vista
+  (disequazioni esplicite; `axis=1` per bande in y).
+- `mask_grid(cond, cx, cy, sx, sy, width_px, height_px) -> uint8 (h,w)*255`
+  valutata nei centri di celle 2px (riga 0 = in alto).
+- `clip_segments(segs, groups, cond, steps=10)`: toglie i segmenti falsi,
+  bisezione vettoriale per quelli che attraversano (restrizioni `{...}`).
+- `border_keep(segs, cond, F, sx, sy, offset_px=1.5)`: tiene i tratti di
+  bordo con la regione adiacente da almeno un lato.
 
-### render/points2d.py (fase 5)
-- `SHAPES`, `shape_id(name)`; `PointSpec(points (n,2) mondo f64, shape,
-  color rgb, opacity, radius_px=4, tri (m,3) int32|None, join CurveSpec|None)`.
-- `PointRenderer.draw(pass, centers_px f32 (n,2), shape int, color rgba,
-  radius_px)`: triangoli instanziati, SDF per forma, bordi morbidi, alpha
-  premoltiplicato. `FillRenderer.draw(pass, tri_px (m*3,2) f32, color rgba)`.
+### render/fill2d.py (fase 6)
+- `RegionSpec(tri (m,3,2) f64 | None, mask uint8 | None, snap, color,
+  opacity=0.25)`; `snap = (cx, cy, sx, sy, width_px, height_px)` = vista al
+  momento del campionamento della maschera.
+- `RegionRenderer`: `begin_frame()`, `create_mask_texture(w,h)`, `draw_mask
+  (pass, texture, base, slope, color)`: quad a tutto schermo che campiona la
+  maschera r8unorm (lineare, alpha premoltiplicato);
+  `mask_uv_transform(snap, cx, cy, sx, sy, width_px, height_px) -> (base,
+  slope)`: la maschera segue pan/zoom senza ricostruirla.
 
-### render/lines2d · composite2d · view2d (invariati dalla fase 4)
-- `LineRenderer.draw`, `CurveSpec`, `Composite2D`, `View2D` come prima.
+### render/lines2d · composite2d · view2d · points2d (invariati dalla fase 5)
+- `LineRenderer`, `CurveSpec`, `Composite2D`, `View2D`, `PointRenderer`, `FillRenderer`, `PointSpec` come prima.
 
-### ui/compute.py (fase 5, collante worker)
-- `CurveResult(segs, groups, t)`, `PointResult(points)`,
-  `Job(id, seq, compute)`, `TraceInfo(kind, var, world)`, `Built(job, trace)`;
-  `build_job(ws, item, info, seq, view) -> Job` con
-  `view = (xmin, ymin, xmax, ymax, sx, sy)`; `constant_bounds(node, var)`.
-- `ComputeWorker(QThread)`: segnale `result_ready(int id, int seq, object)`;
-  `submit(job)` (scarta i job vecchi della stessa riga), `forget(id)`,
-  `stop()` (annulla e `wait(1000)`). Il thread non tocca `Workspace` né Qt.
+### ui/compute.py (collante worker)
+- `CurveResult(segs, groups, t)`, `PointResult(points)`, `ImplicitResult(segs,
+  groups, points, status)`, `RegionResult(tri, mask, snap, borders:
+  list[(segs, groups, strict)], status)`, `Job(id, seq, compute)`,
+  `TraceInfo(kind, var, world)`, `Built(job, trace)`; `build_job(ws, item,
+  info, seq, view, coarse=False)`, `view = (xmin, ymin, xmax, ymax, sx, sy)`.
+- `ComputeWorker(QThread)`: `result_ready(int id, int seq, object)`,
+  `submit(job)` (scarta i vecchi), `forget(id)`, `stop()`; non tocca Qt.
 
-### ui/ (fase 5)
-- `Canvas2D`: + `set_points(list[PointSpec])`, `set_point_labels`,
-  `set_handles(list[Handle])`, `set_trace(px|None, py, text)`; segnali
-  `handle_grabbed/moved/released`; callback impostati dal controller:
-  `press_fn`, `trace_fn`, `trace_end_fn`. Priorità puntatore: maniglia
-  (raggio `GRAB_PX=12` px logici) > pressione lunga trace (`HOLD_MS=350`) >
-  pan. `Handle(key, x, y)` in coordinate mondo.
-- `ExpressionRow`/`ExpressionPanel`: + segnali `t_range_changed`,
-  `label_changed`, `point_options_changed` e metodo `set_options(...,
-  t_hint=("0","1"))` (hint nei campi vuoti, mai inviato).
-- `Controller`: `DRAWABLE` ora include PARAMETRIC, POLAR, POINT,
-  FUNCTION_DEF; `start()` avvia il `ComputeWorker` (arresto su
-  `aboutToQuit`); geometrie vecchie ridisegnate ritrasformate durante pan/zoom,
-  ricampionamento dopo `VIEW_DEBOUNCE_MS=60`; maniglie per righe POINT a
-  punto singolo con coordinate letterali o slider; trace ricalcolato con la
-  funzione (mai interpolato).
+### ui/ (fasi 5–6)
+- `Canvas2D`: + `set_regions(list[RegionSpec])`, disegnate in un pass
+  separato con `load` fra griglia e curve; texture maschera cachate per riga
+  (`write_texture` con `bytes_per_row` reale, senza allineamento a 256).
+  Fase 5 invariata: punti, maniglie, trace, priorità del puntatore.
+- `Controller`: `DRAWABLE` += IMPLICIT, INEQUALITY; celle 2px durante il
+  trascinamento, 1px dopo `FINE_DELAY_MS=180`; punti degeneri = puntini
+  raggio 2.5px; bordi `<`/`>` tratteggiati, `<=`/`>=` continui; stato
+  "sempre vera" / "non definita" accanto alla riga (info, non errori).
 
 ## Decisioni
 
-- Fase 1–4: invariate.
-- Branch `fase-5` creato da `fase-4` perché `fase-4` non era ancora in `main`.
-- Il motore adattivo decide in pixel (sx, sy = mondo/px) ma restituisce mondo
-  float64: pan/zoom ridisegna la geometria vecchia ritrasformandola.
-- Bisezione dei bordi sul PARAMETRO, non sulle coordinate mondo: funziona
-  uguale per parametriche e polari.
-- Segmenti aggiuntivi (bordi, prolungamenti, bande) ricevono un gruppo id
-  proprio contiguo: i tratteggi ripartono lì.
-- Snapshot per riga: variabili numero/valore inlineate nell'AST (punto fisso
-  con `transform`, max 6 passaggi, tetto `MAX_INLINE_NODES`); funzioni utente
-  come `Value` nel globals snapshot (se citano variabili campionate: riga saltata).
-- `STEP_FRACTION = 0.3` (non 0.5) per distinguere salto da pendenza ripida:
-  con 0.5 `atan(1000x)` sembrava un gradino. Euristica documentata nel codice.
-- Polare senza `t_max`: il periodo (2π/4π) è verificato su 64 campioni; se
-  nulla torna, si disegna `0..12π`.
-- Trace: per parametriche/polari si cerca il punto più vicino sulla griglia
-  cached e si usa il suo `t`, poi la coordinata è ricalcolata con la funzione.
-- Intervalli completamente indefiniti da entrambi i lati non vengono più
-  raffinati (il bordo vive nell'intervallo misto vicino): evita lavoro
-  enorme su `sqrt(x)` fuori dominio.
+- Fase 1–4: invariate. Branch `fase-6` creato da `fase-5` (perché `fase-4` e
+  `fase-5` non erano ancora in `main`).
+- Implicite: invece di un quadtree reale, una griglia fitta float64 per
+  livello (8px→2px→1px): valuta solo i vertici nuovi delle celle selezionate
+  ma resta tutto vettoriale; il tetto ferma il raffinamento a `4*celle >
+  MAX_FINAL_CELLS` (il piano: "celle più grandi").
+- Rifiuto dei poli: se |F| nel punto trovato supera min(|F|) degli estremi il
+  salto è di un polo, non uno zero (`1/x = y`): segmento scartato.
+- Gruppi marching squares per componenti connesse (`scipy.ndimage.label`,
+  8-connettività, `argsort` stabile): ogni gruppo è un blocco contiguo, come
+  richiede il tratteggio.
+- Identità `x = x` → "sempre vera" accanto alla riga, nulla disegnato; F
+  ovunque indefinito → "non definita". Mai errori.
+- Disequazioni esplicite: strisce curva→bordo (economiche, esatte); forma
+  generale e catene con maschera 2px; con restrizione `{...}` sempre maschera.
+  La maschera è uno snapshot della vista: si sposta con la geometria via
+  uniform `base/slope` finché non viene sostituita.
+- Valutazione a chunk (`_EVAL_CHUNK = 1_000_000`, `Env` nuovo per chunk): il
+  `MAX_OPS` di `Env` altrimenti abortirebbe le maschere su schermi grandi.
+  Cancellazione verificata fra i livelli di raffinamento (coarse/fine).
 
 ## Problemi noti
 
 - Nessun salvataggio su file: `to_dict`/`from_dict` pronti, manca il menu.
-- Le opzioni punto (forma, congiungi, riempi) sono nella barra della riga,
-  non nel popup stile.
-- Trace e maniglie: solo la prima riga di una famiglia; le liste di punti
-  non sono trascinabili (solo il punto singolo).
+- Opzioni punto nella barra della riga, non nel popup stile.
+- Trace/maniglie: solo la prima riga di una famiglia; liste non trascinabili.
 - `triangulate_polygon` nel peggiore dei casi è O(n²·n): 2000 vertici
   auto-intersecati possono rallentare il worker.
-- Famiglie k > 1 condividono un solo budget di 200k campioni.
 - Zoom estremo: sopra ~1e13 la conversione float32 dei pixel perde dettaglio.
-- `controller.py` (858 righe) e `canvas2d.py` (627) sopra i 500: da
-  dividere (trace/maniglie fuori dal canvas) se crescono ancora.
+- `controller.py` 977, `canvas2d.py` 707, `compute.py` 626 righe: da dividere.
+- Implicite: sottili crepe possibili dove celle di livello diverso si
+  toccano (mitiga la dilatazione di 1 cella); le griglie per livello allocano
+  l'intero dominio.
+- Le strisce delle disequazioni esplicite restano ancorate al bordo vecchio
+  durante il pan, fino al ricampionamento.
+- Disequazione senza zona vera: nulla disegnato, nessun messaggio.
+- `Piecewise` dentro la F di un'implicita può interferire con `{...}`.
 - I tasti freccia dentro l'editor cambiano sempre riga (fase 13).

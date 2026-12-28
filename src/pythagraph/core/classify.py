@@ -29,6 +29,7 @@ from .ast import (
     Point,
     Reduce,
     Regression,
+    Restrict,
     Unary,
     With,
 )
@@ -147,6 +148,16 @@ def classify(node: Node, defined: Mapping[str, str] | None = None) -> ClassResul
         return ClassResult(LineKind.ACTION)
     if isinstance(node, Regression):
         return ClassResult(LineKind.REGRESSION)
+    if isinstance(node, Restrict):
+        # ``y > x {x < 2}`` is an inequality; ``x^2 + y^2 = 4 {y > 0}`` a
+        # restricted implicit curve; anything else keeps its own kind.
+        inner = node.expr
+        if isinstance(inner, Compare):
+            return _classify_compare(inner)
+        if isinstance(inner, Equation):
+            return _classify_equation(inner, defined or {})
+        if isinstance(inner, Point):
+            return _classify_coords(inner)
     if isinstance(node, Compare):
         return _classify_compare(node)
     if isinstance(node, Equation):
