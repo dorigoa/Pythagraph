@@ -45,7 +45,8 @@ DRAG_CELL_PX = 2.0  # target side while sliding or panning
 MAX_FINAL_CELLS = 400_000
 MAX_GRID_POINTS = 12_000_000  # dense float64 grid cap
 FALSI_STEPS = 4  # linear interpolation + 3 regula falsi steps
-GN_STEPS = 5  # Gauss-Newton steps for degenerate cells
+GN_STEPS = 12  # Gauss-Newton steps for degenerate cells (a double root
+               # like (x-y)^2 only halves the distance each step)
 GN_TOL_REL = 1e-9  # accepted |F| relative to the scale of F
 
 CancelCheck = Callable[[], bool]
@@ -279,8 +280,18 @@ def _extract(
         groups = groups[order]
         segs = segs[order]
 
+    # Degenerate search only where no sign-change cell touches: near-zero
+    # cells on the edge of the marching-squares band would add stray dots
+    # along an already-drawn curve.
+    sgm = sign | mixed
+    pad = np.pad(sgm, 1)
+    sgm = sgm | (
+        pad[:-2, :-2] | pad[1:-1, :-2] | pad[2:, :-2]
+        | pad[:-2, 1:-1] | pad[2:, 1:-1]
+        | pad[:-2, 2:] | pad[1:-1, 2:] | pad[2:, 2:]
+    )
     d_segs, d_groups, dots = _degenerate(
-        F, near & ~sign & ~mixed, anchor_x, anchor_y, step_x, step_y, tol
+        F, near & ~sgm, anchor_x, anchor_y, step_x, step_y, tol
     )
     if d_segs.shape[0]:
         offset = int(groups.max()) + 1 if groups.size else 0

@@ -332,6 +332,10 @@ class Workspace:
             name = node.left.name
         elif isinstance(node.left, (CallOrMul, Call)) and isinstance(node.left.func, Name):
             name = node.left.func.name
+            if name in FUNCTIONS or is_function_name(name):
+                # ``sin(x y) = cos(x)``: a relation over x and y, not a
+                # function definition head.
+                return None, None, None
             args = node.left.args
             if not args or not all(isinstance(a, Name) for a in args):
                 return name, None, MathError("i parametri di una funzione devono essere nomi")
@@ -446,7 +450,12 @@ class Workspace:
             return nd
 
         if isinstance(node, Equation):
-            if isinstance(node.left, (CallOrMul, Call)):
+            head = isinstance(node.left, (CallOrMul, Call))
+            if head and isinstance(node.left.func, Name):
+                fname = node.left.func.name
+                if fname in FUNCTIONS or is_function_name(fname):
+                    head = False  # ``sin(x y) = cos(x)``: resolve both sides
+            if head:
                 return Equation(node.left, transform(node.right, fix), node.start, node.end)
             return Equation(transform(node.left, fix), transform(node.right, fix), node.start, node.end)
         if isinstance(node, Action):

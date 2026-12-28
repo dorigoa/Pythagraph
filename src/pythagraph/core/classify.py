@@ -33,6 +33,7 @@ from .ast import (
     Unary,
     With,
 )
+from .names import FUNCTIONS, is_function_name
 
 LINE_SAMPLED = frozenset({"x", "y", "z", "t", "u", "v", "r", "theta"})
 _LINE_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -129,6 +130,8 @@ def _def_params(node: Equation) -> tuple[str, ...] | None:
     """Parameter names of a ``f(x, y) = ...`` definition, else None."""
     lhs = node.left
     if isinstance(lhs, (CallOrMul, Call)) and isinstance(lhs.func, Name):
+        if lhs.func.name in FUNCTIONS or is_function_name(lhs.func.name):
+            return None  # ``sin(x y) = cos(x)`` is a relation, not a head
         if lhs.args and all(isinstance(a, Name) for a in lhs.args):
             return tuple(a.name for a in lhs.args if isinstance(a, Name))
     return None

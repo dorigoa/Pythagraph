@@ -20,9 +20,8 @@
 ## Interfacce pubbliche
 
 ### core/errors.py · lexer · parser · printer · names · ast
-- `MathError(message, start=None, end=None)` (+ `missing` per nomi sconosciuti);
-  fase 2 invariata: `tokenize`, `parse(text) -> Node`, `to_text`, insiemi di
-  nomi, nodi dataclass frozen con `walk` / `transform`.
+- `MathError(message, start=None, end=None)` (+ `missing`); fase 2 invariata:
+  `tokenize`, `parse(text) -> Node`, `to_text`, nodi frozen con `walk`.
 
 ### core/values.py · core/builtins.py · core/evaluator.py · core/calculus.py
 - Come in fase 3: `BUILTINS`, `evaluate`, `Env(samples, globals)`,
@@ -128,23 +127,26 @@
   La maschera è uno snapshot della vista: si sposta con la geometria via
   uniform `base/slope` finché non viene sostituita.
 - Valutazione a chunk (`_EVAL_CHUNK = 1_000_000`, `Env` nuovo per chunk): il
-  `MAX_OPS` di `Env` altrimenti abortirebbe le maschere su schermi grandi.
-  Cancellazione verificata fra i livelli di raffinamento (coarse/fine).
+  `MAX_OPS` di `Env` abortirebbe le maschere su schermi grandi. Cancellazione
+  verificata fra i livelli (coarse/fine).
+- Righe IMPLICIT/INEQUALITY: `build_job` usa `info.node`, non `value_node`
+  (che per le definizioni sfila il sinistro di ogni `Equation`).
+- Sinistro con funzione riservata (`sin(x y)=cos(x)`): relazione, non
+  definizione. Gauss-Newton a 12 passi (non 5: a radice doppia la distanza
+  dimezza a ogni passo).
 
 ## Problemi noti
 
 - Nessun salvataggio su file: `to_dict`/`from_dict` pronti, manca il menu.
 - Opzioni punto nella barra della riga, non nel popup stile.
 - Trace/maniglie: solo la prima riga di una famiglia; liste non trascinabili.
-- `triangulate_polygon` nel peggiore dei casi è O(n²·n): 2000 vertici
-  auto-intersecati possono rallentare il worker.
+- `triangulate_polygon`: O(n²·n) nel peggiore dei casi (2000 vertici).
 - Zoom estremo: sopra ~1e13 la conversione float32 dei pixel perde dettaglio.
 - `controller.py` 977, `canvas2d.py` 707, `compute.py` 626 righe: da dividere.
-- Implicite: sottili crepe possibili dove celle di livello diverso si
-  toccano (mitiga la dilatazione di 1 cella); le griglie per livello allocano
-  l'intero dominio.
-- Le strisce delle disequazioni esplicite restano ancorate al bordo vecchio
-  durante il pan, fino al ricampionamento.
+- Implicite: possibili sottili crepe ai confini fra celle di livelli diversi
+  (mitiga la dilatazione); le griglie per livello allocano l'intero dominio.
+- Le strisce delle esplicite restano ancorate al bordo vecchio fino al
+  ricampionamento.
 - Disequazione senza zona vera: nulla disegnato, nessun messaggio.
 - `Piecewise` dentro la F di un'implicita può interferire con `{...}`.
 - I tasti freccia dentro l'editor cambiano sempre riga (fase 13).

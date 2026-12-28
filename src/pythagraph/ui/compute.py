@@ -133,7 +133,7 @@ def constant_bounds(node: Node, var: str) -> tuple[float, ...]:
         for cond in conditions:
             if not isinstance(cond, Compare):
                 continue
-            for left, right in zip(cond.operands, cond.operands[1:], strict=True):
+            for left, right in zip(cond.operands, cond.operands[1:]):
                 for known, other in ((left, right), (right, left)):
                     if isinstance(known, Name) and known.name == var:
                         if free_names(other) & SAMPLED_SET:
@@ -292,7 +292,7 @@ def _atomic_comparisons(nodes: list[Node]) -> list[tuple[Node, Node, str]]:
         for n in walk(node):
             if not isinstance(n, Compare):
                 continue
-            for op, left, right in zip(n.ops, n.operands, n.operands[1:], strict=True):
+            for op, left, right in zip(n.ops, n.operands, n.operands[1:]):
                 key = (left, right, op)
                 if key not in seen:
                     seen.append(key)
@@ -368,7 +368,12 @@ def build_job(
     line cannot be turned into geometry.  ``coarse`` samples while the
     slider or the view is being dragged (larger final cells)."""
     kind = info.result.plot_as or info.kind
-    node = ws.value_node(info.id)
+    if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
+        # Plot equations keep their Equation/Compare node: ``value_node``
+        # strips the left-hand side of every equation (definition style).
+        node = info.node
+    else:
+        node = ws.value_node(info.id)
     if node is None:
         return None
     xmin, ymin, xmax, ymax, sx, sy = view
@@ -484,21 +489,23 @@ def build_job(
         def compute(cancel: Callable[[], bool]) -> RegionResult:
             explicit = None if has_restriction else _explicit_form(top)
             if explicit is not None:
-                var, op, gnode = explicit
-                dep = _number_fn(gnode, gsnap, var)
-                anchors = constant_bounds(gnode, var)
-                if var == "x":
+                var, op, gnode = explicit  # ``var OP g(other)``
+                svar = "y" if var == "x" else "x"
+                dep = _number_fn(gnode, gsnap, svar)
+                anchors = constant_bounds(gnode, svar)
+                high = op in (">", ">=")
+                if var == "y":
                     csegs, cgroups, _ = sample_explicit_y(
                         dep, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my,
                         anchors, cancel,
                     )
-                    axis, edge = 1, (ymin if op in ("<", "<=") else ymax)
+                    axis, edge = 1, (ymax if high else ymin)
                 else:
                     csegs, cgroups, _ = sample_explicit_x(
                         dep, ymin - my, ymax + my, sx, sy, xmin - mx, xmax + mx,
                         anchors, cancel,
                     )
-                    axis, edge = 0, (xmin if op in ("<", "<=") else xmax)
+                    axis, edge = 0, (xmax if high else xmin)
                 tri = bands(csegs, cgroups, axis, edge)
                 strict = op in ("<", ">")
                 return RegionResult(
