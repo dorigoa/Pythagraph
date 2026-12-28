@@ -124,23 +124,23 @@ class TableEngine:
             for column in table.columns:
                 header, error = self._header(column.header)
                 headers[column.id] = (header, error)
-                if error is None:
-                    self.results[column.id] = ColumnResult(
-                        id=column.id, name=header[1] if header[0] == "name" else None,
-                        is_expression=header[0] == "expr",
-                    )
-                    if header[0] == "name":
-                        self.column_ids.setdefault(header[1], column.id)
-                else:
-                    self.results[column.id] = ColumnResult(
-                        id=column.id, error=error, name=header[1] if header[0] == "name" else None
-                    )
+                if error is not None:
+                    self.results[column.id] = ColumnResult(id=column.id, error=error)
+                    continue
+                kind = None if header is None else header[0]
+                self.results[column.id] = ColumnResult(
+                    id=column.id,
+                    name=header[1] if kind == "name" else None,
+                    is_expression=kind == "expr",
+                )
+                if kind == "name" and header is not None:
+                    self.column_ids.setdefault(header[1], column.id)
         for table in tables.values():
             for column in table.columns:
                 result = self.results.get(column.id)
                 if result is None or result.error is not None or result.values is not None:
                     continue
-                self._compute_column(table, column, headers[column.id])
+                self._compute_column(table, column, headers[column.id][0])
         return self.results
 
     @staticmethod
@@ -165,7 +165,7 @@ class TableEngine:
             table, column = self._locate(col_id)
             if table is None or column is None:
                 raise MathError("colonna non esistente")
-            header = self._header(column.header)
+            header = self._header(column.header)[0]
             self._compute_column(table, column, header)
             result = self.results[col_id]
             if result.error is not None:
@@ -182,7 +182,7 @@ class TableEngine:
         return None, None
 
     def _compute_column(
-        self, table: TableItem, column: object, header: tuple
+        self, table: TableItem, column: object, header: tuple[str, str] | None
     ) -> None:
         result = self.results[column.id]  # type: ignore[attr-defined]
         if column.id in self._visiting:  # type: ignore[attr-defined]
@@ -190,12 +190,10 @@ class TableEngine:
             return
         self._visiting.add(column.id)  # type: ignore[attr-defined]
         try:
-            kind = header[0]
+            kind = header[0] if header is not None else None
             if kind is None:
-                result.error = MathError(
-                    "l'intestazione deve essere un nome o un'espressione"
-                )
-            elif kind == "expr":
+                return  # empty header: no name, no values, no error
+            if kind == "expr":
                 self._compute_expression(result, str(header[1]))
             else:
                 self._compute_cells(table, result)
