@@ -44,6 +44,7 @@ JUMP_MIN_PX = 2.0
 EDGE_BISECTIONS = 20
 EDGE_MAX_PAIRS = 60_000
 STEP_FRACTION = 0.3  # quarters still this close to their endpoint = step
+STEP_PLATEAU_PX = 0.05  # a quarter equal to its endpoint = flat plateau side
 
 CancelCheck = Callable[[], bool]
 
@@ -65,6 +66,7 @@ def refine(
     *,
     extend: tuple[int, float, float] | None = None,
     param_is_x: bool = True,
+    dep_axis: int | None = None,
     cancel: CancelCheck | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Refine ``f`` over the sorted parameter grid ``t0``.
@@ -74,9 +76,12 @@ def refine(
     ``extend`` ``(axis, edge_lo, edge_hi)`` prolongs asymptote branches
     along ``axis`` to the given world edges.  ``param_is_x`` says whether
     the parameter is the x coordinate (``y = f(x)``) or the y one
-    (``x = g(y)``).  ``cancel`` is checked at every level and every few
-    bisections.  Returns ``(segs, groups, t)`` where ``t`` is the final
-    parameter grid.
+    (``x = g(y)``).  ``dep_axis`` (for explicit curves) also tests the
+    midpoint deviation from the chord measured along that coordinate: the
+    perpendicular distance alone cannot see an asymptote inside a
+    near-vertical interval.  ``cancel`` is checked at every level and
+    every few bisections.  Returns ``(segs, groups, t)`` where ``t`` is
+    the final parameter grid.
     """
     t = np.asarray(t0, dtype=np.float64)
     if t.size < 2:
@@ -110,6 +115,13 @@ def refine(
         cross = rel[:, 0, :] * d[:, 1, :] - rel[:, 1, :] * d[:, 0, :]
         with np.errstate(all="ignore"):
             dist = np.abs(cross) / np.sqrt(np.maximum(l2, 1e-300))
+            if dep_axis is not None:
+                # Deviation of the midpoint from the chord at the same value
+                # of the parameter-independent coordinate; blows up when the
+                # interval straddles an asymptote (tan(x) stays active until
+                # the jump classifier handles it).
+                dev = np.abs(cross) / np.maximum(np.abs(d[:, 1 - dep_axis, :]), 1e-300)
+                dist = np.maximum(dist, dev)
             defm = np.isfinite(vm).all(axis=1)
             defa = defined[:, idx]
             defb = defined[:, idx + 1]
@@ -124,6 +136,9 @@ def refine(
 
         allx = np.concatenate([t, mid])
         allc = np.concatenate([coords, vm], axis=2)
+        # ``defined`` must follow the insertions: the next level indexes it
+        # with positions in the NEW grid.
+        alld = np.concatenate([defined, defm], axis=1)
         order = np.argsort(allx, kind="stable")
         m0 = t.size
         is_mid = order >= m0
@@ -133,6 +148,7 @@ def refine(
         pos_old[order[~is_mid]] = np.flatnonzero(~is_mid)
         t = allx[order]
         coords = allc[:, :, order]
+        defined = alld[:, order]
 
         next_active = np.zeros(t.size - 1, dtype=bool)
         if need.any():
@@ -214,7 +230,14 @@ def _classify_jumps(
         d1 = np.abs(v1 - va) / s2
         d3 = np.abs(v3 - vb) / s2
         known = np.isfinite(v1).all(axis=1) & np.isfinite(v3).all(axis=1)
-        step = (jd > JUMP_MIN_PX) & (np.maximum(d1, d3) < STEP_FRACTION * jd)
+        # Either both quarters hug their endpoint (jump centered), or one of
+        # them EQUALS its endpoint: a probe on the same branch proves the
+        # jump is real even when it sits at the very edge of the interval
+        # (the grid often lands exactly on the discontinuity of floor(x)).
+        step = (jd > JUMP_MIN_PX) & (
+            (np.maximum(d1, d3) < STEP_FRACTION * jd)
+            | (np.minimum(d1, d3) < STEP_PLATEAU_PX)
+        )
         grow = (
             (np.abs(v1[:, c_ext]) > np.abs(va[:, c_ext]))
             & (np.abs(v3[:, c_ext]) > np.abs(vb[:, c_ext]))
@@ -279,7 +302,7 @@ def _edge_segments(
     with np.errstate(all="ignore"):
         va = np.asarray(f(a), np.float64)[rows, :, ar]  # (E, 2) edge coords
     src = np.where(left_def, cols, cols + 1)
-    start = coords[rows, :, src].T  # (E, 2)
+    start = coords[rows, :, src]  # (E, 2) via advanced indexing
     # The bisected point is already a full world position (for y = f(x)
     # the x coordinate equals the parameter a): sqrt(x) really touches 0.
     segs = np.stack([start, va], axis=1)
@@ -341,25 +364,27 @@ def _oscillation_bands(
     gid = next_group
     starts = np.flatnonzero(capped & ~np.concatenate([[False], capped[:-1]]))
     ends = np.flatnonzero(capped & ~np.concatenate([capped[1:], [False]]))
-    for i0, i1 in zip(starts, ends, strict=True):
-        pts = coords[:, :, i0 : i1 + 2] / np.array([sx, sy]).reshape(1, 2, 1)
-        valid = np.isfinite(pts).all(axis=1)
-        if not valid.any():
-            continue
-        col = np.floor(pts[:, 0, valid]).astype(np.int64)
-        ypx = pts[:, 1, valid]
-        ucol, inv = np.unique(col, return_inverse=True)
-        ylo = np.full(ucol.size, np.inf)
-        yhi = np.full(ucol.size, -np.inf)
-        np.minimum.at(ylo, inv, ypx)
-        np.maximum.at(yhi, inv, ypx)
-        ok = np.isfinite(ylo) & np.isfinite(yhi) & (yhi > ylo)
-        for c, lo, hi in zip(ucol[ok], ylo[ok], yhi[ok], strict=True):
-            x = (float(c) + 0.5) * sx
-            segs_list.append(
-                np.array([[x, lo * sy], [x, hi * sy]], dtype=np.float64)
-            )
-            gid += 1
+    scale = np.array([sx, sy], dtype=np.float64).reshape(2, 1)
+    for r in range(coords.shape[0]):
+        for i0, i1 in zip(starts, ends, strict=True):
+            pts = coords[r][:, i0 : i1 + 2] / scale  # (2, span) in pixels
+            valid = np.isfinite(pts).all(axis=0)
+            if not valid.any():
+                continue
+            col = np.floor(pts[0][valid]).astype(np.int64)
+            ypx = pts[1][valid]
+            ucol, inv = np.unique(col, return_inverse=True)
+            ylo = np.full(ucol.size, np.inf)
+            yhi = np.full(ucol.size, -np.inf)
+            np.minimum.at(ylo, inv, ypx)
+            np.maximum.at(yhi, inv, ypx)
+            ok = np.isfinite(ylo) & np.isfinite(yhi) & (yhi > ylo)
+            for c, lo, hi in zip(ucol[ok], ylo[ok], yhi[ok], strict=True):
+                x = (float(c) + 0.5) * sx
+                segs_list.append(
+                    np.array([[x, lo * sy], [x, hi * sy]], dtype=np.float64)
+                )
+                gid += 1
     if not segs_list:
         return np.zeros((0, 2, 2)), np.zeros(0, np.int32)
     groups = np.arange(next_group, gid, dtype=np.int32)

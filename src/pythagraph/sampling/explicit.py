@@ -64,7 +64,8 @@ def sample_explicit_y(
         return np.stack([np.broadcast_to(t, y.shape), y], axis=1)
 
     t0 = _anchored_grid(x_lo, x_hi, PX_PER_SAMPLE * sx, anchors)
-    return refine(world, t0, sx, sy, extend=(1, ymin, ymax), param_is_x=True, cancel=cancel)
+    return refine(world, t0, sx, sy, extend=(1, ymin, ymax), param_is_x=True,
+                  dep_axis=1, cancel=cancel)
 
 
 def sample_explicit_x(
@@ -86,4 +87,5 @@ def sample_explicit_x(
         return np.stack([x, np.broadcast_to(t, x.shape)], axis=1)
 
     t0 = _anchored_grid(y_lo, y_hi, PX_PER_SAMPLE * sy, anchors)
-    return refine(world, t0, sx, sy, extend=(0, xmin, xmax), param_is_x=False, cancel=cancel)
+    return refine(world, t0, sx, sy, extend=(0, xmin, xmax), param_is_x=False,
+                  dep_axis=0, cancel=cancel)

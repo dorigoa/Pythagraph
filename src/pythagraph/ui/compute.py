@@ -398,6 +398,11 @@ class ComputeWorker(QtCore.QThread):
             return
         except (MathError, ValueError, ZeroDivisionError, OverflowError):
             payload = None
+        except Exception:  # a broken row must never kill the worker thread
+            import traceback
+
+            traceback.print_exc()
+            payload = None
         if self._superseded(job):
             return
         self.result_ready.emit(job.id, job.seq, payload)
