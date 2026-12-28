@@ -39,7 +39,7 @@ from ..core.document import ExpressionItem
 from ..core.errors import MathError
 from ..core.evaluator import SAMPLED_SET, Env, evaluate
 from ..core.parser import parse
-from ..core.values import Value, expect_number, expect_point
+from ..core.values import Value, expect_number, expect_point, number
 from ..core.workspace import LineInfo, Workspace
 from ..sampling.adaptive import MARGIN_PX, SamplingCancelled
 from ..sampling.explicit import sample_explicit_x, sample_explicit_y
@@ -76,6 +76,20 @@ class ImplicitResult:
     groups: np.ndarray  # (n,) int32, contiguous runs
     points: np.ndarray  # (p, 2) world float64
     status: str
+
+
+@dataclass
+class RegressionResult:
+    """Outcome of one ``y_1 ~ model`` fit.  ``message`` carries the clear
+    Italian text when the fit failed; ``curve`` is the model drawn over
+    ``x`` when the data list is ``x_1``."""
+
+    params: dict[str, float]
+    r2: float | None
+    rmse: float
+    linear: bool
+    curve: CurveResult | None
+    message: str | None
 
 
 @dataclass
@@ -252,6 +266,162 @@ def _world_fn(node: Node, gsnap: dict[str, Value], var: str, kind: LineKind) -> 
     return world
 
 
+# -- regression and distribution curves --------------------------------------
+
+
+def _to_rows(data: np.ndarray, n: int) -> np.ndarray:
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim >= 2:
+        arr = arr[:, 0] if arr.shape[0] == n else arr.reshape(-1)
+    arr = arr.reshape(-1)
+    if arr.size == n:
+        return arr
+    if arr.size == 1:
+        return np.full(n, float(arr[0])) if np.isfinite(arr[0]) else np.full(n, np.nan)
+    out = np.full(n, np.nan)
+    keep = min(arr.size, n)
+    out[:keep] = arr[:keep]
+    return out
+
+
+def _build_regression(
+    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState
+) -> Built:
+    """Snapshot of a ``y_1 ~ m x_1 + b`` line: the worker fits and may draw
+    the fitted model as ``y = f(x)`` when the data list is ``x_1``."""
+    from ..core import regression as fit_mod
+    from ..core.ast import Regression as RegressionNode
+
+    node = info.node
+    if not isinstance(node, RegressionNode) or not isinstance(node.left, Name):
+        return Built(Job(info.id, seq, lambda cancel: None), None)
+    gsnap = _globals_snapshot(ws)
+    param_names = tuple(info.regression_params)
+    model = fit_mod.strip_restrictions(node.right)
+
+    def value_of(name: str) -> np.ndarray | None:
+        value = gsnap.get(name)
+        if value is None or value.kind != "number":
+            return None
+        arr = np.asarray(value.data, dtype=np.float64)
+        return arr.reshape(-1) if arr.ndim < 2 or arr.shape[-1] == 1 else None
+
+    y_name = node.left.name
+    y_full = value_of(y_name)
+    if y_full is None:
+        raise MathError(f"«{y_name}» deve essere una lista di numeri")
+    n = int(y_full.size)
+    data: dict[str, np.ndarray] = {}
+    for ref in free_names(model):
+        if ref in param_names or ref == y_name or ref not in gsnap:
+            continue
+        arr = value_of(ref)
+        if arr is not None:
+            data[ref] = arr
+
+    def const(nd: Node) -> float:
+        out = expect_number(evaluate(nd, Env(globals=gsnap)))
+        flat = np.asarray(out, dtype=np.float64).reshape(-1)
+        return float(flat[0]) if flat.size else float("nan")
+
+    def model_fn(values: dict[str, float]) -> np.ndarray:
+        local = {key: number(np.full(1, val)) for key, val in values.items()}
+        env = Env(
+            samples={name: arr.reshape(-1, 1) for name, arr in data.items()},
+            globals=gsnap,
+            local=local,
+        )
+        out = evaluate(model, env)
+        return _to_rows(expect_number(out), n)
+
+    bounds = fit_mod.parameter_bounds(node.right, frozenset(param_names), const)
+
+    def compute(cancel: Callable[[], bool]) -> RegressionResult:
+        def raise_cancel() -> None:
+            if cancel():
+                raise SamplingCancelled
+
+        try:
+            fit = fit_mod.fit(model, param_names, y_full, model_fn, bounds, raise_cancel)
+        except MathError as error:
+            return RegressionResult({}, None, 0.0, False, None, error.message)
+        curve: CurveResult | None = None
+        if "x_1" in data:
+            curve = _model_curve(
+                transform(
+                    model,
+                    lambda nd: (
+                        Name("x", nd.start, nd.end)
+                        if isinstance(nd, Name) and nd.name == "x_1"
+                        else nd
+                    ),
+                ),
+                fit.params,
+                data,
+                gsnap,
+                cancel,
+                view,
+            )
+        return RegressionResult(fit.params, fit.r2, fit.rmse, fit.linear, curve, None)
+
+    return Built(Job(info.id, seq, compute), None)
+
+
+def _model_curve(
+    model: Node,
+    params: dict[str, float],
+    data: dict[str, np.ndarray],
+    gsnap: dict[str, Value],
+    cancel: Callable[[], bool],
+    view: ViewState,
+) -> CurveResult | None:
+    xmin, ymin, xmax, ymax, sx, sy = view
+    local = {key: number(np.full(1, val)) for key, val in params.items()}
+    samples = {name: arr.reshape(-1, 1) for name, arr in data.items() if name != "x_1"}
+
+    def f(t: np.ndarray) -> np.ndarray:
+        env = Env(samples=samples, globals=gsnap, local=local)
+        env.samples["x"] = t
+        out = _to_rows(expect_number(evaluate(model, env)), t.shape[0])
+        return out.reshape(1, -1)
+
+    mx, my = MARGIN_PX * sx, MARGIN_PX * sy
+    segs, groups, t = sample_explicit_y(
+        f, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my, (), cancel
+    )
+    return CurveResult(segs, groups, t)
+
+
+def _build_distribution(
+    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState
+) -> Built:
+    """The density curve of ``normal(m, s)`` and friends: ``y = pdf(x)``."""
+    from ..core.stats import dist_pdf
+    from ..core.values import expect_dist
+
+    spec = expect_dist(ws.value(info.id), "la distribuzione")
+    name, params = spec.name, spec.keywords()
+    xmin, ymin, xmax, ymax, sx, sy = view
+    mx, my = MARGIN_PX * sx, MARGIN_PX * sy
+
+    def f(t: np.ndarray) -> np.ndarray:
+        return dist_pdf(name, params, t).reshape(1, -1)
+
+    def compute(cancel: Callable[[], bool]) -> CurveResult:
+        segs, groups, t = sample_explicit_y(
+            f, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my, (), cancel
+        )
+        return CurveResult(segs, groups, t)
+
+    def world(t: np.ndarray) -> np.ndarray:
+        x = np.broadcast_to(np.asarray(t)[None, :], (1, t.shape[0]))
+        y = dist_pdf(name, params, t).reshape(1, -1)
+        return np.stack([x, y], axis=1)
+
+    trace = TraceInfo(LineKind.EXPLICIT_Y, "x", world)
+    return Built(Job(info.id, seq, compute), trace)
+
+
 # -- implicit curves and inequalities ----------------------------------------
 
 _FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -368,6 +538,10 @@ def build_job(
     line cannot be turned into geometry.  ``coarse`` samples while the
     slider or the view is being dragged (larger final cells)."""
     kind = info.result.plot_as or info.kind
+    if kind is LineKind.REGRESSION:
+        return _build_regression(ws, item, info, seq, view)
+    if kind is LineKind.DISTRIBUTION:
+        return _build_distribution(ws, item, info, seq, view)
     if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
         # Plot equations keep their Equation/Compare node: ``value_node``
         # strips the left-hand side of every equation (definition style).

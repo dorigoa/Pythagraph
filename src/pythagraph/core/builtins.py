@@ -17,15 +17,20 @@ from scipy.special import gammaln
 
 from .errors import MathError
 from .values import (
+    KIND_DIST,
     Value,
     align,
     color,
+    distribution,
     expect_number,
     expect_point,
     number,
     numeric,
     point,
+    statplot,
 )
+
+MAX_RANDOM_DRAW = 1_000_000
 
 
 @dataclass(slots=True)
@@ -304,6 +309,21 @@ def _random(args: list[Value], ctx: BuiltinCtx) -> Value:
     _arity_in(args, 0, 2)
     if not args:
         return number(ctx.rng.random(ctx.size))
+    if args[0].kind == KIND_DIST:
+        # random(dist, n): a list of n draws, one column per sample.
+        _arity(args, 2)
+        n_arr = _arr(args[1])
+        finite = n_arr[np.isfinite(n_arr)]
+        if finite.size == 0:
+            raise MathError("random(dist, n): n non è definito")
+        n = int(round(float(finite.reshape(-1)[0])))
+        if n < 0 or n > MAX_RANDOM_DRAW:
+            raise MathError(f"random(dist, n): n deve essere tra 0 e {MAX_RANDOM_DRAW}")
+        from .stats import dist_random
+
+        spec = args[0].data
+        out = dist_random(spec.name, spec.keywords(), n, ctx.rng)
+        return numeric(out[:, None] if ctx.size == 1 else out[:, None].repeat(ctx.size, axis=1))
     if len(args) == 1:
         lo = _arr(args[0])
         hi = lo + 1.0
@@ -329,7 +349,10 @@ def _corr(args: list[Value], ctx: BuiltinCtx) -> Value:
 
 
 def _join(args: list[Value], ctx: BuiltinCtx) -> Value:
-    raise MathError("join non produce un valore numerico")
+    """join(L1, L2, ...): the lists one after the other (NaN gaps kept)."""
+    _arity_in(args, 1, 64)
+    arrays = [_list_arg(v, "join") for v in args]
+    return numeric(np.concatenate(arrays, axis=0))
 
 
 BUILTINS["mean"] = _reduce_axis(np.nanmean)
@@ -347,6 +370,63 @@ BUILTINS["shuffle"] = _shuffle
 BUILTINS["random"] = _random
 BUILTINS["corr"] = _corr
 BUILTINS["join"] = _join
+
+
+# -- distributions and statistical plots ------------------------------------
+
+def _scalar_channel(v: Value, name: str) -> np.ndarray:
+    arr = _arr(v)
+    flat = arr.reshape(-1)
+    finite = flat[np.isfinite(flat)]
+    if finite.size == 0:
+        raise MathError(f"{name} della distribuzione non è definito")
+    return np.asarray(finite[0], dtype=np.float64)
+
+
+def _distribution(fn_name: str, names: tuple[str, ...]) -> BuiltinFn:
+    def call(args: list[Value], ctx: BuiltinCtx) -> Value:
+        if len(args) != len(names):
+            raise MathError(f"la distribuzione richiede {len(names)} parametri")
+        values = [_scalar_channel(arg, key) for key, arg in zip(names, args)]
+        if fn_name == "uniform":  # uniform(a, b) -> loc=a, scale=b-a
+            values[1] = values[1] - values[0]
+        return distribution(fn_name, dict(zip(names, values)))
+
+    return call
+
+
+BUILTINS["normal"] = _distribution("normal", ("loc", "scale"))
+BUILTINS["uniform"] = _distribution("uniform", ("loc", "scale"))
+BUILTINS["binomial"] = _distribution("binomial", ("n", "p"))
+BUILTINS["poisson"] = _distribution("poisson", ("mu",))
+BUILTINS["tdist"] = _distribution("tdist", ("df",))
+
+
+def _stat_plot(kind: str, needs_width: bool) -> BuiltinFn:
+    from .stats import PLOT_FUNCTIONS
+
+    def call(args: list[Value], ctx: BuiltinCtx) -> Value:
+        _arity(args, 2 if needs_width else 1)
+        data = _list_arg(args[0], kind)
+        width = 1.0
+        if needs_width:
+            w_arr = _arr(args[1]).reshape(-1)
+            finite = w_arr[np.isfinite(w_arr)]
+            if finite.size == 0:
+                raise MathError("la larghezza delle classi non è definita")
+            width = float(finite[0])
+        if needs_width:
+            points, segs, groups = PLOT_FUNCTIONS[kind](data, width)
+        else:
+            points, segs, groups = PLOT_FUNCTIONS[kind](data)
+        return statplot(kind, points, segs, groups)
+
+    return call
+
+
+BUILTINS["histogram"] = _stat_plot("histogram", True)
+BUILTINS["dotplot"] = _stat_plot("dotplot", False)
+BUILTINS["boxplot"] = _stat_plot("boxplot", False)
 
 
 # -- point / color functions ----------------------------------------------

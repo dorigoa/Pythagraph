@@ -29,7 +29,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas = Canvas2D(self)
         self.canvas.setSizePolicy(expanding, expanding)
 
-        self.panel = ExpressionPanel()
+        self.document = Document()
+        self.panel = ExpressionPanel(document=self.document)
 
         self._panel_container = QtWidgets.QWidget()
         container_layout = QtWidgets.QVBoxLayout(self._panel_container)
@@ -67,7 +68,9 @@ class MainWindow(QtWidgets.QMainWindow):
         layout.addWidget(self._splitter, 1)
         self.setCentralWidget(central)
 
-        self.controller = Controller(Document(), Workspace(), self.panel, self.canvas, self)
+        self.controller = Controller(
+            self.document, Workspace(), self.panel, self.canvas, self
+        )
 
         self._sizes_applied = False
         self._make_menus()
@@ -86,13 +89,40 @@ class MainWindow(QtWidgets.QMainWindow):
     def _make_menus(self) -> None:
         menu_bar = self.menuBar()
         file_menu = menu_bar.addMenu(strings.MENU_FILE)
+        csv_action = file_menu.addAction(strings.MENU_IMPORT_CSV)
+        csv_action.triggered.connect(self._import_csv)
+        file_menu.addSeparator()
         exit_action = file_menu.addAction(strings.MENU_EXIT)
         exit_action.setShortcut("Ctrl+Q")
         exit_action.triggered.connect(QtWidgets.QApplication.quit)
 
+        table_menu = menu_bar.addMenu(strings.MENU_TABLE)
+        new_table_action = table_menu.addAction(strings.MENU_NEW_TABLE)
+        new_table_action.setShortcut("Ctrl+T")
+        new_table_action.triggered.connect(self.controller.new_table)
+
+        data_menu = menu_bar.addMenu(strings.MENU_DATA)
+        random_action = data_menu.addAction(strings.MENU_NEW_RANDOM)
+        random_action.setShortcut("Ctrl+Shift+R")
+        random_action.triggered.connect(self.controller.randomize_numbers)
+
         view_menu = menu_bar.addMenu(strings.MENU_VIEW)
         reset_action = view_menu.addAction(strings.MENU_RESET_VIEW)
         reset_action.triggered.connect(self.canvas.reset_view)
+
+    def _import_csv(self) -> None:
+        title = strings.MENU_IMPORT_CSV.replace("&", "")
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, title, "", strings.TABLE_IMPORT_FILTER
+        )
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig", errors="replace") as handle:
+                text = handle.read()
+        except OSError:
+            return
+        self.controller.import_csv(text)
 
     def _toggle_panel(self) -> None:
         visible = not self._panel_container.isVisible()

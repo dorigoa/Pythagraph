@@ -21,18 +21,29 @@ import time
 import numpy as np
 from PySide6 import QtCore
 
-from ..core.ast import Equation, Name, Node, Num, Point, Unary
+from ..core.ast import Equation, Name, Node, Num, Point, Regression, Unary
 from ..core.classify import LineKind
-from ..core.document import Document, ExpressionItem, LineStyle, SliderSpec
+from ..core.document import (
+    Document,
+    ExpressionItem,
+    LineStyle,
+    SliderSpec,
+    TableColumn,
+    TableItem,
+)
 from ..core.errors import MathError
 from ..core.printer import to_text
+from ..core.regression import strip_restrictions
+from ..core.tables import split_header
 from ..core.values import (
     KIND_COLOR,
     KIND_FUNCTION,
     KIND_NUMBER,
     KIND_POINT,
+    StatPlotSpec,
     Value,
     expect_number,
+    expect_statplot,
 )
 from ..core.workspace import LineInfo, Workspace
 from ..render.fill2d import RegionSpec
@@ -47,6 +58,7 @@ from .compute import (
     ImplicitResult,
     PointResult,
     RegionResult,
+    RegressionResult,
     TraceInfo,
     build_job,
 )
@@ -71,7 +83,11 @@ DRAWABLE = {
     LineKind.POINT,
     LineKind.IMPLICIT,
     LineKind.INEQUALITY,
+    LineKind.REGRESSION,
+    LineKind.DISTRIBUTION,
+    LineKind.STAT_PLOT,
 }
+MAX_TABLE_HANDLES = 500  # draggable points per plotted table column
 _TRACE_KINDS = {
     LineKind.EXPLICIT_Y,
     LineKind.EXPLICIT_X,
@@ -104,7 +120,7 @@ class Controller(QtCore.QObject):
         self._geoms: dict[int, object] = {}
         self._coarse = False  # dragging: implicit cells of 2 px instead of 1
         self._traces: dict[int, TraceInfo] = {}
-        self._handles: dict[int, Handle] = {}
+        self._handles: dict[object, Handle] = {}
         self._labels: list[tuple[float, float, str]] = []
         self._seq: dict[int, int] = {}
         self._color_index = 0
@@ -163,6 +179,8 @@ class Controller(QtCore.QObject):
         p.t_range_changed.connect(self._on_t_range)
         p.label_changed.connect(self._on_label)
         p.point_options_changed.connect(self._on_point_options)
+        p.table_changed.connect(self._on_table_changed)
+        p.regression_residuals.connect(self._on_residuals)
         self.canvas.view_changed.connect(self._on_view_changed)
         self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
         self.canvas.handle_moved.connect(self._on_handle_moved)
@@ -197,10 +215,21 @@ class Controller(QtCore.QObject):
             item.text = text
         self._sync_timer.start(DEBOUNCE_MS)
 
+    def _push_all(self) -> None:
+        """Copy every document row (expressions and tables) into the
+        workspace, without recomputing."""
+        for item in self.doc.items:
+            if isinstance(item, TableItem):
+                self.ws.set_table(item.id, item)
+            else:
+                self.ws.set_line(item.id, item.text)
+
+    def _on_table_changed(self, id: int) -> None:
+        self._sync_timer.start(DEBOUNCE_MS)
+
     def _sync_workspace(self) -> None:
         self._sync_timer.stop()
-        for item in self.doc.items:
-            self.ws.set_line(item.id, item.text)
+        self._push_all()
         changed = self.ws.update()
         self._after_update(changed)
 
@@ -209,16 +238,135 @@ class Controller(QtCore.QObject):
         for id in changed:
             self._refresh_row(id)
             self._sync_options(id)
+        self._push_table_errors()
         self._resample(changed)
+        self._sync_tables()
         self._schedule_emit()
+
+    def _push_table_errors(self) -> None:
+        for item in self.doc.items:
+            if not isinstance(item, TableItem):
+                continue
+            header_errors: dict[int, str] = {}
+            cell_errors: dict[tuple[int, int], str] = {}
+            for column in item.columns:
+                result = self.ws.column_result(column.id)
+                if result is None:
+                    continue
+                if result.error is not None:
+                    header_errors[column.id] = result.error.message
+                for row_index, error in result.cell_errors.items():
+                    cell_errors[(column.id, row_index)] = error.message
+            self.panel.set_table_errors(item.id, header_errors, cell_errors)
+
+    # -- table plots ------------------------------------------------------------------
+
+    def _column_values(self, column_id: int) -> np.ndarray | None:
+        result = self.ws.column_result(column_id)
+        if result is None or result.error is not None or result.values is None:
+            return None
+        return result.values
+
+    def _sync_tables(self) -> None:
+        """Rebuild point/line geometry for every plotted table column."""
+        for key in [k for k in list(self._specs) + list(self._point_specs)
+                    if isinstance(k, int) and self.doc.column(k) is not None]:
+            self._specs.pop(key, None)
+            self._point_specs.pop(key, None)
+        for key in [k for k in list(self._handles) if isinstance(k, tuple)]:
+            self._handles.pop(key, None)
+        for item in self.doc.items:
+            if isinstance(item, TableItem):
+                self._sync_table(item)
+        self._refresh_labels()
+
+    def _sync_table(self, item: TableItem) -> None:
+        if len(item.columns) < 2:
+            return
+        xs = self._column_values(item.columns[0].id)
+        if xs is None:
+            return
+        for index, column in enumerate(item.columns):
+            if index == 0 or column.plot == "none":
+                continue
+            self._sync_table_column(item, column, xs)
+
+    def _sync_table_column(
+        self, item: TableItem, column: TableColumn, xs: np.ndarray
+    ) -> None:
+        style = column.style
+        ys = self._column_values(column.id)
+        if ys is None:
+            return
+        n = min(xs.size, ys.size)
+        if n == 0:
+            return
+        x, y = xs[:n], ys[:n]
+        ok = np.isfinite(x) & np.isfinite(y)
+        if not ok.any():
+            return
+        color = parse_hex(style.color)
+        dash_on, dash_off = _dash_params(style)
+        segs = np.empty((0, 2, 2), dtype=np.float64)
+        groups = np.empty((0,), dtype=np.int32)
+        if column.plot in ("lines", "both"):
+            idx = np.nonzero(ok[:-1] & ok[1:])[0]
+            if idx.size:
+                starts = np.stack([x[idx], y[idx]], axis=1)
+                ends = np.stack([x[idx + 1], y[idx + 1]], axis=1)
+                segs = np.stack([starts, ends], axis=1)
+                groups = np.concatenate(
+                    [[0], np.cumsum(np.diff(idx) != 1)]
+                ).astype(np.int32)
+        join = None
+        if segs.shape[0]:
+            join = CurveSpec(
+                segs=segs, groups=groups, color=color,
+                width_px=style.width, opacity=style.opacity,
+                dash_on=dash_on, dash_off=dash_off,
+            )
+        if column.plot in ("points", "both"):
+            points = np.stack([x[ok], y[ok]], axis=1)
+            self._point_specs[column.id] = PointSpec(
+                points=points,
+                shape=style.point_shape or "circle",
+                color=color,
+                opacity=style.opacity,
+                join=join,
+            )
+        elif join is not None:
+            self._specs[column.id] = [join]
+        self._add_table_handles(item, column, x, y, ok)
+
+    def _add_table_handles(
+        self,
+        item: TableItem,
+        column: TableColumn,
+        x: np.ndarray,
+        y: np.ndarray,
+        ok: np.ndarray,
+    ) -> None:
+        """Numeric rows become draggable points; the lock and read-only
+        expression columns decide which coordinate is written back."""
+        if _header_is_expression(column.header):
+            return  # computed column: cells are not editable
+        first_is_expr = _header_is_expression(item.columns[0].header)
+        allow_x = column.lock not in ("x", "both") and not first_is_expr
+        allow_y = column.lock not in ("y", "both")
+        if not allow_x and not allow_y:
+            return
+        self._drag_modes_map[column.id] = (allow_x, allow_y)
+        rows = np.nonzero(ok)[0][:MAX_TABLE_HANDLES]
+        for row in rows:
+            key = (column.id, int(row))
+            self._handles[key] = Handle(key, float(x[row]), float(y[row]))
 
     def _on_enter(self, id: int) -> None:
         self._sync_workspace()
         index = self.doc.index(id)
         item = self._new_item(index=index + 1)
         self._ensure_trailing_blank()
-        for line in self.doc.items:
-            self.ws.set_line(line.id, line.text)
+        self._push_all()
         changed = self.ws.update()
         self.panel.sync_rows(self.doc.items)
         self._after_update(changed)
@@ -227,16 +375,23 @@ class Controller(QtCore.QObject):
     def _on_delete(self, id: int) -> None:
         if len(self.doc.items) <= 1:
             item = self.doc.items[0] if self.doc.items else None
+            if isinstance(item, TableItem):
+                return
             if item is None or item.text != "":
                 self._clear_line(id)
             return
         index = self.doc.index(id)
+        removed = self.doc.item(id)
+        column_ids = (
+            tuple(c.id for c in removed.columns)
+            if isinstance(removed, TableItem)
+            else ()
+        )
         self.doc.remove(id)
         self.ws.remove_line(id)
-        self._forget(id)
+        self._forget(id, column_ids)
         self._ensure_trailing_blank()
-        for item in self.doc.items:
-            self.ws.set_line(item.id, item.text)
+        self._push_all()
         changed = self.ws.update()
         self.panel.sync_rows(self.doc.items)
         self._after_update(changed)
@@ -245,32 +400,43 @@ class Controller(QtCore.QObject):
 
     def _clear_line(self, id: int) -> None:
         item = self.doc.item(id)
-        if item is not None and item.text != "":
+        if item is not None and not isinstance(item, TableItem) and item.text != "":
             item.text = ""
             self._sync_workspace()
             self.panel.set_text(id, "")
 
     def _ensure_trailing_blank(self) -> None:
-        if not self.doc.items or self.doc.items[-1].text != "":
+        last = self.doc.items[-1] if self.doc.items else None
+        blank = isinstance(last, ExpressionItem) and last.text == ""
+        if not blank:
             self._new_item()
 
     def _on_order_changed(self, ids: list[int]) -> None:
         by_id = {item.id: item for item in self.doc.items}
         self.doc.items = [by_id[i] for i in ids if i in by_id]
-        self.ws.set_order(self.doc.ids())
+        self.ws.set_order(
+            [i for i in ids if not isinstance(by_id.get(i), TableItem)]
+        )
         self._sync_workspace()
 
-    def _forget(self, id: int) -> None:
+    def _forget(self, id: int, column_ids: tuple[int, ...] = ()) -> None:
+        ids = [id, *column_ids]
         for store in (self._specs, self._point_specs, self._regions,
-                      self._geoms, self._traces, self._handles, self._seq):
-            store.pop(id, None)
+                      self._geoms, self._traces, self._seq):
+            for one in ids:
+                store.pop(one, None)
+        for key in [k for k in self._handles
+                    if k == id or (isinstance(k, tuple) and k[0] in set(ids))]:
+            self._handles.pop(key, None)
+        for one in ids:
+            self._drag_modes_map.pop(one, None)
         self._worker.forget(id)
 
     # -- style / visibility ---------------------------------------------------------
 
     def _on_visibility(self, id: int) -> None:
         item = self.doc.item(id)
-        if item is None:
+        if item is None or isinstance(item, TableItem):
             return
         item.style.visible = not item.style.visible
         self.panel.set_style(id, item.style)
@@ -420,6 +586,8 @@ class Controller(QtCore.QObject):
         self._play_last = now
         still_playing = False
         for item in self.doc.items:
+            if isinstance(item, TableItem):
+                continue
             spec = item.slider
             if spec is None or not spec.playing:
                 continue
@@ -453,6 +621,8 @@ class Controller(QtCore.QObject):
 
     def _refresh_all_infos(self) -> None:
         for item in self.doc.items:
+            if isinstance(item, TableItem):
+                continue
             info = self.ws.info(item.id)
             if info is None or info.error is None:
                 text, is_error = self._value_text(item.id)
@@ -556,6 +726,15 @@ class Controller(QtCore.QObject):
                 self._regions.pop(id, None)
                 self._handles.pop(id, None)
                 continue
+            kind = info.result.plot_as or info.kind
+            if kind is LineKind.STAT_PLOT:
+                # Cheap geometry: computed here, not in the worker.
+                try:
+                    self._geoms[id] = expect_statplot(self.ws.value(id))
+                except MathError:
+                    self._geoms.pop(id, None)
+                self._rebuild_drawable(id)
+                continue
             seq = self._seq[id] = self._seq.get(id, 0) + 1
             try:
                 built = build_job(
@@ -599,15 +778,55 @@ class Controller(QtCore.QObject):
             return
         if payload is None:
             self._geoms.pop(id, None)
+        elif isinstance(payload, RegressionResult):
+            self._geoms[id] = payload
         elif isinstance(payload, (CurveResult, PointResult, ImplicitResult, RegionResult)):
             self._geoms[id] = payload
         else:
+            return
+        if isinstance(payload, RegressionResult):
+            self._apply_regression(id, payload)
             return
         self._rebuild_drawable(id)
         info = self.ws.info(id)
         if info is not None and info.kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
             self._refresh_row(id)  # status messages like "sempre vera"
         self._emit()
+
+    def _apply_regression(self, id: int, result: RegressionResult) -> None:
+        """Show the fitted parameters below the row and expose them as
+        variables.  Re-entrant by design: injecting the parameters changes
+        the workspace, which refits once more; the second pass injects the
+        same values, changes nothing and stops."""
+        self._rebuild_drawable(id)
+        if result.message is not None:
+            self.panel.set_regression(id, result.message, True, False)
+            self._emit()
+            return
+        parts = [
+            strings.REG_PARAM_FORMAT.format(
+                name=name, value=self._format_number(value)
+            )
+            for name, value in sorted(result.params.items())
+        ]
+        if result.r2 is not None:
+            parts.append(
+                strings.REG_R2_FORMAT.format(value=self._format_number(result.r2))
+            )
+        elif result.params:
+            parts.append(
+                strings.REG_RMSE_FORMAT.format(value=self._format_number(result.rmse))
+            )
+        self.panel.set_regression(
+            id, strings.REG_SEP.join(parts), False, bool(result.params)
+        )
+        changed = False
+        for name, value in result.params.items():
+            changed = self.ws.set_external(name, value) or changed
+        if changed:
+            self._after_update(self.ws.update())
+        else:
+            self._emit()
 
     def _rebuild_drawable(self, id: int) -> None:
         item = self.doc.item(id)
@@ -620,7 +839,42 @@ class Controller(QtCore.QObject):
         if item is None or info is None or payload is None or not item.style.visible:
             return
         kind = info.result.plot_as or info.kind
-        if isinstance(payload, CurveResult) and kind in _TRACE_KINDS:
+        if isinstance(payload, StatPlotSpec):
+            color = parse_hex(item.style.color)
+            if payload.segs.shape[0]:
+                self._specs[id] = [
+                    CurveSpec(
+                        segs=payload.segs,
+                        groups=payload.groups,
+                        color=color,
+                        width_px=item.style.width,
+                        opacity=item.style.opacity,
+                    )
+                ]
+            if payload.points.shape[0]:
+                self._point_specs[id] = PointSpec(
+                    points=payload.points,
+                    shape=item.style.point_shape or "circle",
+                    color=color,
+                    opacity=item.style.opacity,
+                )
+        elif isinstance(payload, RegressionResult):
+            if payload.curve is not None:
+                dash_on, dash_off = _dash_params(item.style)
+                self._specs[id] = [
+                    CurveSpec(
+                        segs=payload.curve.segs,
+                        groups=payload.curve.groups,
+                        color=parse_hex(item.style.color),
+                        width_px=item.style.width,
+                        opacity=item.style.opacity,
+                        dash_on=dash_on,
+                        dash_off=dash_off,
+                    )
+                ]
+        elif isinstance(payload, CurveResult) and (
+            kind in _TRACE_KINDS or kind is LineKind.DISTRIBUTION
+        ):
             dash_on, dash_off = _dash_params(item.style)
             self._specs[id] = [
                 CurveSpec(
@@ -732,9 +986,19 @@ class Controller(QtCore.QObject):
             join=join,
         )
 
+    def _draw_order(self) -> list[int]:
+        """Every drawable id (lines and table columns) in document order."""
+        order: list[int] = []
+        for item in self.doc.items:
+            if isinstance(item, TableItem):
+                order.extend(column.id for column in item.columns)
+            else:
+                order.append(item.id)
+        return order
+
     def _emit(self) -> None:
         self._draw_timer.stop()
-        order = self.ws.order()
+        order = self._draw_order()
         curves: list[CurveSpec] = []
         for i in order:
             curves.extend(self._specs.get(i, ()))
@@ -754,6 +1018,8 @@ class Controller(QtCore.QObject):
     def _refresh_labels(self) -> None:
         labels: list[tuple[float, float, str]] = []
         for item in self.doc.items:
+            if isinstance(item, TableItem):
+                continue
             if not item.label or not item.style.visible:
                 continue
             result = self._geoms.get(item.id)
@@ -862,8 +1128,13 @@ class Controller(QtCore.QObject):
     def _on_handle_grabbed(self, key: object) -> None:
         if isinstance(key, int):
             self._drag_modes = self._drag_modes_map.get(key)
+        elif isinstance(key, tuple):
+            self._drag_modes = self._drag_modes_map.get(key[0])
 
     def _on_handle_moved(self, key: object, wx: float, wy: float) -> None:
+        if isinstance(key, tuple):
+            self._move_table_point(key, wx, wy)
+            return
         if not isinstance(key, int) or self._drag_modes is None:
             return
         item = self.doc.item(key)
@@ -881,6 +1152,32 @@ class Controller(QtCore.QObject):
 
     def _on_handle_released(self, key: object) -> None:
         self._drag_modes = None
+
+    def _move_table_point(self, key: tuple, wx: float, wy: float) -> None:
+        """Write a dragged table point back into its cells (respecting the
+        column lock), then let the debounce recompute the columns."""
+        column_id, row = key
+        modes = self._drag_modes_map.get(column_id)
+        table = self.doc.table_of_column(column_id)
+        if modes is None or table is None:
+            return
+        allow_x, allow_y = modes
+        written: list[int] = []
+        if allow_x:
+            table.set_cell(row, 0, _number_text(wx))
+            written.append(0)
+        column_index = next(
+            (i for i, c in enumerate(table.columns) if c.id == column_id), None
+        )
+        if allow_y and column_index is not None:
+            table.set_cell(row, column_index, _number_text(wy))
+            written.append(column_index)
+        widget = self.panel.table_row(table.id)
+        if widget is not None and written:
+            for col in written:
+                index = widget.model.index(row + 1, col)
+                widget.model.dataChanged.emit(index, index)
+        self._sync_timer.start(DEBOUNCE_MS)
 
     def _replace_literal(self, id: int, index: int, value: float) -> None:
         """Write a dragged coordinate back into the row text."""
@@ -902,6 +1199,68 @@ class Controller(QtCore.QObject):
         self.ws.set_line(id, item.text)
         changed = self.ws.update()
         self._after_update(changed | {id})
+
+    # -- data commands (menus) -------------------------------------------------------
+
+    def new_table(self) -> None:
+        """Insert an empty table after the last row."""
+        self._sync_timer.stop()
+        item = self.doc.add_table(index=len(self.doc.items), columns=2)
+        self.panel.sync_rows(self.doc.items)
+        self._push_all()
+        changed = self.ws.update()
+        self._after_update(changed)
+        widget = self.panel.table_row(item.id)
+        if widget is not None:
+            widget.view.setFocus()
+
+    def randomize_numbers(self) -> None:
+        """The ``random(dist, n)`` command draws again: raise the seed."""
+        self.doc.random_seed += 1
+        self.ws.set_seed(self.doc.random_seed)
+        changed = self.ws.update()
+        self._after_update(changed)
+
+    def import_csv(self, text: str) -> None:
+        """Add a table filled from CSV / spreadsheet text."""
+        from .table_row import MAX_TABLE_ROWS, split_csv
+
+        headers, rows = split_csv(text)
+        columns = max(len(headers), 2)
+        self._sync_timer.stop()
+        item = self.doc.add_table(
+            index=len(self.doc.items), columns=columns,
+            rows=min(len(rows), MAX_TABLE_ROWS),
+        )
+        for i, header in enumerate(headers):
+            item.columns[i].header = header
+        for r, row in enumerate(rows[:MAX_TABLE_ROWS]):
+            for c, value in enumerate(row[:columns]):
+                item.rows[r][c] = value
+        self.panel.sync_rows(self.doc.items)
+        self._push_all()
+        changed = self.ws.update()
+        self._after_update(changed)
+
+    def _on_residuals(self, id: int) -> None:
+        """Add an ``e_1 = y_1 - (model)`` row under the regression row."""
+        item = self.doc.item(id)
+        info = self.ws.info(id)
+        if item is None or info is None or info.node is None:
+            return
+        node = info.node
+        if not isinstance(node, Regression) or not isinstance(node.left, Name):
+            return
+        model = strip_restrictions(node.right)
+        text = (
+            f"{strings.REG_RESIDUALS_NAME} = {node.left.name} - ({to_text(model)})"
+        )
+        self._sync_workspace()
+        new_item = self._new_item(index=self.doc.index(id) + 1, text=text)
+        self.ws.set_line(new_item.id, text)
+        changed = self.ws.update()
+        self.panel.sync_rows(self.doc.items)
+        self._after_update(changed)
 
     # -- trace ------------------------------------------------------------------------
 
@@ -967,6 +1326,18 @@ class Controller(QtCore.QObject):
         self._trace_grid_px = None
         self._trace_t = None
         self.canvas.set_trace(None)
+
+
+def _header_is_expression(header: str) -> bool:
+    """True when a table header defines a computed (read-only) column."""
+    kind = split_header(header)[0]
+    return kind is not None and kind[0] == "expr"
+
+
+def _number_text(value: float) -> str:
+    """Short plain-decimal text for a cell written back by a drag."""
+    text = f"{value:.6f}".rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
 
 
 def _dash_params(style: LineStyle) -> tuple[float, float]:

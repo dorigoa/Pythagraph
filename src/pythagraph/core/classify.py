@@ -33,7 +33,7 @@ from .ast import (
     Unary,
     With,
 )
-from .names import FUNCTIONS, is_function_name
+from .names import DIST_NAMES, FUNCTIONS, STAT_PLOT_NAMES, is_function_name
 
 LINE_SAMPLED = frozenset({"x", "y", "z", "t", "u", "v", "r", "theta"})
 _LINE_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -53,6 +53,8 @@ class LineKind(str, Enum):
     IMPLICIT = "implicit"
     INEQUALITY = "inequality"
     REGRESSION = "regression"
+    DISTRIBUTION = "distribution"  # density curve of normal(...) & friends
+    STAT_PLOT = "stat_plot"  # histogram / dotplot / boxplot
     ACTION = "action"
     SURFACE_Z = "surface_z"
     PARAMETRIC_CURVE_3D = "parametric_curve_3d"
@@ -167,11 +169,24 @@ def classify(node: Node, defined: Mapping[str, str] | None = None) -> ClassResul
         return _classify_equation(node, defined or {})
     if isinstance(node, Point):
         return _classify_coords(node)
+    head = _reserved_call_head(node)
+    if head in DIST_NAMES:
+        return ClassResult(LineKind.DISTRIBUTION)
+    if head in STAT_PLOT_NAMES:
+        return ClassResult(LineKind.STAT_PLOT)
     if _bare_function_name(node, defined or {}) is not None:
         params = tuple(a.name for a in node.args if isinstance(a, Name))
         plot = LineKind.EXPLICIT_Y if params == ("x",) else None
         return ClassResult(LineKind.FUNCTION_DEF, plot_as=plot)
     return _classify_expression(node)
+
+
+def _reserved_call_head(node: Node) -> str | None:
+    """Name of a top-level reserved call like ``histogram(L, 1)``."""
+    if isinstance(node, (Call, CallOrMul)) and isinstance(node.func, Name):
+        if node.func.name in FUNCTIONS or is_function_name(node.func.name):
+            return node.func.name
+    return None
 
 
 def _bare_function_name(

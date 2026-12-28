@@ -50,7 +50,44 @@ class ExpressionItem:
     label: str | None = None
 
 
-Item = ExpressionItem
+@dataclass
+class TableColumn:
+    """One column of a table: the header is a name (a list) or an
+    expression (read-only computed column).  ``plot`` picks how the column
+    is drawn against the first one; ``lock`` freezes dragged points."""
+
+    id: int
+    header: str = ""
+    plot: str = "points"  # "none" | "points" | "lines" | "both"
+    lock: str = "none"  # "none" | "x" | "y" | "both"
+    style: LineStyle = field(default_factory=LineStyle)
+
+
+@dataclass
+class TableItem:
+    id: int
+    columns: list[TableColumn] = field(default_factory=list)
+    rows: list[list[str]] = field(default_factory=list)
+
+    def cell(self, row: int, col: int) -> str:
+        if 0 <= row < len(self.rows) and 0 <= col < len(self.rows[row]):
+            return self.rows[row][col]
+        return ""
+
+    def set_cell(self, row: int, col: int, text: str) -> None:
+        while len(self.rows) <= row:
+            self.rows.append([""] * len(self.columns))
+        while len(self.rows[row]) <= col:
+            self.rows[row].append("")
+        self.rows[row][col] = text
+
+    def add_column(self, column: TableColumn) -> None:
+        self.columns.append(column)
+        for row in self.rows:
+            row.append("")
+
+
+Item = ExpressionItem | TableItem
 
 
 def item_id(item: Item) -> int:
@@ -73,6 +110,8 @@ class Document:
     items: list[Item] = field(default_factory=list)
     view2d: View2DState = field(default_factory=View2DState)
     next_id: int = 1
+    # Seed of ``random(dist, n)``: the "new random numbers" command raises it.
+    random_seed: int = 1
 
     # -- items ---------------------------------------------------------------
 
@@ -84,6 +123,43 @@ class Document:
         else:
             self.items.insert(max(0, min(index, len(self.items))), item)
         return item
+
+    def add_table(
+        self, index: int | None = None, columns: int = 2, rows: int = 0
+    ) -> TableItem:
+        """Empty table with ``columns`` unnamed columns and ``rows`` rows."""
+        item = TableItem(id=self.next_id)
+        self.next_id += 1
+        item.columns = [
+            TableColumn(id=self.next_id + i) for i in range(columns)
+        ]
+        self.next_id += columns
+        item.rows = [[""] * columns for _ in range(rows)]
+        if index is None:
+            self.items.append(item)
+        else:
+            self.items.insert(max(0, min(index, len(self.items))), item)
+        return item
+
+    def new_column_id(self) -> int:
+        id = self.next_id
+        self.next_id += 1
+        return id
+
+    def column(self, id: int) -> TableColumn | None:
+        for item in self.items:
+            if isinstance(item, TableItem):
+                for column in item.columns:
+                    if column.id == id:
+                        return column
+        return None
+
+    def table_of_column(self, id: int) -> TableItem | None:
+        for item in self.items:
+            if isinstance(item, TableItem):
+                if any(column.id == id for column in item.columns):
+                    return item
+        return None
 
     def item(self, id: int) -> Item | None:
         for it in self.items:
@@ -120,9 +196,25 @@ class Document:
         view = data.get("view2d") or {}
         self.view2d = View2DState(**view)
         self.next_id = int(data.get("next_id", 1))
+        self.random_seed = int(data.get("random_seed", 1))
 
 
 def _item_from_dict(data: dict[str, Any]) -> Item:
+    if "columns" in data:
+        return TableItem(
+            id=int(data["id"]),
+            columns=[
+                TableColumn(
+                    id=int(col["id"]),
+                    header=str(col.get("header", "")),
+                    plot=str(col.get("plot", "points")),
+                    lock=str(col.get("lock", "none")),
+                    style=LineStyle(**(col.get("style") or {})),
+                )
+                for col in data.get("columns", [])
+            ],
+            rows=[list(map(str, row)) for row in data.get("rows", [])],
+        )
     slider = data.get("slider")
     return ExpressionItem(
         id=int(data["id"]),

@@ -44,7 +44,7 @@ from .ast import (
 )
 from .errors import MathError
 from .lexer import DERIV, NAME, NUM, OP, Token, tokenize
-from .names import SPECIAL_FORMS, is_function_name
+from .names import DIST_MEMBERS, SPECIAL_FORMS, is_function_name
 
 MAX_DEPTH = 200
 
@@ -322,8 +322,11 @@ class _Parser:
                 elif self.at_op("."):
                     self.eat()
                     tok = self.cur()
-                    if tok is None or tok.kind != NAME or tok.value not in ("x", "y", "z"):
-                        raise self._error("atteso x, y o z dopo il punto", tok)
+                    allowed = ("x", "y", "z") + tuple(sorted(DIST_MEMBERS))
+                    if tok is None or tok.kind != NAME or tok.value not in allowed:
+                        raise self._error(
+                            "dopo il punto: x, y, z, pdf o cdf", tok
+                        )
                     self.pos += 1
                     node = Member(node, tok.value, node.start, tok.end)
                 elif self.at_op("{"):

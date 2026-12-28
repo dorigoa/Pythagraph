@@ -17,6 +17,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.document import LineStyle, SliderSpec
 from . import strings
+from .regression_view import RegressionView
 from .slider_row import SliderRow
 from .style_popup import StylePopup
 
@@ -198,6 +199,7 @@ class ExpressionRow(QtWidgets.QWidget):
     t_range_changed = QtCore.Signal(str, str)  # min, max texts
     label_changed = QtCore.Signal(str)
     point_options_changed = QtCore.Signal(str, bool, bool)  # shape, join, fill
+    regression_residuals = QtCore.Signal()  # "show residuals" button
 
     def __init__(self, row_id: int, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -262,7 +264,12 @@ class ExpressionRow(QtWidgets.QWidget):
         self._options = self._make_options_bar()
         grid.addWidget(self._options, 4, 1, 1, 3)
 
-        grid.setRowStretch(5, 1)
+        self._regression = RegressionView()
+        self._regression.residuals_requested.connect(self.regression_residuals)
+        self._regression.hide()
+        grid.addWidget(self._regression, 5, 1, 1, 3)
+
+        grid.setRowStretch(6, 1)
         grid.setColumnStretch(2, 1)
 
         self._popup: StylePopup | None = None
@@ -428,6 +435,9 @@ class ExpressionRow(QtWidgets.QWidget):
                 check.setChecked(checked)
                 check.blockSignals(False)
         self._options.setVisible(any_visible)
+
+    def set_regression(self, text: str, is_error: bool, show_button: bool) -> None:
+        self._regression.set_result(text, is_error, show_button)
 
     def slider_row(self) -> SliderRow:
         return self._slider

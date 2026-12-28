@@ -36,13 +36,34 @@ _LIST_FUNCTIONS = tuple(
     ).split()
 )
 
+# Phase 7: statistical plots and probability distributions.  All names have
+# more than one letter, so splitting a run of letters never changes the
+# meaning of an existing single-letter variable.
+_STAT_FUNCTIONS = tuple("histogram dotplot boxplot".split())
+
+_DISTRIBUTIONS = tuple("normal uniform binomial poisson tdist".split())
+
+# Method names allowed after a dot (``normal(0, 1).pdf(x)``).
+DIST_MEMBERS = frozenset({"pdf", "cdf"})
+
+DIST_NAMES: frozenset[str] = frozenset(_DISTRIBUTIONS)
+STAT_PLOT_NAMES: frozenset[str] = frozenset(_STAT_FUNCTIONS)
+
 _POINT_FUNCTIONS = tuple("distance midpoint rgb hsv".split())
 
 SPECIAL_FORMS: frozenset[str] = frozenset({"sum", "prod", "int"})
 
 FUNCTIONS: frozenset[str] = (
-    frozenset(_TRIG + _OTHER_FUNCTIONS + _LIST_FUNCTIONS + _POINT_FUNCTIONS)
+    frozenset(
+        _TRIG
+        + _OTHER_FUNCTIONS
+        + _LIST_FUNCTIONS
+        + _POINT_FUNCTIONS
+        + _STAT_FUNCTIONS
+        + _DISTRIBUTIONS
+    )
     | SPECIAL_FORMS
+    | DIST_MEMBERS
 )
 
 CONSTANTS: frozenset[str] = frozenset({"pi", "e", "tau", "infinity"})

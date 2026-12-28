@@ -31,15 +31,22 @@ from .ast import (
     Node,
     Num,
     Reduce,
+    Regression,
     With,
     transform,
 )
 from .classify import ClassResult, LineKind, classify, free_names
+from .document import TableItem
 from .errors import MathError
 from .evaluator import SAMPLED_SET, Env, evaluate
 from .names import CONSTANTS, CONTROL_WORDS, FUNCTIONS, is_function_name
 from .parser import parse
-from .values import Value, function as function_value
+from .tables import ColumnResult, TableEngine, split_header
+from .values import (
+    Value,
+    function as function_value,
+    number as number_value,
+)
 
 RESERVED_FOR_DEFINITION = SAMPLED_SET | CONSTANTS | CONTROL_WORDS
 # These on the left of "=" are curve axes, never symbol definitions.
@@ -57,6 +64,8 @@ class LineInfo:
     depends_on: frozenset[int]
     result: ClassResult
     slider: bool
+    # Undefined names on a ``y_1 ~ m x_1 + b`` line: the parameters.
+    regression_params: tuple[str, ...] = ()
 
 
 class _Globals(dict):  # type: ignore[type-arg]
@@ -70,7 +79,10 @@ class _Globals(dict):  # type: ignore[type-arg]
     def __missing__(self, name: str) -> Value:
         line = self._ws.symbols.get(name)
         if line is None:
-            raise KeyError(name)
+            external = self._ws.external_values.get(name)
+            if external is None:
+                raise KeyError(name)
+            return external
         v = self._ws.value(line, self._samples)
         self[name] = v
         return v
@@ -97,8 +109,38 @@ class Workspace:
         self._parents: dict[int, set[int]] = {}
         self._parse_cache: dict[str, tuple[Node | None, MathError | None]] = {}
         self.symbols: dict[str, int] = {}
+        # Phase 7: tables, fitted-regression parameters, random seed.
+        self._tables: dict[int, TableItem] = {}
+        self._engine = TableEngine()
+        self._col_fingerprints: dict[int, tuple] = {}
+        self.external_values: dict[str, Value] = {}
+        self._seed = 1
 
     # -- editing -----------------------------------------------------------
+
+    def set_table(self, id: int, item: TableItem) -> None:
+        self._tables[id] = item
+
+    def remove_table(self, id: int) -> None:
+        self._tables.pop(id, None)
+
+    def set_seed(self, seed: int) -> None:
+        self._seed = int(seed)
+
+    def seed(self) -> int:
+        return self._seed
+
+    def set_external(self, name: str, value: float) -> bool:
+        """Inject a fitted regression parameter as a variable; ``False``
+        when the value was already there unchanged (no re-update needed)."""
+        old = self.external_values.get(name)
+        if old is not None and np.array_equal(np.asarray(old.data), np.float64(value)):
+            return False
+        self.external_values[name] = number_value(np.full(1, float(value)))
+        return True
+
+    def column_result(self, id: int) -> ColumnResult | None:
+        return self._engine.results.get(id)
 
     def set_line(self, id: int, text: str) -> None:
         if id not in self._texts:
@@ -109,6 +151,7 @@ class Workspace:
     def remove_line(self, id: int) -> None:
         self._texts.pop(id, None)
         self._overrides.pop(id, None)
+        self._tables.pop(id, None)
         if id in self._order:
             self._order.remove(id)
 
@@ -138,6 +181,26 @@ class Workspace:
         definitions: dict[int, tuple[str | None, tuple[str, ...] | None, MathError | None]] = {}
         errors: dict[int, MathError | None] = {}
         nodes: dict[int, Node | None] = {}
+        duplicate_columns: dict[int, MathError] = {}
+        reg_params: dict[int, tuple[str, ...]] = {}
+
+        # Column headers first: a named column is a definition, and a line
+        # redefining it is the duplicate (columns win, like earlier lines).
+        for table in self._tables.values():
+            for column in table.columns:
+                header, header_error = split_header(column.header)
+                if header_error is not None or header is None:
+                    continue
+                kind, name = header
+                if kind != "name" or name in RESERVED_FOR_DEFINITION:
+                    continue
+                if name in kinds:
+                    duplicate_columns[column.id] = MathError(
+                        f"«{name}» è definito due volte"
+                    )
+                else:
+                    kinds[name] = "variable"
+                    self.symbols[name] = column.id
 
         for id in self._order:
             node, error = self._parse(id)
@@ -152,11 +215,16 @@ class Workspace:
                         other = self.symbols[name]
                         dup = MathError(f"«{name}» è definito due volte")
                         errors[id] = dup
-                        if errors.get(other) is None:
+                        if other in nodes and errors.get(other) is None:
                             errors[other] = dup
                     else:
                         kinds[name] = "function" if params else "variable"
                         self.symbols[name] = id
+
+        # Regression parameters from earlier fits: variables for this pass,
+        # unless the user defined the same name (the line above won).
+        for name in self.external_values:
+            kinds.setdefault(name, "variable")
 
         hard: dict[int, set[int]] = {}
         for id in self._order:
@@ -172,6 +240,12 @@ class Workspace:
                 and not is_function_name(n)
                 and n not in kinds
             )
+            if isinstance(node, Regression):
+                # Undefined names of the model are the parameters to fit.
+                model_names = free_names(node.right)
+                params_now = tuple(sorted(n for n in unknown if n in model_names))
+                unknown = [n for n in unknown if n not in params_now]
+                reg_params[id] = params_now
             if unknown:
                 err = MathError("nome sconosciuto: " + ", ".join(unknown))
                 err.missing = unknown  # type: ignore[attr-defined]
@@ -216,6 +290,7 @@ class Workspace:
                 depends_on=frozenset(deps.get(id, set())),
                 result=result,
                 slider=result.slider,
+                regression_params=reg_params.get(id, ()),
             )
             self._value_node[id] = self._value_node_for(node, id)
             self._params[id] = definitions.get(id, (None, None, None))[1] or ()
@@ -236,6 +311,8 @@ class Workspace:
         self._info = info_new
         self._fingerprint = {id: self._fingerprint_of(i) for id, i in info_new.items()}
 
+        changed |= self._update_tables(duplicate_columns)
+
         dirty = set(changed)
         pending = list(changed)
         while pending:
@@ -246,6 +323,38 @@ class Workspace:
         for id in dirty:
             self._static.pop(id, None)
         return changed | dirty
+
+    def _update_tables(
+        self, duplicate_columns: dict[int, MathError]
+    ) -> set[int]:
+        """Recompute every column; return the ids whose result changed."""
+        rng = np.random.default_rng(self._seed)
+        results = self._engine.compute(self._tables, self._resolve_name, rng)
+        for col_id, error in duplicate_columns.items():
+            result = results.get(col_id)
+            if result is not None:
+                result.error = error
+                result.values = None
+        changed: set[int] = set()
+        for col_id, result in results.items():
+            fingerprint = result.fingerprint()
+            if self._col_fingerprints.get(col_id) != fingerprint:
+                changed.add(col_id)
+            self._col_fingerprints[col_id] = fingerprint
+        for gone in set(self._col_fingerprints) - set(results):
+            self._col_fingerprints.pop(gone)
+            self._static.pop(gone, None)
+            changed.add(gone)
+        return changed
+
+    def _resolve_name(self, name: str) -> Value | None:
+        """Provider for table cells: workspace symbols (never columns, the
+        engine resolves those before calling)."""
+        line = self.symbols.get(name)
+        if line is None:
+            external = self.external_values.get(name)
+            return external
+        return self.value(line)
 
     # -- reading -----------------------------------------------------------
 
@@ -262,7 +371,10 @@ class Workspace:
         return self._params.get(id, ())
 
     def value(self, id: int, samples: Mapping[str, np.ndarray] | None = None) -> Value:
-        """Compute the value of a line (raises ``MathError`` if invalid)."""
+        """Compute the value of a line or table column (``MathError`` if
+        invalid)."""
+        if id in self._engine.results:
+            return self._engine.column_value(id)
         info = self._info.get(id)
         if info is None:
             raise MathError(f"riga inesistente: {id}")

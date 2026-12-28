@@ -6,6 +6,11 @@ APP_TITLE = "Pythagraph"
 
 MENU_FILE = "&File"
 MENU_EXIT = "&Esci"
+MENU_IMPORT_CSV = "Importa &CSV…"
+MENU_DATA = "&Dati"
+MENU_NEW_RANDOM = "&Nuovi numeri casuali"
+MENU_TABLE = "&Tabella"
+MENU_NEW_TABLE = "&Nuova tabella"
 MENU_VIEW = "&Vista"
 MENU_RESET_VIEW = "&Ripristina vista"
 
@@ -37,6 +42,39 @@ POINT_SHAPES: tuple[tuple[str, str], ...] = (
 )
 
 TRACE_FORMAT = "({x}, {y})"
+
+# -- tables (phase 7) -----------------------------------------------------------
+TABLE_DELETE = "Elimina la tabella"
+TABLE_ADD_ROW = "Aggiungi riga"
+TABLE_ADD_COLUMN = "Aggiungi colonna"
+TABLE_COLUMN_CAPTION = "colonna:"
+TABLE_PLOT_CAPTION = "disegna:"
+TABLE_LOCK_CAPTION = "blocca:"
+TABLE_PLOT_MODES: tuple[tuple[str, str], ...] = (
+    ("none", "niente"),
+    ("points", "punti"),
+    ("lines", "linee"),
+    ("both", "punti e linee"),
+)
+TABLE_LOCKS: tuple[tuple[str, str], ...] = (
+    ("none", "nulla"),
+    ("x", "x"),
+    ("y", "y"),
+    ("both", "x e y"),
+)
+TABLE_NO_COLUMN = "(nessuna)"
+TABLE_IMPORT_FILTER = "File CSV (*.csv *.txt)"
+
+# -- regression view ------------------------------------------------------------
+REG_RESIDUALS_BUTTON = "mostra i residui"
+REG_RESIDUALS_NAME = "e_1"
+REG_R2_FORMAT = "R² = {value}"
+REG_RMSE_FORMAT = "RMSE = {value}"
+REG_PARAM_FORMAT = "{name} = {value}"
+REG_SEP = " · "
+
+# -- values shown for new line kinds ----------------------------------------------
+ROW_RESIDUAL_NOTE = "elenco di valori"
 
 STYLE_TITLE = "Stile della riga"
 STYLE_COLOR = "Colore"

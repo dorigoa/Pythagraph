@@ -10,9 +10,17 @@ from __future__ import annotations
 
 from PySide6 import QtCore, QtWidgets
 
-from ..core.document import ExpressionItem, LineStyle, SliderSpec
+from ..core.document import (
+    Document,
+    ExpressionItem,
+    Item,
+    LineStyle,
+    SliderSpec,
+    TableItem,
+)
 from .expression_row import DRAG_MIME, ExpressionRow, _drag_source_id
 from .slider_row import SliderRow
+from .table_row import TableRow
 
 
 class ExpressionPanel(QtWidgets.QScrollArea):
@@ -35,9 +43,14 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     t_range_changed = QtCore.Signal(int, str, str)
     label_changed = QtCore.Signal(int, str)
     point_options_changed = QtCore.Signal(int, str, bool, bool)
+    table_changed = QtCore.Signal(int)
+    regression_residuals = QtCore.Signal(int)
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self, document: Document | None = None, parent: QtWidgets.QWidget | None = None
+    ) -> None:
         super().__init__(parent)
+        self._document = document
         self.setWidgetResizable(True)
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
@@ -58,7 +71,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
 
     # -- structure -----------------------------------------------------------
 
-    def sync_rows(self, items: list[ExpressionItem]) -> None:
+    def sync_rows(self, items: list[Item]) -> None:
         """One row per item, same order; existing rows are kept."""
         wanted = {item.id for item in items}
         for id in [i for i in self._order if i not in wanted]:
@@ -69,14 +82,32 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         for item in items:
             row = self._rows.get(item.id)
             if row is None:
-                row = self._make_row(item.id)
+                row = (
+                    self._make_table_row(item)
+                    if isinstance(item, TableItem)
+                    else self._make_row(item.id)
+                )
             self._rows[item.id] = row
             if self._rows_layout.indexOf(row) != index:
                 self._rows_layout.insertWidget(index, row)
             index += 1
-            row.set_text(item.text)
-            row.set_style(item.style)
+            if isinstance(item, TableItem):
+                assert isinstance(row, TableRow)
+                row.refresh()
+            else:
+                assert isinstance(row, ExpressionRow)
+                row.set_text(item.text)
+                row.set_style(item.style)
         self._order = [item.id for item in items]
+
+    def _make_table_row(self, item: TableItem) -> TableRow:
+        document = self._document
+        assert document is not None  # created by the window before the rows
+        row = TableRow(item.id, item, document)
+        row.changed.connect(lambda i=item.id: self.table_changed.emit(i))
+        row.delete_clicked.connect(lambda i=item.id: self.line_delete.emit(i))
+        row.drop_requested.connect(self._on_drop)
+        return row
 
     def _make_row(self, id: int) -> ExpressionRow:
         row = ExpressionRow(id)
@@ -101,6 +132,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.point_options_changed.connect(
             lambda s, j, f, i=id: self.point_options_changed.emit(i, s, j, f)
         )
+        row.regression_residuals.connect(lambda i=id: self.regression_residuals.emit(i))
         return row
 
     def _on_drop(self, source: int, target: int, before: bool) -> None:
@@ -115,7 +147,27 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     # -- per-row updates -------------------------------------------------------
 
     def row(self, id: int) -> ExpressionRow | None:
-        return self._rows.get(id)
+        row = self._rows.get(id)
+        return row if isinstance(row, ExpressionRow) else None
+
+    def table_row(self, id: int) -> TableRow | None:
+        row = self._rows.get(id)
+        return row if isinstance(row, TableRow) else None
+
+    def set_regression(self, id: int, text: str, is_error: bool, show_button: bool) -> None:
+        row = self.row(id)
+        if row is not None:
+            row.set_regression(text, is_error, show_button)
+
+    def set_table_errors(
+        self,
+        id: int,
+        header_errors: dict[int, str],
+        cell_errors: dict[tuple[int, int], str],
+    ) -> None:
+        row = self.table_row(id)
+        if row is not None:
+            row.set_errors(header_errors, cell_errors)
 
     def set_text(self, id: int, text: str) -> None:
         row = self._rows.get(id)
@@ -156,9 +208,13 @@ class ExpressionPanel(QtWidgets.QScrollArea):
 
     def focus_row(self, id: int) -> None:
         row = self._rows.get(id)
-        if row is not None:
+        if row is None:
+            return
+        if isinstance(row, TableRow):
+            row.view.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
+        else:
             row.editor.focus_end()
-            self.ensureWidgetVisible(row)
+        self.ensureWidgetVisible(row)
 
     # -- drop on empty space: append at the end -------------------------------
 

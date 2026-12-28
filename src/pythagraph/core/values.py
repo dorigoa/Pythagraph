@@ -25,6 +25,8 @@ KIND_NUMBER = "number"
 KIND_POINT = "point"
 KIND_COLOR = "color"
 KIND_FUNCTION = "function"
+KIND_DIST = "dist"  # probability distribution (phase 7)
+KIND_STATPLOT = "statplot"  # histogram / dotplot / boxplot geometry
 
 POINT_ERROR = "con i punti puoi solo sommare, sottrarre o moltiplicare per un numero"
 
@@ -44,6 +46,61 @@ class FunctionSpec:
 
     params: tuple[str, ...]
     body: Node
+
+
+@dataclass(frozen=True, slots=True)
+class DistSpec:
+    """A probability distribution: ``name`` is a scipy-backed distribution
+    id and ``params`` maps scipy keyword names to ``float64`` arrays."""
+
+    name: str
+    params: tuple[tuple[str, np.ndarray], ...]
+
+    def keywords(self) -> dict[str, np.ndarray]:
+        return {key: value for key, value in self.params}
+
+
+@dataclass(frozen=True, slots=True)
+class StatPlotSpec:
+    """World geometry of a statistical plot: scatter points plus polyline
+    segments with contiguous run ids (both may be empty)."""
+
+    points: np.ndarray  # (n, 2) float64
+    segs: np.ndarray  # (n, 2, 2) float64
+    groups: np.ndarray  # (n,) int32
+    kind: str  # "histogram" | "dotplot" | "boxplot"
+
+
+def distribution(name: str, params: dict[str, np.ndarray]) -> Value:
+    items = tuple(
+        (key, np.asarray(value, dtype=np.float64)) for key, value in params.items()
+    )
+    return Value(KIND_DIST, DistSpec(name, items), False)
+
+
+def statplot(kind: str, points: np.ndarray, segs: np.ndarray, groups: np.ndarray) -> Value:
+    return Value(
+        KIND_STATPLOT,
+        StatPlotSpec(
+            np.asarray(points, dtype=np.float64),
+            np.asarray(segs, dtype=np.float64),
+            np.asarray(groups, dtype=np.int32),
+            kind,
+        ),
+        False,
+    )
+
+
+def expect_dist(v: Value, what: str = "il valore") -> DistSpec:
+    if v.kind != KIND_DIST:
+        raise MathError(f"{what} non è una distribuzione")
+    return v.data
+
+
+def expect_statplot(v: Value, what: str = "il valore") -> StatPlotSpec:
+    if v.kind != KIND_STATPLOT:
+        raise MathError(f"{what} non è un grafico statistico")
+    return v.data
 
 
 def number(data: np.ndarray) -> Value:

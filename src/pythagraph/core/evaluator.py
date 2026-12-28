@@ -61,6 +61,7 @@ from .values import (
     combine,
     compare,
     divide,
+    expect_dist,
     expect_number,
     expect_point,
     number,
@@ -217,6 +218,12 @@ def evaluate(node: Node, env: Env) -> Value:
         return _index(node, env)
     if isinstance(node, Member):
         v = evaluate(node.target, env)
+        if node.axis in ("pdf", "cdf"):
+            raise MathError(
+                "dopo pdf e cdf serve una parentesi con l'argomento",
+                node.start,
+                node.end,
+            )
         coords = expect_point(v)
         return number(coords["xyz".index(node.axis)])
     if isinstance(node, Piecewise):
@@ -351,6 +358,8 @@ def _odd_fraction(node: Node) -> tuple[int, int] | None:
 
 
 def _call(func: Node, args: tuple[Node, ...], env: Env, node: Node) -> Value:
+    if isinstance(func, Member) and func.axis in ("pdf", "cdf"):
+        return _dist_method(func, args, env, node)
     if isinstance(func, Name):
         name = func.name
         base = _log_base(name, env)
@@ -391,7 +400,28 @@ def _call_spec(
     return evaluate(spec.body, env.child(local))
 
 
+def _dist_method(func: Member, args: tuple[Node, ...], env: Env, node: Node) -> Value:
+    """``dist.pdf(x)`` / ``dist.cdf(x)`` over any array of quantiles."""
+    from .stats import dist_cdf, dist_pdf
+
+    spec = expect_dist(evaluate(func.target, env), "una distribuzione")
+    if len(args) != 1:
+        raise MathError(f"{func.axis} richiede 1 argomento", node.start, node.end)
+    x = expect_number(evaluate(args[0], env))
+    fn = dist_pdf if func.axis == "pdf" else dist_cdf
+    with np.errstate(all="ignore"):
+        out = fn(spec.name, spec.keywords(), x)
+    env.spend(np.size(out))
+    return numeric(out)
+
+
 def _call_or_mul(node: CallOrMul, env: Env) -> Value:
+    if (
+        node.args
+        and isinstance(node.func, Member)
+        and node.func.axis in ("pdf", "cdf")
+    ):
+        return _dist_method(node.func, node.args, env, node)
     first = evaluate(node.func, env)
     if first.kind == "function" or not node.args:
         return _call_spec(first.data, [evaluate(a, env) for a in node.args], env, node)
