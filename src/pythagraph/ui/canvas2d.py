@@ -5,6 +5,10 @@ pan, wheel to zoom at the cursor (Shift = only x, Ctrl = only y), double
 click to reset the view.
 Redraws only on request, never in a continuous loop.
 
+The same render code serves the window and the PNG export: everything the
+GPU does lives in :meth:`Canvas2D._render_target`, which takes the target
+texture, the view and the pixel ratio as arguments.
+
 Pointer priority: a press inside ``GRAB_PX`` logical pixels of a point
 handle starts a point drag (``handle_grabbed``/``handle_moved``/
 ``handle_released``); a press that stays still for ``HOLD_MS`` on a curve
@@ -26,9 +30,10 @@ if TYPE_CHECKING:
     from wgpu.gpu import GPUEncoder, GPURenderPassEncoder
 
 import numpy as np
+import wgpu
 from rendercanvas.qt import QRenderWidget
 
-from ..render import grid2d
+from ..render import scene2d
 from ..render.composite2d import Composite2D
 from ..render.fill2d import RegionRenderer, RegionSpec, mask_uv_transform
 from ..render.gpu import get_adapter, get_device
@@ -36,11 +41,6 @@ from ..render.lines2d import CurveSpec, LineRenderer
 from ..render.points2d import FillRenderer, PointRenderer, PointSpec, shape_id
 from ..render.view2d import View2D
 
-CLEAR_COLOR = (1.0, 1.0, 1.0, 1.0)
-MINOR_COLOR = (0.87, 0.87, 0.89, 1.0)
-MAJOR_COLOR = (0.70, 0.70, 0.74, 1.0)
-AXIS_COLOR = (0.16, 0.16, 0.20, 1.0)
-TRACE_COLOR = (0.13, 0.13, 0.16, 1.0)
 MINOR_WIDTH_PX = 1.0
 MAJOR_WIDTH_PX = 1.2
 AXIS_WIDTH_PX = 1.8
@@ -53,12 +53,24 @@ HOLD_MS = 350  # still press that turns into a trace
 HOLD_MOVE_PX = 6.0  # motion that cancels the hold
 
 _LABEL_PX = 12
-_LABEL_COLOR = QtGui.QColor(90, 90, 95)
-_TRACE_LABEL_COLOR = QtGui.QColor(20, 20, 26)
 
-# Label alignments.
-_LEFT, _CENTER, _RIGHT = 0, 1, 2
-_TOP, _MIDDLE, _BOTTOM = 0, 1, 2
+# Theme-dependent colors: (clear, minor, major, axis, tick, trace text).
+_LIGHT = {
+    "clear": (1.0, 1.0, 1.0, 1.0),
+    "minor": (0.87, 0.87, 0.89, 1.0),
+    "major": (0.70, 0.70, 0.74, 1.0),
+    "axis": (0.16, 0.16, 0.20, 1.0),
+    "tick": QtGui.QColor(90, 90, 95),
+    "trace": QtGui.QColor(20, 20, 26),
+}
+_DARK = {
+    "clear": (0.11, 0.11, 0.13, 1.0),
+    "minor": (0.24, 0.24, 0.28, 1.0),
+    "major": (0.38, 0.38, 0.43, 1.0),
+    "axis": (0.85, 0.85, 0.88, 1.0),
+    "tick": QtGui.QColor(170, 170, 178),
+    "trace": QtGui.QColor(235, 235, 240),
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,30 +94,28 @@ class _LabelOverlay(QtWidgets.QWidget):
         self.setAttribute(QtCore.Qt.WidgetAttribute.WA_TranslucentBackground)
         # Each label: (x, y, text, halign, valign, color) in logical pixels.
         self._labels: list[tuple[float, float, str, int, int, QtGui.QColor]] = []
+        self._scale = 1.0
 
-    def set_labels(self, labels: list[tuple[float, float, str, int, int, QtGui.QColor]]) -> None:
+    def set_labels(
+        self, labels: list[tuple[float, float, str, int, int, QtGui.QColor]], scale: float
+    ) -> None:
         self._labels = labels
+        self._scale = scale
         self.update()
 
     def paintEvent(self, event) -> None:  # noqa: N802 - Qt method
+        if not self._labels:
+            return
         painter = QtGui.QPainter(self)
         font = painter.font()
-        font.setPixelSize(_LABEL_PX)
+        font.setPixelSize(max(6, round(_LABEL_PX * self._scale)))
         painter.setFont(font)
         metrics = QtGui.QFontMetrics(font)
         for x, y, text, halign, valign, color in self._labels:
             tw = metrics.horizontalAdvance(text)
             th = metrics.height()
-            left = {
-                _LEFT: x,
-                _CENTER: x - tw / 2.0,
-                _RIGHT: x - tw,
-            }[halign]
-            top = {
-                _TOP: y,
-                _MIDDLE: y - th / 2.0,
-                _BOTTOM: y - th,
-            }[valign]
+            left = {0: x, 1: x - tw / 2.0, 2: x - tw}[halign]
+            top = {0: y, 1: y - th / 2.0, 2: y - th}[valign]
             painter.setPen(color)
             painter.drawText(QtCore.QRectF(left, top, tw, th), 0, text)
         painter.end()
@@ -148,6 +158,14 @@ class Canvas2D(QRenderWidget):
         self._handles: list[Handle] = []
         self._trace: tuple[float, float, str] | None = None  # physical px
 
+        # Phase-8 display options (applied by the controller from settings).
+        self.options = scene2d.SceneOptions()
+        self._dark = False
+        self._text_scale = 1.0
+        self._width_scale = 1.0
+        self._same_scale = False
+        self._lock_view = False
+
         self._drag_last: tuple[float, float] | None = None
         self._drag_handle: object | None = None
         self._tracing = False
@@ -173,8 +191,52 @@ class Canvas2D(QRenderWidget):
 
     # -- public API used by the window and the controller ---------------------
 
+    def set_dark(self, dark: bool) -> None:
+        """Background, grid and label colors for a light or dark theme."""
+        self._dark = dark
+        self.request_draw()
+
+    def set_display_options(
+        self,
+        options: scene2d.SceneOptions,
+        text_scale: float,
+        width_scale: float,
+        same_scale: bool,
+        lock_view: bool,
+    ) -> None:
+        """Push the plot settings into the canvas and redraw."""
+        self.options = options
+        self._text_scale = max(0.5, min(text_scale, 2.5))
+        self._width_scale = max(0.5, min(width_scale, 3.0))
+        self._same_scale = same_scale
+        self._lock_view = lock_view
+        if same_scale:
+            self.view.force_same_scale()
+        self.request_draw()
+
+    # -- read access for the export writers -----------------------------------
+
+    @property
+    def text_scale(self) -> float:
+        return self._text_scale
+
+    @property
+    def width_scale(self) -> float:
+        return self._width_scale
+
+    def theme_colors(self) -> dict:
+        """Palette used for grid, axes and tick labels (light or dark)."""
+        return self._colors()
+
     def reset_view(self) -> None:
         self.view.reset()
+        self.view_changed.emit()
+        self.request_draw()
+
+    def apply_view(self, cx: float, cy: float, sx: float, sy: float) -> None:
+        """Set camera from a saved document and redraw."""
+        self.view.cx, self.view.cy = float(cx), float(cy)
+        self.view.sx, self.view.sy = float(sx), float(sy)
         self.view_changed.emit()
         self.request_draw()
 
@@ -211,6 +273,8 @@ class Canvas2D(QRenderWidget):
         self.request_draw()
 
     def _on_wheel(self, event: dict) -> None:
+        if self._lock_view:
+            return
         dy = float(event.get("dy", 0.0))
         if dy == 0.0:
             return
@@ -224,6 +288,8 @@ class Canvas2D(QRenderWidget):
             axis = "both"
         ratio = self.get_pixel_ratio()
         self.view.zoom_at(event["x"] * ratio, event["y"] * ratio, factor, axis=axis)
+        if self._same_scale:
+            self.view.force_same_scale()
         self.view_changed.emit()
         self.request_draw()
 
@@ -256,7 +322,7 @@ class Canvas2D(QRenderWidget):
             if self.trace_fn is not None:
                 self.trace_fn(x * ratio, y * ratio)
             return
-        if self._drag_last is None or 1 not in event.get("buttons", ()):
+        if self._drag_last is None or 1 not in event.get("buttons", ()) or self._lock_view:
             return
         if self._hold_timer.isActive() and self._hold_press is not None:
             moved = math.hypot(x - self._hold_press[0], y - self._hold_press[1])
@@ -306,11 +372,57 @@ class Canvas2D(QRenderWidget):
 
     # -- drawing -------------------------------------------------------------
 
+    def _colors(self) -> dict:
+        return _DARK if self._dark else _LIGHT
+
+    def _extra_labels(self, view: object, ratio: float) -> list[scene2d.Label]:
+        labels: list[scene2d.Label] = []
+        for wx, wy, text in self._point_labels:
+            p = view.world_to_px(np.array([wx, wy]))
+            labels.append(
+                scene2d.Label(float(p[0]) / ratio + 8.0, float(p[1]) / ratio - 8.0,
+                              text, scene2d.LEFT, scene2d.BOTTOM, scene2d.KIND_POINT)
+            )
+        if self._trace is not None and view is self.view:
+            tx, ty, text = self._trace
+            labels.append(
+                scene2d.Label(tx / ratio + 10.0, ty / ratio - 10.0, text,
+                              scene2d.LEFT, scene2d.BOTTOM, scene2d.KIND_TRACE)
+            )
+        return labels
+
     def draw(self) -> None:
         ratio = self._sync_size()
-        minor, major, axes, labels = self._build_scene(ratio)
-        w_px, h_px = self.view.width_px, self.view.height_px
+        colors = self._colors()
+        scene = scene2d.build_scene(
+            self.view, ratio, self.options, self._extra_labels(self.view, ratio)
+        )
+        texture = self.ctx.get_current_texture()
+        self._render_target(texture, scene, self.view, ratio, colors, False)
+        overlay_labels = [
+            (label.x, label.y, label.text, label.halign, label.valign,
+             colors["trace"] if label.kind == scene2d.KIND_TRACE else colors["tick"])
+            for label in scene.labels
+        ]
+        self._overlay.set_labels(overlay_labels, self._text_scale)
 
+    def _render_target(
+        self,
+        texture: wgpu.GPUTexture,
+        scene: scene2d.Scene,
+        view: View2D,
+        ratio: float,
+        colors: dict,
+        transparent: bool,
+    ) -> None:
+        """Render one frame of ``scene`` into ``texture`` for camera ``view``.
+
+        Shared by the window (current canvas texture) and the PNG export
+        (offscreen texture).  Render passes cannot nest: the target is
+        opened again with load "load" between the grid pass and every
+        following pass.
+        """
+        w_px, h_px = int(view.width_px), int(view.height_px)
         self._lines.begin_frame()
         self._composite.begin_frame()
         self._markers.begin_frame()
@@ -319,42 +431,40 @@ class Canvas2D(QRenderWidget):
         self._composite.ensure_size(w_px, h_px)
         enc = self._device.create_command_encoder()
 
-        # Render passes cannot nest: the canvas target is opened again with
-        # load "load" between the grid pass and every offscreen pass.
-        texture = self.ctx.get_current_texture()
+        clear = (0.0, 0.0, 0.0, 0.0) if transparent else colors["clear"]
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
                     "view": texture.create_view(),
                     "load_op": "clear",
                     "store_op": "store",
-                    "clear_value": CLEAR_COLOR,
+                    "clear_value": clear,
                 }
             ]
         )
         self._lines.set_size(w_px, h_px)
-        self._lines.draw(rp, minor, MINOR_COLOR, MINOR_WIDTH_PX)
-        self._lines.draw(rp, major, MAJOR_COLOR, MAJOR_WIDTH_PX)
-        self._lines.draw(rp, axes, AXIS_COLOR, AXIS_WIDTH_PX)
+        self._lines.draw(rp, scene.minor, colors["minor"], MINOR_WIDTH_PX * self._width_scale)
+        self._lines.draw(rp, scene.major, colors["major"], MAJOR_WIDTH_PX * self._width_scale)
+        self._lines.draw(rp, scene.axes, colors["axis"], AXIS_WIDTH_PX * self._width_scale)
         rp.end()
 
-        self._draw_regions(enc, texture, w_px, h_px)
+        self._draw_regions(enc, texture, view, w_px, h_px)
 
         for spec in self._curves:
-            prepared = self._prepare_curve(spec, w_px, h_px)
+            prepared = self._prepare_curve(spec, view, w_px, h_px)
             if prepared is None:
                 continue
             segs32, arc32 = prepared
-            self._draw_curve(enc, texture, spec, segs32, arc32)
+            self._draw_curve(enc, texture, spec, segs32, arc32, view, w_px, h_px)
 
-        self._draw_points(enc, texture, w_px, h_px)
+        self._draw_points(enc, texture, view, w_px, h_px)
         self._device.queue.submit([enc.finish()])
-        self._overlay.set_labels(labels)
 
     def _draw_regions(
         self,
         enc: GPUEncoder,
         texture: wgpu.GPUTexture,
+        view: View2D,
         w_px: int,
         h_px: int,
     ) -> None:
@@ -370,7 +480,6 @@ class Canvas2D(QRenderWidget):
             ]
         )
         self._fills.set_size(w_px, h_px)
-        view = self.view
         for index, spec in enumerate(self._regions):
             if spec.tri is not None and spec.tri.size:
                 pts_px = view.world_to_px(spec.tri.reshape(-1, 2))
@@ -385,8 +494,8 @@ class Canvas2D(QRenderWidget):
                 texture_mask = self._ensure_mask_texture(index, spec.mask)
                 base, slope = mask_uv_transform(
                     spec.snap,
-                    view.cx,
-                    view.cy,
+                    view.axis_cx(),
+                    view.axis_cy(),
                     view.sx,
                     view.sy,
                     float(view.width_px),
@@ -421,6 +530,7 @@ class Canvas2D(QRenderWidget):
         self,
         enc: GPUEncoder,
         texture: wgpu.GPUTexture,
+        view: View2D,
         w_px: int,
         h_px: int,
     ) -> None:
@@ -438,17 +548,19 @@ class Canvas2D(QRenderWidget):
         self._markers.set_size(w_px, h_px)
         self._fills.set_size(w_px, h_px)
         for spec in self._points:
-            self._draw_point_spec(rp, spec)
+            self._draw_point_spec(rp, spec, view)
         if self._trace is not None:
             tx, ty, _text = self._trace
             radius = 4.0 * self.get_pixel_ratio()
             self._markers.draw(
-                rp, np.array([[tx, ty]], np.float32), 0, (*TRACE_COLOR[:3], 1.0), radius
+                rp, np.array([[tx, ty]], np.float32), 0, (0.13, 0.13, 0.16, 1.0), radius
             )
         rp.end()
 
-    def _draw_point_spec(self, rp: GPURenderPassEncoder, spec: PointSpec) -> None:
-        pts_px = self.view.world_to_px(spec.points)  # (n, 2) float64 physical
+    def _draw_point_spec(
+        self, rp: GPURenderPassEncoder, spec: PointSpec, view: View2D
+    ) -> None:
+        pts_px = view.world_to_px(spec.points)  # (n, 2) float64 physical
         keep = np.isfinite(pts_px).all(axis=1)
         if not keep.any():
             return
@@ -461,24 +573,25 @@ class Canvas2D(QRenderWidget):
                 tri = pts32[valid].reshape(-1, 2)
                 self._fills.draw(rp, tri, color)
         if spec.join is not None:
-            prepared = self._prepare_curve(spec.join, self.view.width_px, self.view.height_px)
+            prepared = self._prepare_curve(spec.join, view, view.width_px, view.height_px)
             if prepared is not None:
                 segs32, arc32 = prepared
-                self._lines.set_size(self.view.width_px, self.view.height_px)
+                self._lines.set_size(view.width_px, view.height_px)
                 self._lines.draw(
-                    rp, segs32, (*spec.join.color, 1.0), spec.join.width_px,
+                    rp, segs32, (*spec.join.color, 1.0),
+                    spec.join.width_px * self._width_scale,
                     arc32, spec.join.dash_on, spec.join.dash_off,
                 )
         radius = max(spec.radius_px * self.get_pixel_ratio(), 2.0)
         self._markers.draw(rp, pts32, shape_id(spec.shape), color, radius)
 
     def _prepare_curve(
-        self, spec: CurveSpec, w_px: int, h_px: int
+        self, spec: CurveSpec, view: View2D, w_px: int, h_px: int
     ) -> tuple[np.ndarray, np.ndarray] | None:
         """Pixel segments in float64, culling beyond one screen, then float32."""
         if spec.segs.size == 0:
             return None
-        px = self.view.world_to_px(spec.segs)  # (n, 2, 2) float64
+        px = view.world_to_px(spec.segs)  # (n, 2, 2) float64
         culled = _cull(px, spec.groups, w_px, h_px)
         if culled is None:
             return None
@@ -496,6 +609,9 @@ class Canvas2D(QRenderWidget):
         spec: CurveSpec,
         segs32: np.ndarray,
         arc32: np.ndarray,
+        view: View2D,
+        w_px: int,
+        h_px: int,
     ) -> None:
         rp = enc.begin_render_pass(
             color_attachments=[
@@ -506,9 +622,10 @@ class Canvas2D(QRenderWidget):
                 }
             ]
         )
+        width = spec.width_px * self._width_scale
         if spec.opacity >= 1.0:
             self._lines.draw(
-                rp, segs32, (*spec.color, 1.0), spec.width_px, arc32,
+                rp, segs32, (*spec.color, 1.0), width, arc32,
                 spec.dash_on, spec.dash_off,
             )
             rp.end()
@@ -517,7 +634,7 @@ class Canvas2D(QRenderWidget):
         # requested opacity: joints between segments stay flat.
         op = self._composite.begin_pass(enc)
         self._lines.draw(
-            op, segs32, (*spec.color, 1.0), spec.width_px, arc32,
+            op, segs32, (*spec.color, 1.0), width, arc32,
             spec.dash_on, spec.dash_off,
         )
         op.end()
@@ -536,135 +653,78 @@ class Canvas2D(QRenderWidget):
         self._overlay.raise_()
         return ratio
 
-    def _build_scene(
-        self, ratio: float
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[tuple[float, float, str, int, int, QtGui.QColor]]]:
-        """Segments in physical pixels plus labels in logical pixels."""
-        view = self.view
-        w_px, h_px = view.width_px, view.height_px
-        w_lw, h_lw = w_px / ratio, h_px / ratio
-        xmin, ymin, xmax, ymax = view.bounds()
+    # -- PNG export ------------------------------------------------------------
 
-        step_x = grid2d.nice_step(view.sx * ratio)
-        step_y = grid2d.nice_step(view.sy * ratio)
-        major_x = grid2d.tick_values(xmin, xmax, step_x)
-        major_y = grid2d.tick_values(ymin, ymax, step_y)
-        minor_x = _minor_ticks(xmin, xmax, step_x, grid2d.minor_divisions(step_x))
-        minor_y = _minor_ticks(ymin, ymax, step_y, grid2d.minor_divisions(step_y))
+    def render_offscreen(self, width_px: int, height_px: int, ratio: float,
+                         transparent: bool) -> QtGui.QImage:
+        """Redraw the current scene into a ``width_px x height_px`` image.
 
-        def px_of_x(values: np.ndarray) -> np.ndarray:
-            return (values - view.cx) / view.sx + w_px / 2.0
+        ``ratio`` is the export's logical-pixel ratio (the zoom multiplier):
+        grid steps and label sizes stay the same on screen.  Returns an
+        RGBA ``QImage``; tick labels are painted with QPainter over the
+        pixels read back from the GPU.
+        """
+        limit = int(self._device.limits.get("max_texture_dimension_2d", 8192))
+        width_px = max(16, min(int(width_px), limit))
+        height_px = max(16, min(int(height_px), limit))
+        view = self.view.clone_size(width_px, height_px)
+        colors = self._colors()
+        scene = scene2d.build_scene(view, ratio, self.options,
+                                    self._extra_labels(view, ratio))
+        texture = self._device.create_texture(
+            label="export",
+            size=(width_px, height_px, 1),
+            sample_count=1,
+            dimension="2d",
+            format="rgba8unorm",
+            usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
+        )
+        self._render_target(texture, scene, view, ratio, colors, transparent)
 
-        def px_of_y(values: np.ndarray) -> np.ndarray:
-            return (view.cy - values) / view.sy + h_px / 2.0
-
-        def vertical_segs(values: np.ndarray) -> np.ndarray:
-            px = px_of_x(values)
-            return np.stack(
-                [np.column_stack([px, np.zeros_like(px)]),
-                 np.column_stack([px, np.full_like(px, h_px)])],
-                axis=1,
-            ).astype(np.float32)
-
-        def horizontal_segs(values: np.ndarray) -> np.ndarray:
-            py = px_of_y(values)
-            return np.stack(
-                [np.column_stack([np.zeros_like(py), py]),
-                 np.column_stack([np.full_like(py, w_px), py])],
-                axis=1,
-            ).astype(np.float32)
-
-        minor = np.concatenate([vertical_segs(minor_x), horizontal_segs(minor_y)], axis=0)
-        major = np.concatenate([vertical_segs(major_x), horizontal_segs(major_y)], axis=0)
-
-        axis_segments = []
-        axis_x_px = px_of_y(np.array([0.0]))[0]  # horizontal axis pixel row
-        axis_y_px = px_of_x(np.array([0.0]))[0]  # vertical axis pixel column
-        if ymin <= 0.0 <= ymax:
-            axis_segments.append([[0.0, axis_x_px], [float(w_px), axis_x_px]])
-        if xmin <= 0.0 <= xmax:
-            axis_segments.append([[axis_y_px, 0.0], [axis_y_px, float(h_px)]])
-        axes = np.array(axis_segments, dtype=np.float32).reshape(-1, 2, 2)
-
-        labels = self._build_labels(major_x, major_y, step_x, step_y, ratio, w_lw, h_lw)
-        return minor, major, axes, labels
-
-    def _build_labels(
-        self,
-        major_x: np.ndarray,
-        major_y: np.ndarray,
-        step_x: float,
-        step_y: float,
-        ratio: float,
-        width_lw: float,
-        height_lw: float,
-    ) -> list[tuple[float, float, str, int, int, QtGui.QColor]]:
-        view = self.view
-        labels: list[tuple[float, float, str, int, int, QtGui.QColor]] = []
-        axis_y_lx = (view.cy / view.sy + view.height_px / 2.0) / ratio  # logical y of x axis
-        axis_x_lx = (-view.cx / view.sx + view.width_px / 2.0) / ratio  # logical x of y axis
-        pad = _LABEL_PX + 3
-
-        # Numbers along the x axis; they stick to the top/bottom edge when the
-        # axis itself is out of view.
-        if axis_y_lx >= height_lw - 2.0:
-            line_y, valign = height_lw - 2.0, _BOTTOM
-        else:
-            line_y, valign = max(axis_y_lx, 2.0) + 3.0, _TOP
-        for value in major_x:
-            if value == 0.0:
-                continue
-            x = ((float(value) - view.cx) / view.sx + view.width_px / 2.0) / ratio
-            labels.append(
-                (x, line_y, grid2d.format_number(float(value), step_x), _CENTER, valign,
-                 _LABEL_COLOR)
+        bytes_per_row = ((width_px * 4) + 255) // 256 * 256  # wgpu copy align
+        buffer = self._device.create_buffer(
+            size=bytes_per_row * height_px,
+            usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
+        )
+        enc = self._device.create_command_encoder()
+        enc.copy_texture_to_buffer(
+            {"texture": texture, "mip_level": 0, "origin": (0, 0, 0)},
+            {
+                "buffer": buffer,
+                "bytes_per_row": bytes_per_row,
+                "rows_per_image": height_px,
+            },
+            (width_px, height_px, 1),
+        )
+        self._device.queue.submit([enc.finish()])
+        buffer.map_sync("READ")
+        try:
+            raw = bytes(buffer.read_mapped())
+        finally:
+            buffer.unmap()
+        pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height_px, bytes_per_row)
+        pixels = np.ascontiguousarray(pixels[:, : width_px * 4].reshape(height_px, width_px, 4))
+        image = QtGui.QImage(pixels.tobytes(), width_px, height_px,
+                             QtGui.QImage.Format.Format_RGBA8888).copy()
+        painter = QtGui.QPainter(image)
+        font = painter.font()
+        font.setPixelSize(max(6, round(_LABEL_PX * self._text_scale * ratio)))
+        painter.setFont(font)
+        metrics = QtGui.QFontMetrics(font)
+        for label in scene.labels:
+            text = label.text
+            tw = metrics.horizontalAdvance(text)
+            th = metrics.height()
+            left = {0: label.x, 1: label.x - tw / 2.0, 2: label.x - tw}[label.halign]
+            top = {0: label.y, 1: label.y - th / 2.0, 2: label.y - th}[label.valign]
+            color = (colors["trace"] if label.kind == scene2d.KIND_TRACE
+                     else colors["tick"])
+            painter.setPen(color)
+            painter.drawText(
+                QtCore.QRectF(left * ratio, top * ratio, tw, th), 0, text
             )
-
-        # Numbers along the y axis, stuck to the edges when it is out of view.
-        if axis_x_lx <= 2.0:
-            line_x, halign = 4.0, _LEFT
-        elif axis_x_lx >= width_lw - 2.0:
-            line_x, halign = width_lw - 4.0, _RIGHT
-        else:
-            line_x, halign = axis_x_lx - 5.0, _RIGHT
-        for value in major_y:
-            if value == 0.0:
-                continue
-            y = ((view.cy - float(value)) / view.sy + view.height_px / 2.0) / ratio
-            labels.append(
-                (line_x, y, grid2d.format_number(float(value), step_y), halign, _MIDDLE,
-                 _LABEL_COLOR)
-            )
-
-        # A single "0" at the origin, only when both axes are visible.
-        if 0.0 <= axis_x_lx <= width_lw and 2.0 <= axis_y_lx <= height_lw - 2.0:
-            labels.append(
-                (axis_x_lx - 4.0, min(axis_y_lx + 3.0, height_lw - pad), "0", _RIGHT, _TOP,
-                 _LABEL_COLOR)
-            )
-
-        # Point labels and the trace coordinates.
-        for wx, wy, text in self._point_labels:
-            x = ((wx - view.cx) / view.sx + view.width_px / 2.0) / ratio + 8.0
-            y = ((view.cy - wy) / view.sy + view.height_px / 2.0) / ratio - 8.0
-            labels.append((x, y, text, _LEFT, _BOTTOM, _LABEL_COLOR))
-        if self._trace is not None:
-            tx, ty, text = self._trace
-            labels.append(
-                (tx / ratio + 10.0, ty / ratio - 10.0, text, _LEFT, _BOTTOM,
-                 _TRACE_LABEL_COLOR)
-            )
-        return labels
-
-
-def _minor_ticks(lo: float, hi: float, step: float, divisions: int) -> np.ndarray:
-    """Minor ticks: the subdivision lines that do not coincide with majors."""
-    minor_step = step / divisions
-    values = grid2d.tick_values(lo, hi, minor_step)
-    if values.size:
-        k = np.rint(values / minor_step).astype(np.int64)
-        values = values[k % divisions != 0]
-    return values
+        painter.end()
+        return image
 
 
 def _cull(

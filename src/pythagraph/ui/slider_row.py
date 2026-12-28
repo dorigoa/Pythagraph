@@ -26,6 +26,8 @@ class SliderRow(QtWidgets.QWidget):
     play_toggled = QtCore.Signal(bool)
     mode_changed = QtCore.Signal(str)
     speed_changed = QtCore.Signal(float)
+    drag_started = QtCore.Signal()  # handle grabbed (one undo step per drag)
+    drag_finished = QtCore.Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -79,6 +81,8 @@ class SliderRow(QtWidgets.QWidget):
         self._slider = QtWidgets.QSlider(QtCore.Qt.Orientation.Horizontal)
         self._slider.setRange(0, 1000)
         self._slider.sliderMoved.connect(self._on_moved)
+        self._slider.sliderPressed.connect(self.drag_started)
+        self._slider.sliderReleased.connect(self.drag_finished)
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)

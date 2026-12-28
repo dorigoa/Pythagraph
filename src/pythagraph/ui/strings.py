@@ -14,6 +14,55 @@ MENU_NEW_TABLE = "&Nuova tabella"
 MENU_VIEW = "&Vista"
 MENU_RESET_VIEW = "&Ripristina vista"
 
+# -- documents and menus (phase 8) ----------------------------------------------
+FILE_NEW = "&Nuovo"
+FILE_OPEN = "&Apri…"
+FILE_RECENT = "Documenti &recenti"
+FILE_RECENT_CLEAR = "Svuota l’elenco"
+FILE_SAVE = "&Salva"
+FILE_SAVE_AS = "Salva con &nome…"
+
+MENU_EDIT = "&Modifica"
+EDIT_UNDO = "&Annulla"
+EDIT_REDO = "&Ripeti"
+
+MENU_EXPORT = "&Esporta"
+EXPORT_PNG = "&Immagine PNG…"
+EXPORT_SVG = "Immagine &SVG…"
+EXPORT_CSV = "Dati &CSV…"
+EXPORT_CLIPBOARD = "&Copia immagine negli appunti"
+
+MENU_SETTINGS = "I&mpostazioni"
+SETTINGS_GRAPH = "&Grafico…"
+MENU_THEME = "&Tema"
+THEME_SYSTEM = "di &sistema"
+THEME_LIGHT = "&chiaro"
+THEME_DARK = "&scuro"
+
+TITLE_FORMAT = "{name} — Pythagraph"
+TITLE_MODIFIED_FORMAT = "{name} * — Pythagraph"
+UNTITLED_NAME = "Senza nome"
+
+CONFIRM_DISCARD_TITLE = "Modifiche non salvate"
+CONFIRM_DISCARD_TEXT = (
+    "Il documento ha modifiche non salvate.\n"
+    "Vuoi continuare perdendo le modifiche?"
+)
+CANNOT_OPEN_TITLE = "Impossibile aprire il file"
+CANNOT_SAVE_TITLE = "Impossibile salvare il file"
+VERSION_WARNING_TEXT = (
+    "Il file è stato salvato con una versione più recente di Pythagraph:\n"
+    "alcune parti potrebbero non essere state caricate."
+)
+RECOVER_TITLE = "Ripristino dopo un errore"
+RECOVER_FAILED = "La copia di salvataggio automatico non è leggibile."
+RECOVER_TEXT = (
+    "Pythagraph risulta chiuso in modo anomalo.\n"
+    "Vuoi ripristinare l’ultima copia di salvataggio automatico?"
+)
+AUTOSAVE_NAME = "autosave.pygraph"
+RECENT_MAX = 8
+
 PANEL_TOGGLE_SHOW = "Mostra il pannello"
 PANEL_TOGGLE_HIDE = "Nascondi il pannello"
 
@@ -95,6 +144,50 @@ SLIDER_SPEED = "velocità"
 MODE_BOUNCE = "avanti e indietro"
 MODE_LOOP = "ciclo"
 MODE_ONCE = "una volta sola"
+
+# -- export ---------------------------------------------------------------------
+EXPORT_PNG_TITLE = "Esporta immagine PNG"
+EXPORT_SVG_TITLE = "Esporta immagine SVG"
+EXPORT_CSV_TITLE = "Esporta dati CSV"
+EXPORT_CSV_PICK = "Cosa vuoi esportare?"
+EXPORT_CSV_EMPTY = "Niente da esportare: nessuna curva o tabella con dati."
+EXPORT_FAILED_TITLE = "Esportazione non riuscita"
+EXPORT_FAILED = "Impossibile creare l’immagine."
+EXPORT_SIZE = "Dimensione"
+EXPORT_SCALE_FORMAT = "{n}×"
+EXPORT_TRANSPARENT = "Sfondo trasparente"
+EXPORT_TARGET_TABLE = "Tabella {n}"
+EXPORT_TARGET_CURVE = "Riga {n}: {text}"
+
+# -- graph settings dialog --------------------------------------------------------
+SETTINGS_TITLE = "Impostazioni del grafico"
+SET_SHOW_GRID = "Mostra la griglia"
+SET_SHOW_NUMBERS = "Mostra i numeri sugli assi"
+SET_SHOW_AXES = "Mostra gli assi"
+SET_SHOW_ARROWS = "Frecce agli estremi degli assi"
+SET_X_LABEL = "Etichetta asse x"
+SET_Y_LABEL = "Etichetta asse y"
+SET_LIMITS_GROUP = "Limiti manuali (espressioni, vuoti = automatici)"
+SET_X_MIN = "min x"
+SET_X_MAX = "max x"
+SET_Y_MIN = "min y"
+SET_Y_MAX = "max y"
+SET_SAME_SCALE = "Stessa scala su x e y"
+SET_LOCK_VIEW = "Blocca la vista (niente pan o zoom)"
+SET_STEP_GROUP = "Passo della griglia (vuoto = automatico)"
+SET_STEP_X = "Passo su x"
+SET_STEP_Y = "Passo su y"
+SET_LOG_X = "Scala logaritmica su x"
+SET_LOG_Y = "Scala logaritmica su y"
+SET_POLAR = "Griglia polare"
+SET_POLAR_DEG = "Gradi sulla griglia polare"
+SET_ANGLE_UNIT = "Unità degli angoli:"
+SET_ANGLE_RAD = "radianti"
+SET_ANGLE_DEG = "gradi"
+SET_TEXT_SCALE = "Dimensione del testo"
+SET_WIDTH_SCALE = "Spessore delle linee"
+SET_CLOSE = "Chiudi"
+SET_OK = "Applica"
 
 ERROR_NO_GPU = (
     "Impossibile avviare la grafica: la scheda video o i driver GPU non sono "

@@ -41,6 +41,36 @@ def _anchored_grid(
     return np.unique(np.concatenate(parts))
 
 
+def _pow(axis: np.ndarray, log: bool) -> np.ndarray:
+    """Axis coordinate back to world (``10**axis`` on a log axis)."""
+    if not log:
+        return np.asarray(axis, dtype=np.float64)
+    with np.errstate(all="ignore"):
+        return np.power(10.0, np.asarray(axis, dtype=np.float64))
+
+
+def _log_out(values: np.ndarray, log: bool) -> np.ndarray:
+    """World values to axis values: non-positive become ``NaN`` (empty)."""
+    arr = np.asarray(values, dtype=np.float64)
+    if not log:
+        return arr
+    with np.errstate(all="ignore"):
+        return np.where(arr > 0.0, np.log10(arr), np.nan)
+
+
+def _to_world(
+    segs: np.ndarray, log_x: bool, log_y: bool
+) -> np.ndarray:
+    if not (log_x or log_y) or segs.size == 0:
+        return segs
+    out = segs.copy()
+    if log_x:
+        out[..., 0] = _pow(out[..., 0], True)
+    if log_y:
+        out[..., 1] = _pow(out[..., 1], True)
+    return out
+
+
 def sample_explicit_y(
     f: F,
     x_lo: float,
@@ -51,21 +81,30 @@ def sample_explicit_y(
     ymax: float,
     anchors: tuple[float, ...] = (),
     cancel: Callable[[], bool] | None = None,
+    log_x: bool = False,
+    log_y: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Segments of ``y = f(x)``; ``f`` returns ``(S,)`` or ``(k, S)``.
 
-    ``ymin``/``ymax`` are the visible world y edges used to prolong the
-    branches around asymptotes.
+    ``ymin``/``ymax`` are the visible y edges (axis units when log) used to
+    prolong the branches around asymptotes.  With ``log_x``/``log_y`` the
+    bounds, the grid and ``anchors`` are in ``log10`` space (uniform pixel
+    steps) and the result is converted back to world; y values ``<= 0`` on
+    a log axis are empty.
     """
 
     def world(t: np.ndarray) -> np.ndarray:
-        y = np.asarray(f(t), dtype=np.float64)
+        y = np.asarray(f(_pow(t, log_x)), dtype=np.float64)
         y = y.reshape(1, -1) if y.ndim == 1 else y
-        return np.stack([np.broadcast_to(t, y.shape), y], axis=1)
+        v = _log_out(y, log_y)
+        return np.stack([np.broadcast_to(t, v.shape), v], axis=1)
 
     t0 = _anchored_grid(x_lo, x_hi, PX_PER_SAMPLE * sx, anchors)
-    return refine(world, t0, sx, sy, extend=(1, ymin, ymax), param_is_x=True,
-                  dep_axis=1, cancel=cancel)
+    segs, groups, t = refine(
+        world, t0, sx, sy, extend=(1, ymin, ymax), param_is_x=True,
+        dep_axis=1, cancel=cancel,
+    )
+    return _to_world(segs, log_x, log_y), groups, _pow(t, log_x)
 
 
 def sample_explicit_x(
@@ -78,14 +117,20 @@ def sample_explicit_x(
     xmax: float,
     anchors: tuple[float, ...] = (),
     cancel: Callable[[], bool] | None = None,
+    log_y: bool = False,
+    log_x: bool = False,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """Segments of ``x = g(y)``; mirror image of :func:`sample_explicit_y`."""
 
     def world(t: np.ndarray) -> np.ndarray:
-        x = np.asarray(g(t), dtype=np.float64)
+        x = np.asarray(g(_pow(t, log_y)), dtype=np.float64)
         x = x.reshape(1, -1) if x.ndim == 1 else x
-        return np.stack([x, np.broadcast_to(t, x.shape)], axis=1)
+        u = _log_out(x, log_x)
+        return np.stack([u, np.broadcast_to(t, u.shape)], axis=1)
 
     t0 = _anchored_grid(y_lo, y_hi, PX_PER_SAMPLE * sy, anchors)
-    return refine(world, t0, sx, sy, extend=(0, xmin, xmax), param_is_x=False,
-                  dep_axis=0, cancel=cancel)
+    segs, groups, t = refine(
+        world, t0, sx, sy, extend=(0, xmin, xmax), param_is_x=False,
+        dep_axis=0, cancel=cancel,
+    )
+    return _to_world(segs, log_x, log_y), groups, _pow(t, log_y)

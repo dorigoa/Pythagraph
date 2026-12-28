@@ -40,6 +40,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     slider_play = QtCore.Signal(int, bool)
     slider_mode = QtCore.Signal(int, str)
     slider_speed = QtCore.Signal(int, float)
+    slider_drag = QtCore.Signal(int, bool)  # id, grabbed
     t_range_changed = QtCore.Signal(int, str, str)
     label_changed = QtCore.Signal(int, str)
     point_options_changed = QtCore.Signal(int, str, bool, bool)
@@ -96,7 +97,8 @@ class ExpressionPanel(QtWidgets.QScrollArea):
                 row.refresh()
             else:
                 assert isinstance(row, ExpressionRow)
-                row.set_text(item.text)
+                if row.editor_text() != item.text:
+                    row.set_text(item.text)  # undo: only the changed rows
                 row.set_style(item.style)
         self._order = [item.id for item in items]
 
@@ -127,6 +129,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.slider_play.connect(lambda p, i=id: self.slider_play.emit(i, p))
         row.slider_mode.connect(lambda m, i=id: self.slider_mode.emit(i, m))
         row.slider_speed.connect(lambda s, i=id: self.slider_speed.emit(i, s))
+        row.slider_drag.connect(lambda d, i=id: self.slider_drag.emit(i, d))
         row.t_range_changed.connect(lambda a, b, i=id: self.t_range_changed.emit(i, a, b))
         row.label_changed.connect(lambda text, i=id: self.label_changed.emit(i, text))
         row.point_options_changed.connect(

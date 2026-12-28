@@ -1,19 +1,25 @@
-"""Main window: expression panel on the left, 2D canvas on the right."""
+"""Main window: menus, documents, autosave, theme, undo, export."""
 
 from __future__ import annotations
 
-# PySide6 must be imported before rendercanvas.qt (imported via canvas2d).
-from PySide6 import QtCore, QtWidgets
+import json
+import os
 
+# PySide6 must be imported before rendercanvas.qt (imported via canvas2d).
+from PySide6 import QtCore, QtGui, QtWidgets
+
+from ..core import serialize
 from ..core.document import Document
 from ..core.workspace import Workspace
-from . import strings
+from . import export, strings, theme
 from .canvas2d import Canvas2D
 from .controller import Controller
 from .expression_panel import ExpressionPanel
+from .settings_dialog import SettingsDialog
 
 _PANEL_WIDTH = 360
 _TOGGLE_WIDTH = 22
+_AUTOSAVE_MS = 30_000
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -24,10 +30,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(strings.APP_TITLE)
         self.resize(1100, 680)
 
+        self._settings = QtCore.QSettings()
+        self._path: str | None = None
+        self._dirty = False
+
+        app = QtWidgets.QApplication.instance()
+        dark = theme.apply_theme(app, self._theme_mode()) if app else False
+
         expanding = QtWidgets.QSizePolicy.Policy.Expanding
 
         self.canvas = Canvas2D(self)
         self.canvas.setSizePolicy(expanding, expanding)
+        self.canvas.set_dark(dark)
 
         self.document = Document()
         self.panel = ExpressionPanel(document=self.document)
@@ -71,10 +85,37 @@ class MainWindow(QtWidgets.QMainWindow):
         self.controller = Controller(
             self.document, Workspace(), self.panel, self.canvas, self
         )
+        self.controller.set_dark(dark)
+        self.controller.document_modified.connect(self._on_modified)
 
         self._sizes_applied = False
         self._make_menus()
+        self._restore_window()
         self.controller.start()
+        self.controller.sync_settings()
+        self._update_title()
+
+        self._autosave_timer = QtCore.QTimer(self)
+        self._autosave_timer.setInterval(_AUTOSAVE_MS)
+        self._autosave_timer.timeout.connect(self._autosave)
+        self._autosave_timer.start()
+        self._offer_recovery()
+
+    # -- window geometry and theme --------------------------------------------------
+
+    def _theme_mode(self) -> str:
+        mode = str(self._settings.value("theme", theme.SYSTEM))
+        return mode if mode in (theme.LIGHT, theme.DARK, theme.SYSTEM) else theme.SYSTEM
+
+    def _restore_window(self) -> None:
+        raw = str(self._settings.value("window/geometry", ""))
+        if raw:
+            self.restoreGeometry(QtCore.QByteArray.fromHex(raw.encode("ascii")))
+        saved = self._settings.value("window/splitter")
+        if isinstance(saved, (list, tuple)) and len(saved) == 3:
+            self._saved_sizes = [int(v) for v in saved]
+        else:
+            self._saved_sizes = None
 
     def showEvent(self, event) -> None:  # noqa: N802 - Qt method
         super().showEvent(event)
@@ -82,19 +123,54 @@ class MainWindow(QtWidgets.QMainWindow):
             self._sizes_applied = True
             # The panel opens at startup, 360 px wide: apply the split once
             # the window has a real size, so Qt does not scale it away.
-            total = self._splitter.width()
-            canvas_width = max(total - _PANEL_WIDTH - _TOGGLE_WIDTH, 200)
-            self._splitter.setSizes([_PANEL_WIDTH, _TOGGLE_WIDTH, canvas_width])
+            if self._saved_sizes is not None:
+                self._splitter.setSizes(self._saved_sizes)
+            else:
+                total = self._splitter.width()
+                canvas_width = max(total - _PANEL_WIDTH - _TOGGLE_WIDTH, 200)
+                self._splitter.setSizes([_PANEL_WIDTH, _TOGGLE_WIDTH, canvas_width])
+
+    # -- menus ----------------------------------------------------------------------
 
     def _make_menus(self) -> None:
         menu_bar = self.menuBar()
+
         file_menu = menu_bar.addMenu(strings.MENU_FILE)
+        new_action = file_menu.addAction(strings.FILE_NEW)
+        new_action.setShortcut(QtGui.QKeySequence.StandardKey.New)
+        new_action.triggered.connect(self._new_document)
+        open_action = file_menu.addAction(strings.FILE_OPEN)
+        open_action.setShortcut(QtGui.QKeySequence.StandardKey.Open)
+        open_action.triggered.connect(self._open_document)
+        self._recent_menu = file_menu.addMenu(strings.FILE_RECENT)
+        self._recent_menu.aboutToShow.connect(self._rebuild_recent_menu)
+        file_menu.addSeparator()
+        save_action = file_menu.addAction(strings.FILE_SAVE)
+        save_action.setShortcut(QtGui.QKeySequence.StandardKey.Save)
+        save_action.triggered.connect(self._save_document)
+        save_as_action = file_menu.addAction(strings.FILE_SAVE_AS)
+        save_as_action.setShortcut(QtGui.QKeySequence.StandardKey.SaveAs)
+        save_as_action.triggered.connect(self._save_document_as)
+        file_menu.addSeparator()
         csv_action = file_menu.addAction(strings.MENU_IMPORT_CSV)
         csv_action.triggered.connect(self._import_csv)
         file_menu.addSeparator()
         exit_action = file_menu.addAction(strings.MENU_EXIT)
         exit_action.setShortcut("Ctrl+Q")
-        exit_action.triggered.connect(QtWidgets.QApplication.quit)
+        exit_action.triggered.connect(self.close)
+
+        edit_menu = menu_bar.addMenu(strings.MENU_EDIT)
+        undo_action = edit_menu.addAction(strings.EDIT_UNDO)
+        undo_action.setShortcut(QtGui.QKeySequence.StandardKey.Undo)
+        undo_action.triggered.connect(self.controller.undo)
+        redo_action = edit_menu.addAction(strings.EDIT_REDO)
+        redo_action.setShortcuts(
+            [
+                QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Redo),
+                QtGui.QKeySequence("Ctrl+Shift+Z"),
+            ]
+        )
+        redo_action.triggered.connect(self.controller.redo)
 
         table_menu = menu_bar.addMenu(strings.MENU_TABLE)
         new_table_action = table_menu.addAction(strings.MENU_NEW_TABLE)
@@ -109,6 +185,271 @@ class MainWindow(QtWidgets.QMainWindow):
         view_menu = menu_bar.addMenu(strings.MENU_VIEW)
         reset_action = view_menu.addAction(strings.MENU_RESET_VIEW)
         reset_action.triggered.connect(self.canvas.reset_view)
+
+        export_menu = menu_bar.addMenu(strings.MENU_EXPORT)
+        png_action = export_menu.addAction(strings.EXPORT_PNG)
+        png_action.setShortcut("Ctrl+Shift+P")
+        png_action.triggered.connect(self._export_png)
+        svg_action = export_menu.addAction(strings.EXPORT_SVG)
+        svg_action.triggered.connect(self._export_svg)
+        csv_export_action = export_menu.addAction(strings.EXPORT_CSV)
+        csv_export_action.triggered.connect(self._export_csv)
+        export_menu.addSeparator()
+        clipboard_action = export_menu.addAction(strings.EXPORT_CLIPBOARD)
+        clipboard_action.setShortcut("Ctrl+Shift+C")
+        clipboard_action.triggered.connect(self._copy_image)
+
+        settings_menu = menu_bar.addMenu(strings.MENU_SETTINGS)
+        graph_action = settings_menu.addAction(strings.SETTINGS_GRAPH)
+        graph_action.setShortcut("Ctrl+,")
+        graph_action.triggered.connect(self._open_settings)
+        theme_menu = settings_menu.addMenu(strings.MENU_THEME)
+        group = QtGui.QActionGroup(self)
+        for mode, label in (
+            (theme.SYSTEM, strings.THEME_SYSTEM),
+            (theme.LIGHT, strings.THEME_LIGHT),
+            (theme.DARK, strings.THEME_DARK),
+        ):
+            action = group.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._theme_mode() == mode)
+            action.triggered.connect(
+                lambda _checked, m=mode: self._set_theme_mode(m)
+            )
+        theme_menu.addActions(group.actions())
+
+    # -- title and dirty flag ---------------------------------------------------------
+
+    def _on_modified(self) -> None:
+        if not self._dirty:
+            self._dirty = True
+            self._update_title()
+
+    def _update_title(self) -> None:
+        name = (
+            os.path.basename(self._path) if self._path else strings.UNTITLED_NAME
+        )
+        template = (
+            strings.TITLE_MODIFIED_FORMAT if self._dirty else strings.TITLE_FORMAT
+        )
+        self.setWindowTitle(template.format(name=name))
+
+    def _confirm_discard(self) -> bool:
+        if not self._dirty:
+            return True
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            strings.CONFIRM_DISCARD_TITLE,
+            strings.CONFIRM_DISCARD_TEXT,
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        return answer == QtWidgets.QMessageBox.StandardButton.Yes
+
+    # -- documents ---------------------------------------------------------------------
+
+    def _new_document(self) -> None:
+        if not self._confirm_discard():
+            return
+        self.controller.new_document()
+        self.controller.sync_settings()
+        self._path = None
+        self._dirty = False
+        self._update_title()
+
+    def _open_document(self) -> None:
+        if not self._confirm_discard():
+            return
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, strings.FILE_OPEN.replace("&", ""), "", serialize.FILE_FILTER
+        )
+        if not path:
+            return
+        self._load_path(path)
+
+    def _load_path(self, path: str) -> None:
+        try:
+            doc, warning = serialize.load(path)
+        except (serialize.SerializeError, OSError) as error:
+            QtWidgets.QMessageBox.warning(
+                self, strings.CANNOT_OPEN_TITLE, str(error)
+            )
+            return
+        self.controller.load_document(doc)
+        self._path = path
+        self._dirty = False
+        self._add_recent(path)
+        self._update_title()
+        if warning:
+            QtWidgets.QMessageBox.information(self, strings.APP_TITLE, warning)
+
+    def _save_document(self) -> None:
+        if self._path is None:
+            self._save_document_as()
+            return
+        self._write_to(self._path)
+
+    def _save_document_as(self) -> None:
+        suggested = self._path or ("Senza nome" + serialize.SUFFIX)
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, strings.FILE_SAVE_AS.replace("&", ""), suggested,
+            serialize.FILE_FILTER,
+        )
+        if not path:
+            return
+        if not path.endswith(serialize.SUFFIX):
+            path += serialize.SUFFIX
+        self._write_to(path)
+
+    def _write_to(self, path: str) -> None:
+        self.controller.capture_view()
+        try:
+            serialize.save(self.document, path)
+        except (serialize.SerializeError, OSError) as error:
+            QtWidgets.QMessageBox.warning(
+                self, strings.CANNOT_SAVE_TITLE, str(error)
+            )
+            return
+        self._path = path
+        self._dirty = False
+        self._add_recent(path)
+        self._remove_autosave()
+        self._update_title()
+
+    # -- recent files --------------------------------------------------------------------
+
+    def _recent_list(self) -> list[str]:
+        value = self._settings.value("files/recent")
+        if isinstance(value, str):
+            return [value] if value else []
+        if isinstance(value, (list, tuple)):
+            return [str(v) for v in value]
+        return []
+
+    def _add_recent(self, path: str) -> None:
+        recent = [path] + [p for p in self._recent_list() if p != path]
+        self._settings.setValue(
+            "files/recent", recent[: strings.RECENT_MAX]
+        )
+
+    def _rebuild_recent_menu(self) -> None:
+        self._recent_menu.clear()
+        recent = [p for p in self._recent_list() if os.path.exists(p)]
+        for path in recent:
+            action = self._recent_menu.addAction(os.path.basename(path))
+            action.setToolTip(path)
+            action.triggered.connect(
+                lambda _checked, p=path: self._open_recent(p)
+            )
+        if recent:
+            self._recent_menu.addSeparator()
+            clear = self._recent_menu.addAction(strings.FILE_RECENT_CLEAR)
+            clear.triggered.connect(
+                lambda: self._settings.setValue("files/recent", [])
+            )
+        else:
+            empty = self._recent_menu.addAction("(vuoto)")
+            empty.setEnabled(False)
+
+    def _open_recent(self, path: str) -> None:
+        if not self._confirm_discard():
+            return
+        self._load_path(path)
+
+    # -- autosave and recovery -------------------------------------------------------------
+
+    def _autosave_dir(self) -> str:
+        folder = QtCore.QStandardPaths.writableLocation(
+            QtCore.QStandardPaths.StandardLocation.AppDataLocation
+        )
+        os.makedirs(folder, exist_ok=True)
+        return folder
+
+    def _autosave_path(self) -> str:
+        return os.path.join(self._autosave_dir(), strings.AUTOSAVE_NAME)
+
+    def _autosave(self) -> None:
+        if not self._dirty:
+            return
+        self.controller.capture_view()
+        try:
+            text = serialize.dump_text(self.document, self._path)
+            with open(self._autosave_path(), "w", encoding="utf-8") as handle:
+                handle.write(text)
+        except OSError:
+            pass  # an autosave failure must never interrupt the user
+
+    def _remove_autosave(self) -> None:
+        try:
+            os.remove(self._autosave_path())
+        except OSError:
+            pass
+
+    def _offer_recovery(self) -> None:
+        path = self._autosave_path()
+        if not os.path.exists(path):
+            return
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            strings.RECOVER_TITLE,
+            strings.RECOVER_TEXT,
+            QtWidgets.QMessageBox.StandardButton.Yes
+            | QtWidgets.QMessageBox.StandardButton.No,
+            QtWidgets.QMessageBox.StandardButton.No,
+        )
+        if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+            self._remove_autosave()
+            return
+        try:
+            doc, _warning = serialize.load(path)
+            with open(path, "r", encoding="utf-8") as handle:
+                original = serialize.autosave_of(json.load(handle))
+        except (serialize.SerializeError, OSError, json.JSONDecodeError):
+            QtWidgets.QMessageBox.warning(
+                self, strings.CANNOT_OPEN_TITLE, strings.RECOVER_FAILED
+            )
+            self._remove_autosave()
+            return
+        self.controller.load_document(doc)
+        self._path = original if original and os.path.exists(original) else None
+        self._dirty = True
+        self._update_title()
+
+    # -- theme and settings ------------------------------------------------------------------
+
+    def _set_theme_mode(self, mode: str) -> None:
+        self._settings.setValue("theme", mode)
+        app = QtWidgets.QApplication.instance()
+        dark = theme.apply_theme(app, mode) if app is not None else False
+        self.canvas.set_dark(dark)
+        self.controller.set_dark(dark)
+
+    def _open_settings(self) -> None:
+        dialog = SettingsDialog(self.document.settings, self)
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            self.controller.update_settings(dialog.settings())
+
+    # -- export --------------------------------------------------------------------------------
+
+    def _export_png(self) -> None:
+        export.export_png(self.canvas, self)
+
+    def _export_svg(self) -> None:
+        export.export_svg(self.canvas, self.controller, self)
+
+    def _export_csv(self) -> None:
+        base = (
+            os.path.splitext(os.path.basename(self._path))[0]
+            if self._path
+            else "pythagraph"
+        )
+        export.export_csv(self.controller, self, base)
+
+    def _copy_image(self) -> None:
+        export.copy_image(self.canvas)
+
+    # -- misc ----------------------------------------------------------------------------------
 
     def _import_csv(self) -> None:
         title = strings.MENU_IMPORT_CSV.replace("&", "")
@@ -131,3 +472,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._toggle.setToolTip(
             strings.PANEL_TOGGLE_HIDE if visible else strings.PANEL_TOGGLE_SHOW
         )
+
+    def closeEvent(self, event) -> None:  # noqa: N802 - Qt method
+        if not self._confirm_discard():
+            event.ignore()
+            return
+        self._remove_autosave()
+        self._settings.setValue(
+            "window/geometry", bytes(self.saveGeometry().toHex()).decode("ascii")
+        )
+        self._settings.setValue("window/splitter", self._splitter.sizes())
+        super().closeEvent(event)

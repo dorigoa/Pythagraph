@@ -9,6 +9,7 @@ axis 0.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from typing import Callable
 
@@ -74,6 +75,41 @@ def _arity_in(args: list[Value], low: int, high: int) -> None:
 
 # -- trigonometric -------------------------------------------------------
 
+# Angle unit of the trigonometric functions, their inverses and ``theta``
+# (phase 8 setting): radians per angle unit.  The wrappers below read the
+# global at *call* time, so changing the unit never rebuilds ``BUILTINS``.
+_ANGLE_SCALE = 1.0
+_ANGLE_INPUT = {"sin", "cos", "tan", "sec", "csc", "cot"}
+_ANGLE_OUTPUT = {"asin", "acos", "atan", "asec", "acsc", "acot"}
+
+
+def angle_scale() -> float:
+    """Multiply a user angle by this to get radians (1.0 in radians mode)."""
+    return _ANGLE_SCALE
+
+
+def set_angle_unit(unit: str) -> None:
+    """``"rad"`` or ``"deg"``: unit of trig inputs and inverse outputs."""
+    global _ANGLE_SCALE
+    _ANGLE_SCALE = math.pi / 180.0 if unit == "deg" else 1.0
+
+
+def _angle_aware(name: str, fn: Callable) -> Callable:
+    def take_degrees(x: np.ndarray, _fn: Callable = fn) -> np.ndarray:
+        return _fn(np.asarray(x, dtype=np.float64) * _ANGLE_SCALE)
+
+    def return_degrees(x: np.ndarray, _fn: Callable = fn) -> np.ndarray:
+        return _fn(np.asarray(x, dtype=np.float64)) / _ANGLE_SCALE
+
+    if name in _ANGLE_INPUT:
+        return take_degrees
+    if name in _ANGLE_OUTPUT or (
+        name.startswith("arc") and "a" + name[3:] in _ANGLE_OUTPUT
+    ):
+        return return_degrees
+    return fn
+
+
 _RECIP_BASE = {"sec": np.cos, "csc": np.sin}
 _ARC_TRIG: dict[str, Callable[[np.ndarray], np.ndarray]] = {
     "asin": lambda x: np.arcsin(x),
@@ -109,7 +145,9 @@ _TRIG_TABLE: dict[str, Callable[[np.ndarray], np.ndarray]] = {
 for _name in list(_ARC_TRIG):
     _TRIG_TABLE["arc" + _name[1:]] = _ARC_TRIG[_name]
 
-BUILTINS: dict[str, BuiltinFn] = {name: _num_fn(fn) for name, fn in _TRIG_TABLE.items()}
+BUILTINS: dict[str, BuiltinFn] = {
+    name: _num_fn(_angle_aware(name, fn)) for name, fn in _TRIG_TABLE.items()
+}
 
 
 # -- exponential / roots / rounding ---------------------------------------

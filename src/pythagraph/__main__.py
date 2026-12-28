@@ -14,6 +14,7 @@ def main() -> int:
     from .ui.main_window import MainWindow
 
     app = QApplication(sys.argv)
+    app.setOrganizationName("Pythagraph")
     app.setApplicationName("Pythagraph")
 
     adapter = gpu.get_adapter()

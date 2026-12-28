@@ -17,6 +17,7 @@ to a bool mask.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 
 import numpy as np
@@ -78,10 +79,15 @@ def mask_grid(
     sy: float,
     width_px: int,
     height_px: int,
+    log_x: bool = False,
+    log_y: bool = False,
 ) -> np.ndarray:
     """Condition sampled at the center of 2-physical-pixel cells.
 
     Row 0 is the top of the view.  Returns ``(h, w)`` uint8 with 0/255.
+    On a logarithmic axis the cell centers are uniform in ``log10`` space
+    (one step is one pixel on screen); ``cx`` / ``cy`` stay world centers
+    and are converted inside.
     """
     mw = max((int(width_px) + 1) // 2, 1)
     mh = max((int(height_px) + 1) // 2, 1)
@@ -89,6 +95,12 @@ def mask_grid(
     py = (np.arange(mh, dtype=np.float64) + 0.5) * 2.0
     xs = cx + (px - width_px / 2.0) * sx
     ys = cy - (py - height_px / 2.0) * sy
+    if log_x:
+        with np.errstate(all="ignore"):
+            xs = np.power(10.0, math.log10(cx) + (px - width_px / 2.0) * sx)
+    if log_y:
+        with np.errstate(all="ignore"):
+            ys = np.power(10.0, math.log10(cy) - (py - height_px / 2.0) * sy)
     xx, yy = np.meshgrid(xs, ys)
     pts = np.column_stack([xx.reshape(-1), yy.reshape(-1)])
     inside = np.asarray(cond(pts), dtype=bool).reshape(mh, mw)

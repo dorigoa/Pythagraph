@@ -90,6 +90,38 @@ class TableItem:
 Item = ExpressionItem | TableItem
 
 
+@dataclass
+class GraphSettings:
+    """Plot settings saved inside the document (phase 8).
+
+    Limits and grid steps are *expression texts* so they can use ``pi`` and
+    the other names of the language; an empty text means "automatic".
+    Theme and window layout are not here: they go to ``QSettings``.
+    """
+
+    show_grid: bool = True
+    show_numbers: bool = True
+    show_axes: bool = True
+    show_arrows: bool = False
+    x_label: str = ""
+    y_label: str = ""
+    x_min: str = ""
+    x_max: str = ""
+    y_min: str = ""
+    y_max: str = ""
+    same_scale: bool = False
+    lock_view: bool = False
+    step_x: str = ""
+    step_y: str = ""
+    log_x: bool = False
+    log_y: bool = False
+    polar: bool = False
+    polar_deg: bool = False  # polar angle labels in degrees instead of pi
+    angle_unit: str = "rad"  # "rad" | "deg": input of trig functions
+    text_scale: float = 1.0
+    width_scale: float = 1.0
+
+
 def item_id(item: Item) -> int:
     """Identifier of any row type."""
     return int(item.id)
@@ -112,6 +144,13 @@ class Document:
     next_id: int = 1
     # Seed of ``random(dist, n)``: the "new random numbers" command raises it.
     random_seed: int = 1
+    settings: GraphSettings = field(default_factory=GraphSettings)
+    # Round-trip of files written by newer versions: unknown top-level keys,
+    # unknown fields of known items (by id) and items this version cannot
+    # model are kept here and written back untouched (see core/serialize.py).
+    reserved: dict[str, Any] = field(default_factory=dict)
+    item_extras: dict[int, dict[str, Any]] = field(default_factory=dict)
+    foreign_items: list[dict[str, Any]] = field(default_factory=list)
 
     # -- items ---------------------------------------------------------------
 
@@ -187,41 +226,13 @@ class Document:
         self.items.insert(max(0, min(to_index, len(self.items))), item)
 
     # -- save / load ----------------------------------------------------------
+    #
+    # The ``.pygraph`` JSON lives in ``core/serialize.py``: this module only
+    # models the data.  ``new_document`` is used when opening a file or when
+    # undoing: fields are replaced in place so other code keeps its
+    # ``Document`` reference.
 
-    def to_dict(self) -> dict[str, Any]:
-        return dataclasses.asdict(self)
-
-    def from_dict(self, data: dict[str, Any]) -> None:
-        self.items = [_item_from_dict(d) for d in data.get("items", [])]
-        view = data.get("view2d") or {}
-        self.view2d = View2DState(**view)
-        self.next_id = int(data.get("next_id", 1))
-        self.random_seed = int(data.get("random_seed", 1))
-
-
-def _item_from_dict(data: dict[str, Any]) -> Item:
-    if "columns" in data:
-        return TableItem(
-            id=int(data["id"]),
-            columns=[
-                TableColumn(
-                    id=int(col["id"]),
-                    header=str(col.get("header", "")),
-                    plot=str(col.get("plot", "points")),
-                    lock=str(col.get("lock", "none")),
-                    style=LineStyle(**(col.get("style") or {})),
-                )
-                for col in data.get("columns", [])
-            ],
-            rows=[list(map(str, row)) for row in data.get("rows", [])],
-        )
-    slider = data.get("slider")
-    return ExpressionItem(
-        id=int(data["id"]),
-        text=str(data.get("text", "")),
-        style=LineStyle(**(data.get("style") or {})),
-        slider=SliderSpec(**slider) if slider else None,
-        t_min=data.get("t_min"),
-        t_max=data.get("t_max"),
-        label=data.get("label"),
-    )
+    def adopt(self, other: Document) -> None:
+        """Copy every field of ``other`` into this document (in place)."""
+        for field_spec in dataclasses.fields(self):
+            setattr(self, field_spec.name, getattr(other, field_spec.name))

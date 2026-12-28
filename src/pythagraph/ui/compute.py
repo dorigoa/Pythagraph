@@ -49,10 +49,69 @@ from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
 
 MAX_INLINE_NODES = 30_000
 MAX_POINTS = 50_000
-POLAR_DEFAULT_SPAN = 12.0 * math.pi
+POLAR_DEFAULT_SPAN = 12.0 * math.pi  # radians, converted to the angle unit
 
 # View state the worker needs: world bounds and units per physical pixel.
 ViewState = tuple[float, float, float, float, float, float]
+# (log_x, log_y): when true the samplers work in log10 space, one step per
+# pixel, and convert their results back to world at the end.
+Axes = tuple[bool, bool]
+
+
+def _ax(value: float, log: bool) -> float:
+    """World bound to axis bound (log10 of positive, floored)."""
+    return math.log10(max(value, 1e-300)) if log else value
+
+
+def _edges(
+    xmin: float, xmax: float, ymin: float, ymax: float,
+    sx: float, sy: float, axes: Axes,
+) -> tuple[float, float, float, float]:
+    """View edges with the sampling margin, in axis units per axis."""
+    log_x, log_y = axes
+    mx = MARGIN_PX * sx
+    my = MARGIN_PX * sy
+    return (
+        _ax(xmin, log_x) - mx,
+        _ax(xmax, log_x) + mx,
+        _ax(ymin, log_y) - my,
+        _ax(ymax, log_y) + my,
+    )
+
+
+def _anchors_axis(anchors: tuple[float, ...], log: bool) -> tuple[float, ...]:
+    if not log:
+        return anchors
+    return tuple(math.log10(a) for a in anchors if a > 0.0)
+
+
+def _axis_curve(fn: Callable, axes: Axes) -> Callable:
+    """``F(x, y)`` on world points as a function of axis coordinates."""
+    log_x, log_y = axes
+    if not (log_x or log_y):
+        return fn
+
+    def f(xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
+        if log_x:
+            xs = np.power(10.0, np.clip(np.asarray(xs, np.float64), -290.0, 290.0))
+        if log_y:
+            ys = np.power(10.0, np.clip(np.asarray(ys, np.float64), -290.0, 290.0))
+        return fn(xs, ys)
+
+    return f
+
+
+def _to_world_pts(pts: np.ndarray, axes: Axes) -> np.ndarray:
+    """Axis-space ``(n, 2)`` or ``(n, 2, 2)`` points back to world."""
+    log_x, log_y = axes
+    if pts.size == 0 or not (log_x or log_y):
+        return pts
+    out = pts.copy()
+    if log_x:
+        out[..., 0] = np.power(10.0, out[..., 0])
+    if log_y:
+        out[..., 1] = np.power(10.0, out[..., 1])
+    return out
 
 
 @dataclass
@@ -235,7 +294,13 @@ def _number_fn(node: Node, gsnap: dict[str, Value], var: str) -> Callable:
     return f
 
 
-def _world_fn(node: Node, gsnap: dict[str, Value], var: str, kind: LineKind) -> Callable:
+def _world_fn(
+    node: Node,
+    gsnap: dict[str, Value],
+    var: str,
+    kind: LineKind,
+    angle_scale: float = 1.0,
+) -> Callable:
     def world(t: np.ndarray) -> np.ndarray:
         with np.errstate(all="ignore"):
             if kind is LineKind.PARAMETRIC:
@@ -246,8 +311,8 @@ def _world_fn(node: Node, gsnap: dict[str, Value], var: str, kind: LineKind) -> 
                 r = np.atleast_2d(
                     expect_number(evaluate(node, Env({var: t}, globals=gsnap)))
                 )
-                x = r * np.cos(t)[None, :]
-                y = r * np.sin(t)[None, :]
+                x = r * np.cos(t * angle_scale)[None, :]
+                y = r * np.sin(t * angle_scale)[None, :]
             elif kind is LineKind.EXPLICIT_X:
                 x = np.atleast_2d(
                     expect_number(evaluate(node, Env({var: t}, globals=gsnap)))
@@ -285,7 +350,8 @@ def _to_rows(data: np.ndarray, n: int) -> np.ndarray:
 
 
 def _build_regression(
-    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState
+    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState,
+    axes: Axes = (False, False),
 ) -> Built:
     """Snapshot of a ``y_1 ~ m x_1 + b`` line: the worker fits and may draw
     the fitted model as ``y = f(x)`` when the data list is ``x_1``."""
@@ -361,6 +427,7 @@ def _build_regression(
                 gsnap,
                 cancel,
                 view,
+                axes,
             )
         return RegressionResult(fit.params, fit.r2, fit.rmse, fit.linear, curve, None)
 
@@ -374,6 +441,7 @@ def _model_curve(
     gsnap: dict[str, Value],
     cancel: Callable[[], bool],
     view: ViewState,
+    axes: Axes = (False, False),
 ) -> CurveResult | None:
     xmin, ymin, xmax, ymax, sx, sy = view
     local = {key: number(np.full(1, val)) for key, val in params.items()}
@@ -385,15 +453,17 @@ def _model_curve(
         out = _to_rows(expect_number(evaluate(model, env)), t.shape[0])
         return out.reshape(1, -1)
 
-    mx, my = MARGIN_PX * sx, MARGIN_PX * sy
+    ax_lo, ax_hi, ay_lo, ay_hi = _edges(xmin, xmax, ymin, ymax, sx, sy, axes)
     segs, groups, t = sample_explicit_y(
-        f, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my, (), cancel
+        f, ax_lo, ax_hi, sx, sy, ay_lo, ay_hi, (), cancel,
+        log_x=axes[0], log_y=axes[1],
     )
     return CurveResult(segs, groups, t)
 
 
 def _build_distribution(
-    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState
+    ws: Workspace, item: ExpressionItem, info: LineInfo, seq: int, view: ViewState,
+    axes: Axes = (False, False),
 ) -> Built:
     """The density curve of ``normal(m, s)`` and friends: ``y = pdf(x)``."""
     from ..core.stats import dist_pdf
@@ -402,14 +472,15 @@ def _build_distribution(
     spec = expect_dist(ws.value(info.id), "la distribuzione")
     name, params = spec.name, spec.keywords()
     xmin, ymin, xmax, ymax, sx, sy = view
-    mx, my = MARGIN_PX * sx, MARGIN_PX * sy
 
     def f(t: np.ndarray) -> np.ndarray:
         return dist_pdf(name, params, t).reshape(1, -1)
 
     def compute(cancel: Callable[[], bool]) -> CurveResult:
+        ax_lo, ax_hi, ay_lo, ay_hi = _edges(xmin, xmax, ymin, ymax, sx, sy, axes)
         segs, groups, t = sample_explicit_y(
-            f, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my, (), cancel
+            f, ax_lo, ax_hi, sx, sy, ay_lo, ay_hi, (), cancel,
+            log_x=axes[0], log_y=axes[1],
         )
         return CurveResult(segs, groups, t)
 
@@ -533,15 +604,19 @@ def build_job(
     seq: int,
     view: ViewState,
     coarse: bool = False,
+    axes: Axes = (False, False),
+    angle_scale: float = 1.0,
 ) -> Built | None:
     """Prepare a snapshot job for one drawable line; ``None`` when the
     line cannot be turned into geometry.  ``coarse`` samples while the
-    slider or the view is being dragged (larger final cells)."""
+    slider or the view is being dragged (larger final cells).  ``axes``
+    selects the logarithmic axes; ``angle_scale`` is the radians per
+    ``theta`` unit of the angle setting."""
     kind = info.result.plot_as or info.kind
     if kind is LineKind.REGRESSION:
-        return _build_regression(ws, item, info, seq, view)
+        return _build_regression(ws, item, info, seq, view, axes)
     if kind is LineKind.DISTRIBUTION:
-        return _build_distribution(ws, item, info, seq, view)
+        return _build_distribution(ws, item, info, seq, view, axes)
     if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
         # Plot equations keep their Equation/Compare node: ``value_node``
         # strips the left-hand side of every equation (definition style).
@@ -551,8 +626,8 @@ def build_job(
     if node is None:
         return None
     xmin, ymin, xmax, ymax, sx, sy = view
-    mx = MARGIN_PX * sx
-    my = MARGIN_PX * sy
+    log_x, log_y = axes
+    ax_lo, ax_hi, ay_lo, ay_hi = _edges(xmin, xmax, ymin, ymax, sx, sy, axes)
     target_px = DRAG_CELL_PX if coarse else FINAL_CELL_PX
     gsnap = _globals_snapshot(ws)
     node = _inline_variables(node, _var_nodes(ws))
@@ -564,8 +639,8 @@ def build_job(
 
         def compute(cancel: Callable[[], bool]) -> CurveResult:
             segs, groups, t = sample_explicit_y(
-                dep, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my,
-                anchors, cancel,
+                dep, ax_lo, ax_hi, sx, sy, ay_lo, ay_hi,
+                _anchors_axis(anchors, log_x), cancel, log_x=log_x, log_y=log_y,
             )
             return CurveResult(segs, groups, t)
 
@@ -576,8 +651,8 @@ def build_job(
 
         def compute(cancel: Callable[[], bool]) -> CurveResult:
             segs, groups, t = sample_explicit_x(
-                dep, ymin - my, ymax + my, sx, sy, xmin - mx, xmax + mx,
-                anchors, cancel,
+                dep, ay_lo, ay_hi, sx, sy, ax_lo, ax_hi,
+                _anchors_axis(anchors, log_y), cancel, log_x=log_x, log_y=log_y,
             )
             return CurveResult(segs, groups, t)
 
@@ -600,11 +675,14 @@ def build_job(
             def gy(t: np.ndarray) -> np.ndarray:
                 return expect_point(evaluate(node, Env({var: t}, globals=gsnap)))[1]
 
-            segs, groups, t = sample_parametric(fx, gy, lo, hi, sx, sy, cancel)
+            segs, groups, t = sample_parametric(
+                fx, gy, lo, hi, sx, sy, cancel, log_x=log_x, log_y=log_y
+            )
             return CurveResult(segs, groups, t)
 
     elif kind is LineKind.POLAR:
         var = "theta"
+        span_user = POLAR_DEFAULT_SPAN / angle_scale  # 12 turns, in user unit
 
         def rf(t: np.ndarray) -> np.ndarray:
             return expect_number(evaluate(node, Env({var: t}, globals=gsnap)))
@@ -612,12 +690,14 @@ def build_job(
         def compute(cancel: Callable[[], bool]) -> CurveResult:
             lo = eval_text(item.t_min, 0.0)
             if item.t_max:
-                hi = eval_text(item.t_max, lo + POLAR_DEFAULT_SPAN)
+                hi = eval_text(item.t_max, lo + span_user)
             else:
-                hi = lo + (polar_period(rf) or POLAR_DEFAULT_SPAN)
+                hi = lo + (polar_period(rf, angle_scale=angle_scale) or span_user)
             if hi <= lo:
-                hi = lo + POLAR_DEFAULT_SPAN
-            segs, groups, t = sample_polar(rf, lo, hi, sx, sy, cancel)
+                hi = lo + span_user
+            segs, groups, t = sample_polar(
+                rf, lo, hi, sx, sy, cancel, angle_scale, log_x, log_y
+            )
             return CurveResult(segs, groups, t)
 
     elif kind is LineKind.POINT:
@@ -637,15 +717,20 @@ def build_job(
         eq = _find_equation(node)
         if eq is None:
             return None
-        curve = _xy_fn(Binary("-", eq.left, eq.right, eq.start, eq.end), gsnap)
+        curve = _axis_curve(
+            _xy_fn(Binary("-", eq.left, eq.right, eq.start, eq.end), gsnap), axes
+        )
         restr = _restriction_comparisons(node)
         clip = _condition_fn(restr, gsnap) if restr else None
 
         def compute(cancel: Callable[[], bool]) -> ImplicitResult:
             segs, groups, dots, status = sample_implicit(
-                curve, xmin, ymin, xmax, ymax, sx, sy,
+                curve, _ax(xmin, log_x), _ax(ymin, log_y),
+                _ax(xmax, log_x), _ax(ymax, log_y), sx, sy,
                 target_px=target_px, cancel=cancel,
             )
+            segs = _to_world_pts(segs, axes)
+            dots = _to_world_pts(dots, axes)
             if status == "ok" and clip is not None:
                 segs, groups = clip_segments(segs, groups, clip)
                 if dots.shape[0]:
@@ -670,14 +755,16 @@ def build_job(
                 high = op in (">", ">=")
                 if var == "y":
                     csegs, cgroups, _ = sample_explicit_y(
-                        dep, xmin - mx, xmax + mx, sx, sy, ymin - my, ymax + my,
-                        anchors, cancel,
+                        dep, ax_lo, ax_hi, sx, sy, ay_lo, ay_hi,
+                        _anchors_axis(anchors, log_x), cancel,
+                        log_x=log_x, log_y=log_y,
                     )
                     axis, edge = 1, (ymax if high else ymin)
                 else:
                     csegs, cgroups, _ = sample_explicit_x(
-                        dep, ymin - my, ymax + my, sx, sy, xmin - mx, xmax + mx,
-                        anchors, cancel,
+                        dep, ay_lo, ay_hi, sx, sy, ax_lo, ax_hi,
+                        _anchors_axis(anchors, log_y), cancel,
+                        log_x=log_x, log_y=log_y,
                     )
                     axis, edge = 0, (xmax if high else xmin)
                 tri = bands(csegs, cgroups, axis, edge)
@@ -686,11 +773,17 @@ def build_job(
                     tri=tri, mask=None, snap=None,
                     borders=[(csegs, cgroups, strict)], status="ok",
                 )
-            cx = 0.5 * (xmin + xmax)
-            cy = 0.5 * (ymin + ymax)
-            w_px = max(int(round((xmax - xmin) / sx)), 1)
-            h_px = max(int(round((ymax - ymin) / sy)), 1)
-            mask = mask_grid(cond, cx, cy, sx, sy, w_px, h_px)
+            # General condition: the mask cells are 2 px squares, so the
+            # grid is uniform in axis space; snap is stored in axis space
+            # too and the canvas maps it with the view's axis center.
+            ax_lo0, ay_lo0 = _ax(xmin, log_x), _ax(ymin, log_y)
+            ax_hi0, ay_hi0 = _ax(xmax, log_x), _ax(ymax, log_y)
+            acx, acy = 0.5 * (ax_lo0 + ax_hi0), 0.5 * (ay_lo0 + ay_hi0)
+            w_px = max(int(round((ax_hi0 - ax_lo0) / sx)), 1)
+            h_px = max(int(round((ay_hi0 - ay_lo0) / sy)), 1)
+            cx = math.pow(10.0, acx) if log_x else acx
+            cy = math.pow(10.0, acy) if log_y else acy
+            mask = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
             if not mask.any():
                 return RegionResult(None, None, None, [], "empty")
             if bool(mask.all()):
@@ -701,14 +794,15 @@ def build_job(
                     raise SamplingCancelled
                 fn = _xy_fn(Binary("-", left, right, left.start, right.end), gsnap)
                 bs, bg, _dots, status = sample_implicit(
-                    fn, xmin, ymin, xmax, ymax, sx, sy,
+                    _axis_curve(fn, axes), ax_lo0, ay_lo0, ax_hi0, ay_hi0, sx, sy,
                     target_px=target_px, cancel=cancel,
                 )
                 if status != "ok" or bs.shape[0] == 0:
                     continue
+                bs = _to_world_pts(bs, axes)
                 keep = border_keep(bs, cond, fn, sx, sy)
                 borders.append((bs[keep], bg[keep], op in ("<", ">")))
-            snap = (cx, cy, float(sx), float(sy), float(w_px), float(h_px))
+            snap = (acx, acy, float(sx), float(sy), float(w_px), float(h_px))
             return RegionResult(None, mask, snap, borders, "ok")
 
     else:
@@ -721,7 +815,7 @@ def build_job(
         LineKind.PARAMETRIC,
         LineKind.POLAR,
     ):
-        trace = TraceInfo(kind, var, _world_fn(node, gsnap, var, kind))
+        trace = TraceInfo(kind, var, _world_fn(node, gsnap, var, kind, angle_scale))
     return Built(Job(info.id, seq, compute), trace)
 
 

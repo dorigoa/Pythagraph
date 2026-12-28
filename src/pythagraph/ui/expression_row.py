@@ -53,6 +53,8 @@ class _Editor(QtWidgets.QPlainTextEdit):
         self.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self.setTabChangesFocus(True)
+        # Ctrl+Z is the application's history, not the widget's internal one.
+        self.setUndoRedoEnabled(False)
         self.document().setDocumentMargin(2)
         self.textChanged.connect(self.changed)
         self.document().documentLayout().documentSizeChanged.connect(
@@ -68,6 +70,7 @@ class _Editor(QtWidgets.QPlainTextEdit):
     def set_text(self, text: str) -> None:
         if self.toPlainText() != text:
             self.setPlainText(text)
+        self.document().setModified(False)
 
     def focus_end(self) -> None:
         self.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
@@ -196,6 +199,7 @@ class ExpressionRow(QtWidgets.QWidget):
     slider_play = QtCore.Signal(bool)
     slider_mode = QtCore.Signal(str)
     slider_speed = QtCore.Signal(float)
+    slider_drag = QtCore.Signal(bool)  # grabbed / released
     t_range_changed = QtCore.Signal(str, str)  # min, max texts
     label_changed = QtCore.Signal(str)
     point_options_changed = QtCore.Signal(str, bool, bool)  # shape, join, fill
@@ -258,6 +262,8 @@ class ExpressionRow(QtWidgets.QWidget):
         self._slider.play_toggled.connect(self.slider_play)
         self._slider.mode_changed.connect(self.slider_mode)
         self._slider.speed_changed.connect(self.slider_speed)
+        self._slider.drag_started.connect(lambda: self.slider_drag.emit(True))
+        self._slider.drag_finished.connect(lambda: self.slider_drag.emit(False))
         self._slider.hide()
         grid.addWidget(self._slider, 3, 1, 1, 3)
 
@@ -336,6 +342,9 @@ class ExpressionRow(QtWidgets.QWidget):
     @property
     def editor(self) -> FormulaEditor:
         return self._editor  # type: ignore[return-value]
+
+    def editor_text(self) -> str:
+        return self._editor.text()
 
     def set_text(self, text: str) -> None:
         self._editor.set_text(text)

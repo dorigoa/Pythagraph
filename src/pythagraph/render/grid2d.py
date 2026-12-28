@@ -67,3 +67,72 @@ def _scientific(value: float) -> str:
     mantissa, exponent = f"{value:.2e}".split("e")
     mantissa = mantissa.rstrip("0").rstrip(".")
     return f"{mantissa}e{int(exponent)}"
+
+
+# -- logarithmic axes (phase 8) ------------------------------------------------
+
+
+def log_major(xmin: float, xmax: float) -> np.ndarray:
+    """Powers of ten inside ``[xmin, xmax]`` (both assumed positive)."""
+    if not (math.isfinite(xmin) and math.isfinite(xmax)) or xmin <= 0.0:
+        return np.zeros(0, dtype=np.float64)
+    kmin = math.floor(math.log10(xmin) + 1e-9)
+    kmax = math.ceil(math.log10(xmax) - 1e-9)
+    if kmax - kmin > 60:
+        kmin = kmax - 60  # guard against absurd zoom
+    ks = np.arange(kmin, kmax + 1, dtype=np.float64)
+    return np.power(10.0, ks)
+
+
+def log_minor(xmin: float, xmax: float) -> np.ndarray:
+    """The 2..9 multiples of each decade between the majors."""
+    majors = log_major(xmin, xmax)
+    if majors.size == 0:
+        return np.zeros(0, dtype=np.float64)
+    parts = []
+    for power in majors:
+        k = round(math.log10(power))
+        for m in range(2, 10):
+            parts.append(m * 10.0**k)
+    values = np.array(sorted(parts), dtype=np.float64)
+    return values[(values >= xmin * (1.0 - 1e-12)) & (values <= xmax * (1.0 + 1e-12))]
+
+
+def log_label(value: float) -> str:
+    """Label of a power of ten: ``0.01``, ``1``, ``100``, ``1e-7``."""
+    exponent = round(math.log10(value)) if value > 0.0 else 0
+    if 1e-4 <= 10.0**exponent < 1e6:
+        if exponent >= 0:
+            return str(10**exponent)
+        return f"{10.0**exponent:.{exponent * -1}f}"
+    return f"1e{exponent}"
+
+
+# -- multiples of pi -----------------------------------------------------------
+
+
+def pi_fraction(value: float, tol: float = 1e-9):
+    """``Fraction(value/pi)`` when the value is a simple multiple of pi."""
+    from fractions import Fraction
+
+    ratio = value / math.pi
+    if not math.isfinite(ratio):
+        return None
+    frac = Fraction(ratio).limit_denominator(48)
+    if abs(float(frac) - ratio) > max(tol, abs(ratio) * 1e-9):
+        return None
+    return frac
+
+
+def pi_label(value: float) -> str:
+    """Label of a multiple of pi: ``π/2``, ``π``, ``3π/2``, ``-2π``, ``0``."""
+    frac = pi_fraction(value)
+    if frac is None:
+        return format_number(value, 1.0)
+    num, den = frac.numerator, frac.denominator
+    if num == 0:
+        return "0"
+    sign = "-" if num < 0 else ""
+    num = abs(num)
+    head = "π" if num == 1 else f"{num}π"
+    return f"{sign}{head}" if den == 1 else f"{sign}{head}/{den}"

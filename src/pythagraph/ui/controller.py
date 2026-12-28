@@ -15,16 +15,19 @@ at every move.
 
 from __future__ import annotations
 
+import math
 import re
 import time
 
 import numpy as np
 from PySide6 import QtCore
 
+from ..core import builtins
 from ..core.ast import Equation, Name, Node, Num, Point, Regression, Unary
 from ..core.classify import LineKind
 from ..core.document import (
     Document,
+    GraphSettings,
     ExpressionItem,
     LineStyle,
     SliderSpec,
@@ -46,11 +49,13 @@ from ..core.values import (
     expect_statplot,
 )
 from ..core.workspace import LineInfo, Workspace
+from ..render import grid2d
 from ..render.fill2d import RegionSpec
 from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
+from ..render.scene2d import SceneOptions
 from ..sampling.triangulate import triangulate_polygon
-from . import strings
+from . import strings, theme
 from .canvas2d import Canvas2D, Handle
 from .compute import (
     ComputeWorker,
@@ -61,8 +66,10 @@ from .compute import (
     RegressionResult,
     TraceInfo,
     build_job,
+    eval_text,
 )
 from .expression_panel import ExpressionPanel
+from .history import History
 from .style_popup import PALETTE, parse_hex
 
 DEBOUNCE_MS = 60
@@ -100,6 +107,9 @@ _PLACEHOLDER = re.compile(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}")
 class Controller(QtCore.QObject):
     """Owns the application state below the window."""
 
+    #: The document changed since the last save (title asterisk, autosave).
+    document_modified = QtCore.Signal()
+
     def __init__(
         self,
         document: Document,
@@ -113,6 +123,10 @@ class Controller(QtCore.QObject):
         self.ws = workspace
         self.panel = panel
         self.canvas = canvas
+        self.history = History()
+        self._restoring = False  # undo/redo: rows update without new steps
+        self._dark = False
+        self._slider_group: int | None = None  # slider id while dragging
 
         self._specs: dict[int, list[CurveSpec]] = {}
         self._point_specs: dict[int, PointSpec] = {}
@@ -181,6 +195,7 @@ class Controller(QtCore.QObject):
         p.point_options_changed.connect(self._on_point_options)
         p.table_changed.connect(self._on_table_changed)
         p.regression_residuals.connect(self._on_residuals)
+        p.slider_drag.connect(self._on_slider_drag)
         self.canvas.view_changed.connect(self._on_view_changed)
         self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
         self.canvas.handle_moved.connect(self._on_handle_moved)
@@ -201,6 +216,163 @@ class Controller(QtCore.QObject):
         self._sync_workspace()
         self.panel.focus_row(self.doc.items[-1].id)
 
+    # -- history / dirty flag ------------------------------------------------------
+
+    def _before(self, key: object = None) -> None:
+        """Record the pre-change snapshot (skipped while restoring undo)."""
+        if not self._restoring:
+            self.history.before(self.doc, key)
+
+    def _touch(self) -> None:
+        self.document_modified.emit()
+
+    def set_dark(self, dark: bool) -> None:
+        """Rebuild curve colors for the new theme (file colors unchanged)."""
+        self._dark = dark
+        for id in list(self._geoms):
+            self._rebuild_drawable(id)
+        self._sync_tables()
+        self._emit()
+
+    def _color(self, color: str) -> tuple[float, float, float]:
+        """Curve color for display: lightened on a dark background only."""
+        return parse_hex(theme.lighten_hex(color) if self._dark else color)
+
+    # -- undo / redo ---------------------------------------------------------------
+
+    def undo(self) -> None:
+        snapshot = self.history.undo(self.doc)
+        if snapshot is not None:
+            self._restore(snapshot)
+
+    def redo(self) -> None:
+        snapshot = self.history.redo(self.doc)
+        if snapshot is not None:
+            self._restore(snapshot)
+
+    def _restore(self, snapshot: Document) -> None:
+        self._sync_timer.stop()
+        focus_id = None
+        for item in self.doc.items:  # keep the focused row if it survives
+            widget = self.panel.row(item.id) or self.panel.table_row(item.id)
+            if widget is not None and widget.hasFocus():
+                focus_id = item.id
+        self._restoring = True
+        try:
+            self.doc.adopt(snapshot)
+            self.panel.sync_rows(self.doc.items)
+            self._push_all()
+            self._apply_canvas_settings()
+            changed = self.ws.update()
+            self._after_update(changed)
+        finally:
+            self._restoring = False
+        if focus_id is not None:
+            self.panel.focus_row(focus_id)
+        self._touch()
+
+    # -- settings (phase 8) ----------------------------------------------------------
+
+    def apply_settings(self) -> None:
+        """Dialog accepted: push settings into canvas and samplers, redraw."""
+        self._apply_canvas_settings()
+        self._apply_limits()
+        self._resample_all()
+        self._emit()
+
+    def sync_settings(self) -> None:
+        """Push settings without moving the camera (undo, file load)."""
+        self._apply_canvas_settings()
+
+    def update_settings(self, settings: GraphSettings) -> None:
+        """Graph settings dialog accepted: one history step, then redraw."""
+        self._before(("settings",))
+        self.doc.settings = settings
+        self.apply_settings()
+        self._touch()
+
+    def _apply_canvas_settings(self) -> None:
+        s = self.doc.settings
+        step_x = _positive_value(s.step_x)
+        step_y = _positive_value(s.step_y)
+        options = SceneOptions(
+            show_grid=s.show_grid,
+            show_numbers=s.show_numbers,
+            show_axes=s.show_axes,
+            show_arrows=s.show_arrows,
+            polar=s.polar,
+            polar_deg=s.polar_deg,
+            manual_step_x=step_x,
+            manual_step_y=step_y,
+            pi_x=step_x is not None and grid2d.pi_fraction(step_x) is not None,
+            pi_y=step_y is not None and grid2d.pi_fraction(step_y) is not None,
+            x_label=s.x_label,
+            y_label=s.y_label,
+        )
+        self.canvas.view.set_log(s.log_x, s.log_y)
+        self.canvas.set_display_options(
+            options, s.text_scale, s.width_scale, s.same_scale, s.lock_view
+        )
+        builtins.set_angle_unit(s.angle_unit)
+
+    def _apply_limits(self) -> None:
+        s = self.doc.settings
+        values = [
+            eval_text(s.x_min, float("nan")),
+            eval_text(s.x_max, float("nan")),
+            eval_text(s.y_min, float("nan")),
+            eval_text(s.y_max, float("nan")),
+        ]
+        if all(np.isfinite(values).tolist()):
+            self.canvas.view.set_window(values[0], values[1], values[2], values[3])
+
+    # -- document loading -------------------------------------------------------------
+
+    def load_document(self, doc: Document) -> None:
+        """Replace the whole document (file opened or recovered)."""
+        self._sync_timer.stop()
+        self._restoring = True
+        try:
+            self.doc.adopt(doc)
+            self.panel.sync_rows(self.doc.items)
+            self._push_all()
+            self._apply_canvas_settings()
+            self.canvas.apply_view(
+                self.doc.view2d.cx, self.doc.view2d.cy,
+                self.doc.view2d.sx, self.doc.view2d.sy,
+            )
+            self._apply_limits()
+            changed = self.ws.update()
+            self._after_update(changed)
+        finally:
+            self._restoring = False
+        self.history.clear()
+
+    def new_document(self) -> None:
+        """Empty notebook, one blank row."""
+        self._sync_timer.stop()
+        self.doc.adopt(Document())
+        self._color_index = 0
+        self._new_item()
+        self._restoring = True
+        try:
+            self.panel.sync_rows(self.doc.items)
+            self._push_all()
+            self._apply_canvas_settings()
+            changed = self.ws.update()
+            self._after_update(changed)
+        finally:
+            self._restoring = False
+        self.history.clear()
+
+    def capture_view(self) -> None:
+        """Store the current camera so saving keeps it."""
+        view = self.canvas.view
+        self.doc.view2d.cx = view.cx
+        self.doc.view2d.cy = view.cy
+        self.doc.view2d.sx = view.sx
+        self.doc.view2d.sy = view.sy
+
     # -- document editing ---------------------------------------------------------
 
     def _new_item(self, index: int | None = None, text: str = "") -> ExpressionItem:
@@ -211,8 +383,12 @@ class Controller(QtCore.QObject):
 
     def _on_text(self, id: int, text: str) -> None:
         item = self.doc.item(id)
+        if item is not None and item.text == text:
+            return
+        self._before(("text", id))
         if item is not None:
             item.text = text
+        self._touch()
         self._sync_timer.start(DEBOUNCE_MS)
 
     def _push_all(self) -> None:
@@ -225,6 +401,8 @@ class Controller(QtCore.QObject):
                 self.ws.set_line(item.id, item.text)
 
     def _on_table_changed(self, id: int) -> None:
+        self._before(("table", id))
+        self._touch()
         self._sync_timer.start(DEBOUNCE_MS)
 
     def _sync_workspace(self) -> None:
@@ -305,7 +483,7 @@ class Controller(QtCore.QObject):
         ok = np.isfinite(x) & np.isfinite(y)
         if not ok.any():
             return
-        color = parse_hex(style.color)
+        color = self._color(style.color)
         dash_on, dash_off = _dash_params(style)
         segs = np.empty((0, 2, 2), dtype=np.float64)
         groups = np.empty((0,), dtype=np.int32)
@@ -362,6 +540,8 @@ class Controller(QtCore.QObject):
             self._handles[key] = Handle(key, float(x[row]), float(y[row]))
 
     def _on_enter(self, id: int) -> None:
+        self._before()
+        self._touch()
         self._sync_workspace()
         index = self.doc.index(id)
         item = self._new_item(index=index + 1)
@@ -378,8 +558,12 @@ class Controller(QtCore.QObject):
             if isinstance(item, TableItem):
                 return
             if item is None or item.text != "":
+                self._before()
                 self._clear_line(id)
+                self._touch()
             return
+        self._before()
+        self._touch()
         index = self.doc.index(id)
         removed = self.doc.item(id)
         column_ids = (
@@ -412,6 +596,8 @@ class Controller(QtCore.QObject):
             self._new_item()
 
     def _on_order_changed(self, ids: list[int]) -> None:
+        self._before()
+        self._touch()
         by_id = {item.id: item for item in self.doc.items}
         self.doc.items = [by_id[i] for i in ids if i in by_id]
         self.ws.set_order(
@@ -438,6 +624,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None or isinstance(item, TableItem):
             return
+        self._before()
+        self._touch()
         item.style.visible = not item.style.visible
         self.panel.set_style(id, item.style)
         if item.style.visible:
@@ -462,6 +650,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None:
             return
+        self._before()
+        self._touch()
         style.visible = item.style.visible
         style.point_shape = item.style.point_shape
         style.point_join = item.style.point_join
@@ -478,6 +668,8 @@ class Controller(QtCore.QObject):
         if info is None:
             return
         names = [name] if isinstance(name, str) else list(info.missing)
+        self._before()
+        self._touch()
         self._sync_workspace()
         for missing_name in names:
             item = self._new_item(text=f"{missing_name} = 1")
@@ -512,7 +704,22 @@ class Controller(QtCore.QObject):
             return info.node.left.name
         return None
 
+    def _on_slider_drag(self, id: int, started: bool) -> None:
+        """One undo step per drag: snapshot at grab, nothing until release."""
+        if started:
+            self._slider_group = id
+            self._before(("slider", id))
+        else:
+            self._slider_group = None
+            self.history.end_group()
+
     def _on_slider_value(self, id: int, value: float) -> None:
+        item = self.doc.item(id)
+        animate = item is not None and item.slider is not None and item.slider.playing
+        if not animate and self._slider_group is None:
+            self._before(("slider", id))  # typed value in the slider field
+        if self._slider_group is not None or animate:
+            self._touch()
         self.ws.set_number(id, value)
         name = self._slider_name(id)
         row = self.panel.row(id)
@@ -558,11 +765,14 @@ class Controller(QtCore.QObject):
             value = min(max(value, spec.min), spec.max)
             self._on_slider_value(id, value)
         slider_row.set_spec(spec, self._slider_value(id))
+        self._touch()
 
     def _on_slider_play(self, id: int, playing: bool) -> None:
         item = self.doc.item(id)
         if item is None or item.slider is None:
             return
+        self._before()
+        self._touch()
         item.slider.playing = playing
         if playing:
             self._play_dirs[id] = 1
@@ -573,12 +783,16 @@ class Controller(QtCore.QObject):
     def _on_slider_mode(self, id: int, mode: str) -> None:
         item = self.doc.item(id)
         if item is not None and item.slider is not None:
+            self._before()
             item.slider.mode = mode
+            self._touch()
 
     def _on_slider_speed(self, id: int, speed: float) -> None:
         item = self.doc.item(id)
         if item is not None and item.slider is not None:
+            self._before()
             item.slider.speed = speed
+            self._touch()
 
     def _play_tick(self) -> None:
         now = time.monotonic()
@@ -716,6 +930,10 @@ class Controller(QtCore.QObject):
         xmin, ymin, xmax, ymax = view.bounds()
         return (xmin, ymin, xmax, ymax, view.sx, view.sy)
 
+    def _axes(self) -> tuple[bool, bool]:
+        view = self.canvas.view
+        return (view.log_x, view.log_y)
+
     def _resample(self, ids: set[int]) -> None:
         for id in ids:
             info = self.ws.info(id)
@@ -738,7 +956,8 @@ class Controller(QtCore.QObject):
             seq = self._seq[id] = self._seq.get(id, 0) + 1
             try:
                 built = build_job(
-                    self.ws, item, info, seq, self._view_state(), self._coarse
+                    self.ws, item, info, seq, self._view_state(), self._coarse,
+                    axes=self._axes(), angle_scale=builtins.angle_scale(),
                 )
             except MathError:
                 built = None
@@ -840,7 +1059,7 @@ class Controller(QtCore.QObject):
             return
         kind = info.result.plot_as or info.kind
         if isinstance(payload, StatPlotSpec):
-            color = parse_hex(item.style.color)
+            color = self._color(item.style.color)
             if payload.segs.shape[0]:
                 self._specs[id] = [
                     CurveSpec(
@@ -865,7 +1084,7 @@ class Controller(QtCore.QObject):
                     CurveSpec(
                         segs=payload.curve.segs,
                         groups=payload.curve.groups,
-                        color=parse_hex(item.style.color),
+                        color=self._color(item.style.color),
                         width_px=item.style.width,
                         opacity=item.style.opacity,
                         dash_on=dash_on,
@@ -880,7 +1099,7 @@ class Controller(QtCore.QObject):
                 CurveSpec(
                     segs=payload.segs,
                     groups=payload.groups,
-                    color=parse_hex(item.style.color),
+                    color=self._color(item.style.color),
                     width_px=item.style.width,
                     opacity=item.style.opacity,
                     dash_on=dash_on,
@@ -898,13 +1117,13 @@ class Controller(QtCore.QObject):
                 self._point_specs[id] = PointSpec(
                     points=payload.points,
                     shape="circle",
-                    color=parse_hex(item.style.color),
+                    color=self._color(item.style.color),
                     opacity=item.style.opacity,
                     radius_px=DEGENERATE_DOT_PX,
                 )
         elif isinstance(payload, RegionResult):
             self._specs[id] = self._border_specs(item, payload)
-            color = parse_hex(item.style.color)
+            color = self._color(item.style.color)
             opacity = REGION_OPACITY * item.style.opacity
             if payload.tri is not None and payload.tri.size:
                 self._regions[id] = RegionSpec(
@@ -927,7 +1146,7 @@ class Controller(QtCore.QObject):
             CurveSpec(
                 segs=payload.segs,
                 groups=payload.groups,
-                color=parse_hex(item.style.color),
+                color=self._color(item.style.color),
                 width_px=item.style.width,
                 opacity=item.style.opacity,
                 dash_on=dash_on,
@@ -952,7 +1171,7 @@ class Controller(QtCore.QObject):
                 CurveSpec(
                     segs=segs,
                     groups=groups,
-                    color=parse_hex(item.style.color),
+                    color=self._color(item.style.color),
                     width_px=item.style.width,
                     opacity=item.style.opacity,
                     dash_on=dash_on,
@@ -969,7 +1188,7 @@ class Controller(QtCore.QObject):
             segs = np.stack([pts[:-1], pts[1:]], axis=1)
             groups = np.zeros(segs.shape[0], np.int32)
             join = CurveSpec(
-                segs=segs, groups=groups, color=parse_hex(style.color),
+                segs=segs, groups=groups, color=self._color(style.color),
                 width_px=style.width, opacity=style.opacity,
             )
         tri = None
@@ -980,7 +1199,7 @@ class Controller(QtCore.QObject):
         return PointSpec(
             points=pts,
             shape=style.point_shape,
-            color=parse_hex(style.color),
+            color=self._color(style.color),
             opacity=style.opacity,
             tri=tri,
             join=join,
@@ -1073,6 +1292,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None:
             return
+        self._before()
+        self._touch()
         item.t_min = lo.strip() or None
         item.t_max = hi.strip() or None
         self._resample({id})
@@ -1081,6 +1302,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None:
             return
+        self._before()
+        self._touch()
         item.label = text.strip() or None
         self._refresh_labels()
 
@@ -1088,6 +1311,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None:
             return
+        self._before()
+        self._touch()
         item.style.point_shape = shape
         item.style.point_join = join
         item.style.point_fill = fill
@@ -1126,6 +1351,7 @@ class Controller(QtCore.QObject):
         return Handle(id, float(x), float(y))
 
     def _on_handle_grabbed(self, key: object) -> None:
+        self._before(("point", key))
         if isinstance(key, int):
             self._drag_modes = self._drag_modes_map.get(key)
         elif isinstance(key, tuple):
@@ -1152,6 +1378,8 @@ class Controller(QtCore.QObject):
 
     def _on_handle_released(self, key: object) -> None:
         self._drag_modes = None
+        self.history.end_group()
+        self._touch()
 
     def _move_table_point(self, key: tuple, wx: float, wy: float) -> None:
         """Write a dragged table point back into its cells (respecting the
@@ -1204,6 +1432,8 @@ class Controller(QtCore.QObject):
 
     def new_table(self) -> None:
         """Insert an empty table after the last row."""
+        self._before()
+        self._touch()
         self._sync_timer.stop()
         item = self.doc.add_table(index=len(self.doc.items), columns=2)
         self.panel.sync_rows(self.doc.items)
@@ -1216,6 +1446,8 @@ class Controller(QtCore.QObject):
 
     def randomize_numbers(self) -> None:
         """The ``random(dist, n)`` command draws again: raise the seed."""
+        self._before()
+        self._touch()
         self.doc.random_seed += 1
         self.ws.set_seed(self.doc.random_seed)
         changed = self.ws.update()
@@ -1225,6 +1457,8 @@ class Controller(QtCore.QObject):
         """Add a table filled from CSV / spreadsheet text."""
         from .table_row import MAX_TABLE_ROWS, split_csv
 
+        self._before()
+        self._touch()
         headers, rows = split_csv(text)
         columns = max(len(headers), 2)
         self._sync_timer.stop()
@@ -1255,6 +1489,8 @@ class Controller(QtCore.QObject):
         text = (
             f"{strings.REG_RESIDUALS_NAME} = {node.left.name} - ({to_text(model)})"
         )
+        self._before()
+        self._touch()
         self._sync_workspace()
         new_item = self._new_item(index=self.doc.index(id) + 1, text=text)
         self.ws.set_line(new_item.id, text)
@@ -1326,6 +1562,77 @@ class Controller(QtCore.QObject):
         self._trace_grid_px = None
         self._trace_t = None
         self.canvas.set_trace(None)
+
+    # -- data for the export dialogs (phase 8) -----------------------------------
+
+    def export_data(self) -> dict:
+        """Current geometry in draw order, for the SVG writer."""
+        order = self._draw_order()
+        return {
+            "curves": [s for i in order for s in self._specs.get(i, ())],
+            "regions": [self._regions[i] for i in order if i in self._regions],
+            "points": [self._point_specs[i] for i in order if i in self._point_specs],
+        }
+
+    def export_targets(self) -> list[tuple[str, object]]:
+        """(label, target) choices for the CSV export dialog."""
+        targets: list[tuple[str, object]] = []
+        for i, item in enumerate(self.doc.items, start=1):
+            if isinstance(item, TableItem):
+                if item.columns:
+                    targets.append(
+                        (strings.EXPORT_TARGET_TABLE.format(n=i), item)
+                    )
+            elif item.text.strip() and self._is_drawable(self.ws.info(item.id)):
+                targets.append((strings.EXPORT_TARGET_CURVE.format(
+                    n=i, text=item.text.strip()
+                ), item.id))
+        return targets
+
+    def csv_text(self, target: object) -> str:
+        """CSV text for one export target (a table item or a curve id)."""
+        if isinstance(target, TableItem):
+            return self._table_csv(target)
+        return self._curve_csv(int(target))
+
+    @staticmethod
+    def _table_csv(item: TableItem) -> str:
+        def cell(text: str) -> str:
+            text = text.strip()
+            if any(ch in text for ch in ',;"\n'):
+                return '"' + text.replace('"', '""') + '"'
+            return text
+
+        lines = [",".join(cell(c.header) for c in item.columns)]
+        for row in item.rows:
+            if not any(cell(c) for c in row):
+                continue
+            lines.append(",".join(cell(c) for c in row))
+        return "\n".join(lines) + "\n"
+
+    def _curve_csv(self, id: int) -> str:
+        payload = self._geoms.get(id)
+        if not isinstance(payload, CurveResult) or payload.segs.shape[0] == 0:
+            return ""
+        lines: list[str] = []
+        segs, groups = payload.segs, payload.groups
+        run_break = np.r_[True, groups[1:] != groups[:-1]]
+        run_end = np.r_[groups[1:] != groups[:-1], True]
+        for i in np.nonzero(run_break)[0]:
+            end = int(np.nonzero(run_end[i:])[0][0]) + i
+            pts = np.vstack([segs[i : end + 1, 0, :], segs[end, 1]])
+            for x, y in pts:
+                lines.append(f"{x:.10g},{y:.10g}")
+            lines.append("")  # blank line between polylines
+        return "\n".join(lines) + "\n"
+
+
+def _positive_value(text: str) -> float | None:
+    """A manual grid step or limit text evaluated; ``None`` if unusable."""
+    if not text or not text.strip():
+        return None
+    value = eval_text(text, float("nan"))
+    return value if math.isfinite(value) and value > 0.0 else None
 
 
 def _header_is_expression(header: str) -> bool:
