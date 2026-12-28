@@ -80,10 +80,9 @@
   opacity=0.25)`; `snap = (cx, cy, sx, sy, width_px, height_px)` = vista al
   momento del campionamento della maschera.
 - `RegionRenderer`: `begin_frame()`, `create_mask_texture(w,h)`, `draw_mask
-  (pass, texture, base, slope, color)`: quad a tutto schermo che campiona la
-  maschera r8unorm (lineare, alpha premoltiplicato);
-  `mask_uv_transform(snap, cx, cy, sx, sy, width_px, height_px) -> (base,
-  slope)`: la maschera segue pan/zoom senza ricostruirla.
+  (pass, texture, base, slope, color)`: quad a tutto schermo sulla maschera
+  r8unorm (lineare, alpha premoltiplicato); `mask_uv_transform(snap, cx, cy,
+  sx, sy, width_px, height_px)`: la maschera segue pan/zoom senza rifarla.
 
 ### render/lines2d · composite2d · view2d · points2d (invariati dalla fase 5)
 - `LineRenderer`, `CurveSpec`, `Composite2D`, `View2D`, `PointRenderer`, `FillRenderer`, `PointSpec` come prima.
@@ -92,8 +91,8 @@
 - `CurveResult(segs, groups, t)`, `PointResult(points)`, `ImplicitResult(segs,
   groups, points, status)`, `RegionResult(tri, mask, snap, borders:
   list[(segs, groups, strict)], status)`, `Job(id, seq, compute)`,
-  `TraceInfo(kind, var, world)`, `Built(job, trace)`; `build_job(ws, item,
-  info, seq, view, coarse=False)`, `view = (xmin, ymin, xmax, ymax, sx, sy)`.
+  `TraceInfo`, `Built(job, trace)`; `build_job(ws, item, info, seq, view,
+  coarse=False)` con `view = (xmin, ymin, xmax, ymax, sx, sy)`.
 - `ComputeWorker(QThread)`: `result_ready(int id, int seq, object)`,
   `submit(job)` (scarta i vecchi), `forget(id)`, `stop()`; non tocca Qt.
 
