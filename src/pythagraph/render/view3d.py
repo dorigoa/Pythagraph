@@ -243,7 +243,8 @@ class View3D:
     # -- GPU upload helpers ---------------------------------------------------------
 
     def camera_uniform(self) -> np.ndarray:
-        """Camera block for the shaders (148 float32 = 592 bytes):
+        """Camera block for the shaders (52 float32 = 208 bytes; the GPU
+        buffers are padded to 592):
 
         ``view`` mat4x4, ``proj`` mat4x4, ``nmat`` mat3x3 (12 float, columns
         padded), ``box_min`` vec4, ``box_size`` vec4.  Matrices are

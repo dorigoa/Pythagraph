@@ -27,9 +27,9 @@ DEPTH_FORMAT = wgpu.TextureFormat.depth32float
 
 _COMMON = """
 struct Cam {
-    view: mat4x4f,
-    proj: mat4x4f,
-    nmat: mat3x4f,
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    nmat: mat3x4<f32>,
     box_min: vec4f,
     box_size: vec4f,
 };
@@ -224,7 +224,7 @@ class _BaseRenderer:
         self._size_px = (max(width_px, 1.0), max(height_px, 1.0))
 
     def set_camera(self, data: np.ndarray) -> None:
-        """Upload the 148-float camera block (:meth:`View3D.camera_uniform`)."""
+        """Upload the 52-float camera block (:meth:`View3D.camera_uniform`)."""
         self._device.queue.write_buffer(self.cam_buf, 0, data)
 
     def begin_frame(self) -> None:

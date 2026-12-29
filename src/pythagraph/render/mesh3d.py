@@ -31,9 +31,9 @@ DEPTH_FORMAT = wgpu.TextureFormat.depth32float
 
 WGSL = """
 struct Cam {
-    view: mat4x4f,
-    proj: mat4x4f,
-    nmat: mat3x4f,
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    nmat: mat3x4<f32>,
     box_min: vec4f,
     box_size: vec4f,
 };
@@ -71,8 +71,8 @@ fn vs(i: VIn) -> VOut {
     return o;
 }
 
-fn line_alpha(coord: vec3f, step: vec3f) -> f32 {
-    let q = coord / max(step, vec3f(1e-9));
+fn line_alpha(coord: vec3f, st: vec3f) -> f32 {
+    let q = coord / max(st, vec3f(1e-9));
     let d = abs(fract(q + 0.5) - 0.5);
     let fw = max(fwidth(q), vec3f(1e-6));
     let m = min(min(d.x / fw.x, d.y / fw.y), d.z / fw.z);

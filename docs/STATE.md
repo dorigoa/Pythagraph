@@ -32,8 +32,10 @@
   `world_to_box(arr)` / `box_to_world(arr)` (scatola = cubo [-1,1]³),
   `camera_basis()`, `mvp()`, `units_per_px()`, `project(world) ->
   (px, depth, vis)`, `project_box`, `orbit(dx,dy)`, `set_view(az,el)`,
-  `pan(dx,dy)`, `zoom(factor)`, `camera_uniform() -> float32[148]`
-  (view+proj trasposte, matrice normale 3×4, box_min, box_size).
+  `pan(dx,dy)`, `zoom(factor)`, `camera_uniform() -> float32[52]`
+  (view+proj trasposte, matrice normale 3×4, box_min, box_size; nel
+  WGSL i tipi matrice sono `mat4x4<f32>`: il build naga di wgpu 0.33
+  non conosce gli alias `mat4x4f`).
 
 ### render/box3d.py (puro NumPy)
 - `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
