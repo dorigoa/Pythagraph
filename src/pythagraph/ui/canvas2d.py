@@ -54,7 +54,10 @@ HOLD_MOVE_PX = 6.0  # motion that cancels the hold
 
 _LABEL_PX = 12
 
-# Theme-dependent colors: (clear, minor, major, axis, tick, trace text).
+FEATURE_RING_PX = 4.5  # radius of the notable-point rings
+FEATURE_PX = 8.0  # click tolerance around a notable point, logical pixels
+
+# Theme-dependent colors: (clear, minor, major, axis, tick, trace, feature).
 _LIGHT = {
     "clear": (1.0, 1.0, 1.0, 1.0),
     "minor": (0.87, 0.87, 0.89, 1.0),
@@ -62,6 +65,7 @@ _LIGHT = {
     "axis": (0.16, 0.16, 0.20, 1.0),
     "tick": QtGui.QColor(90, 90, 95),
     "trace": QtGui.QColor(20, 20, 26),
+    "feature": (0.42, 0.42, 0.46, 1.0),
 }
 _DARK = {
     "clear": (0.11, 0.11, 0.13, 1.0),
@@ -70,6 +74,7 @@ _DARK = {
     "axis": (0.85, 0.85, 0.88, 1.0),
     "tick": QtGui.QColor(170, 170, 178),
     "trace": QtGui.QColor(235, 235, 240),
+    "feature": (0.62, 0.62, 0.67, 1.0),
 }
 
 
@@ -157,6 +162,10 @@ class Canvas2D(QRenderWidget):
         self._point_labels: list[tuple[float, float, str]] = []  # world x, y
         self._handles: list[Handle] = []
         self._trace: tuple[float, float, str] | None = None  # physical px
+        # Phase 9: notable points of the selected curve (world) and the
+        # coordinate labels the user pinned with a click.
+        self._features: list[tuple[float, float]] = []
+        self._feature_labels: list[tuple[float, float, str]] = []
 
         # Phase-8 display options (applied by the controller from settings).
         self.options = scene2d.SceneOptions()
@@ -266,6 +275,27 @@ class Canvas2D(QRenderWidget):
         """The trace marker at physical pixel coordinates, or ``None``."""
         self._trace = None if px is None else (float(px), float(py), text)
         self.request_draw()
+
+    def set_features(self, points: list[tuple[float, float]]) -> None:
+        """Grey rings on the notable points (world coordinates)."""
+        self._features = points
+        self.request_draw()
+
+    def set_feature_labels(self, labels: list[tuple[float, float, str]]) -> None:
+        """Pinned coordinate labels (world x, y, text)."""
+        self._feature_labels = labels
+        self.request_draw()
+
+    def feature_at(self, px: float, py: float) -> int | None:
+        """Index of the notable point within ``FEATURE_PX`` of a press
+        given in physical pixels, or ``None``."""
+        if not self._features:
+            return None
+        pts = self.view.world_to_px(np.asarray(self._features, dtype=np.float64))
+        d = np.linalg.norm(pts - np.array([px, py], dtype=np.float64), axis=1)
+        best = int(np.argmin(d))
+        limit = FEATURE_PX * self.get_pixel_ratio()
+        return best if d[best] <= limit else None
 
     # -- event handlers ------------------------------------------------------
 
@@ -389,7 +419,53 @@ class Canvas2D(QRenderWidget):
                 scene2d.Label(tx / ratio + 10.0, ty / ratio - 10.0, text,
                               scene2d.LEFT, scene2d.BOTTOM, scene2d.KIND_TRACE)
             )
+        for wx, wy, text in self._feature_labels:
+            p = view.world_to_px(np.array([wx, wy]))
+            labels.append(
+                scene2d.Label(float(p[0]) / ratio + 10.0, float(p[1]) / ratio - 10.0,
+                              text, scene2d.LEFT, scene2d.BOTTOM, scene2d.KIND_TRACE)
+            )
         return labels
+
+    def _draw_features(
+        self,
+        enc: GPUEncoder,
+        texture: wgpu.GPUTexture,
+        view: View2D,
+        w_px: int,
+        h_px: int,
+    ) -> None:
+        """Grey rings for notable points, drawn after curves and points."""
+        if not self._features:
+            return
+        pts = view.world_to_px(np.asarray(self._features, dtype=np.float64))
+        pts = pts[np.isfinite(pts).all(axis=1)]
+        if pts.shape[0] == 0:
+            return
+        radius = FEATURE_RING_PX * self.get_pixel_ratio()
+        steps = 24
+        ang = np.linspace(0.0, 2.0 * math.pi, steps + 1)
+        offsets = np.stack([np.cos(ang), np.sin(ang)], axis=1) * radius  # (s+1, 2)
+        rings = pts[:, None, :] + offsets[None, :, :]  # (n, s+1, 2)
+        segs = np.stack([rings[:, :-1], rings[:, 1:]], axis=2)  # (n, s, 2, 2)
+        flat = segs.reshape(-1, 2, 2)
+        rp = enc.begin_render_pass(
+            color_attachments=[
+                {
+                    "view": texture.create_view(),
+                    "load_op": "load",
+                    "store_op": "store",
+                }
+            ]
+        )
+        self._lines.set_size(w_px, h_px)
+        self._lines.draw(
+            rp,
+            np.ascontiguousarray(flat, np.float32),
+            self._colors()["feature"],
+            1.4 * self.get_pixel_ratio(),
+        )
+        rp.end()
 
     def draw(self) -> None:
         ratio = self._sync_size()
@@ -458,6 +534,7 @@ class Canvas2D(QRenderWidget):
             self._draw_curve(enc, texture, spec, segs32, arc32, view, w_px, h_px)
 
         self._draw_points(enc, texture, view, w_px, h_px)
+        self._draw_features(enc, texture, view, w_px, h_px)
         self._device.queue.submit([enc.finish()])
 
     def _draw_regions(

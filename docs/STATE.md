@@ -8,129 +8,115 @@
   ricorsiva, AST, nomi riservati, printer AST→testo.
 - Fase 3: valutazione vettoriale su NumPy, workspace con simboli, dipendenze,
   cache, classificazione di ogni riga.
-- Fase 4: pannello espressioni (righe trascinabili, stile, slider), documento
-  `core/document.py`, campionamento uniforme e disegno curve su GPU.
-- Fase 5: campionamento adattivo, parametriche e polari, punti, maniglie,
+- Fase 4: pannello espressioni, documento `core/document.py`, disegno curve.
+- Fase 5: campionamento adattivo, parametriche/polari, punti, maniglie,
   trace, calcolo in thread con snapshot per riga.
-- Fase 6: implicite (marching squares + regula falsi + Gauss-Newton) e
-  disequazioni (strisce, maschera r8unorm, `{...}`).
-- Fase 7: tabelle, regressioni con R²/RMSE e residui; istogrammi/
-  dotplot/boxplot, distribuzioni `.pdf`/`.cdf`, `random(dist, n)`.
-- Fase 8: documenti `.pygraph` (salva/apri/recenti/autosave/recupero),
-  annulla/ripeti a istantanee, esportazione PNG/SVG/CSV/appunti,
-  impostazioni del grafico (limiti, passi, π, log, polare, unità angoli,
-  tema chiaro/scuro, scale testo/spessore).
+- Fase 6: implicite (marching squares + regula falsi) e disequazioni.
+- Fase 7: tabelle, regressioni R²/RMSE, istogrammi/dotplot/boxplot,
+  distribuzioni `.pdf`/`.cdf`, `random(dist, n)`.
+- Fase 8: `.pygraph` (salva/apri/recenti/autosave), undo/redo, export
+  PNG/SVG/CSV/appunti, impostazioni, tema.
+- Fase 9: derivate simboliche con ripiego numerico, integrali Gauss-Kronrod
+  7-15 (tanh-sinh di riserva, somma cumulativa per `int(t=0,x,·)`), punti
+  notevoli con cerchietti grigi ed etichette fissabili con le coordinate.
 
-## Interfacce pubbliche (solo le aggiunte della fase 8)
+## Interfacce pubbliche (principali; fase 9 in cima)
 
-### core/document.py
-- `GraphSettings` (dataclass, dentro `Document`): `show_grid`, `show_numbers`,
-  `show_axes`, `show_arrows`, `x_label`, `y_label`, `x_min/x_max/y_min/y_max`
-  (testi di espressione, vuoti = automatici), `same_scale`, `lock_view`,
-  `step_x/step_y` (testi, vuoti = automatico), `log_x`, `log_y`, `polar`,
-  `polar_deg`, `angle_unit` ("rad"|"deg"), `text_scale`, `width_scale`.
-- `Document`: + `settings: GraphSettings`, `reserved: dict` (chiavi JSON
-  sconosciute da riscrivere), `item_extras: dict[id, dict]`, `foreign_items:
-  list[dict]`; `adopt(other)` copia i dati in posto (usata da undo/apri).
+### core/differentiate.py
+- `differentiate(node, var, context=None, order=1) -> Node|None`: derivata
+  `order`-esima (1–4); `context` = defs `nome → (parami, corpo)` o
+  `Workspace`; `None` = ripiego numerico. Cache per (nodo, var, ordine, defs,
+  unità angoli); oltre 5 000 nodi → `None`.
 
-### core/serialize.py (nessun Qt)
-- `FORMAT`, `VERSION=1`, `SUFFIX=".pygraph"`, `FILE_FILTER`,
-  `SerializeError(message)`; `dump_payload(doc)`, `dump_text(doc,
-  autosave_of=None)`, `save(doc, path, autosave_of=None)` (atomico:
-  `mkstemp` stessa cartella + `os.replace`), `apply_payload(payload, doc) ->
-  str|None` (avviso versione), `load(path) -> (Document, avviso)`,
-  `autosave_of(payload)`. NaN/inf → `null`; numeri = `repr` Python.
+### core/simplify.py
+- `simplify(node)`, `node_count(node)`, `fold_constant(node) -> float|None`,
+  `is_constant(node)`. `0*a → 0` solo se `a` sempre definito, altrimenti
+  `Restrict(0, a<=a)`.
 
-### core/builtins.py
-- `set_angle_unit("rad"|"deg")` (globale, letto a ogni chiamata) e
-  `angle_scale()` → radianti per unità utente; trig e archinverse avvolte.
+### core/calculus.py
+- `kronrod_integral(evaluate, body, var, env, low, high) -> Value`: GK7-15
+  adattivo (tol 1e-10 rel / 1e-12 abs, max 2 000 suddivisioni per campione),
+  estremi infiniti con `t=u/(1-u²)`, ordine scambiato → segno, tanh-sinh per
+  campioni lenti, `NaN` se non converge, `MathError` se nessun campione
+  converge; percorso cumulativo quando `low` è costante, `high` ordinato e
+  l'integranda dipende solo da `var`.
+- `numerical_derivative(evaluate, body, var, env, order)`: stencil centrali
+  + Richardson, ordini 1–4.
 
-### render/view2d.py
-- `to_axis(value, log)` / `from_axis(value, log)`; `View2D`: + `log_x`,
-  `log_y`, `set_log(a, b)`, `axis_cx()/axis_cy()`, `clone_size(w, h)`,
-  `set_window(xmin, xmax, ymin, ymax)`, `force_same_scale()`; pan/zoom/
-  conversioni in spazio-asse (log10).
+### core/evaluator.py, core/workspace.py
+- `Env(..., deriver=None)`: gancio `Deriver = (Node, var, order) → Node|None`
+  propagato da `child()`; `Derivative`/`Prime` → `_derive` (simbolico poi
+  numerico; `Prime` oltre ordine 4 → `MathError`).
+- `Workspace.function_defs() -> {nome: (parami, corpo)}`,
+  `Workspace.deriver()` installato negli `Env` di `value/plot_value`.
 
-### render/grid2d.py
-- `log_major/log_minor/log_label`, `pi_fraction(value) -> Fraction|None`,
-  `pi_label(value)`.
-
-### render/scene2d.py (nessun Qt)
-- `SceneOptions`, `Label(x, y, text, halign, valign, kind)`, costanti
-  LEFT/CENTER/RIGHT, TOP/MIDDLE/BOTTOM, `KIND_POINT/KIND_TRACE`;
-  `build_scene(view, ratio, opts, extra_labels=None) -> Scene(minor, major,
-  axes, labels)` — griglia cartesiana/polare, log, passi manuali con π,
-  frecce, etichette.
+### sampling/features.py (puro, senza Qt)
+- `Feature(kind, x, y, text)`, costanti `ZERO/YINT/MAXIMUM/MINIMUM/END/
+  HOLE/CROSS`; `find_curve_features(f, df, tmin, tmax, px, to_xy)`,
+  `find_intersections(f, g, ...)`, `format_number`, `point_text`,
+  `identity_xy`/`swap_xy`. Fusione <3 px, max 100 per curva.
 
 ### ui/
-- `theme.py`: `LIGHT/DARK/SYSTEM`, `system_is_dark(app)`, `apply_theme(app,
-  mode) -> bool (dark)`, `lighten_hex(color, amount=0.22)`.
-- `history.py`: `History` (`MAX_STEPS=200`, `GROUP_SECONDS=1.0`), `before(doc,
-  key=None)`, `end_group()`, `undo(doc)/redo(doc) -> Document|None`,
-  `can_undo/can_redo/clear`.
-- `canvas2d.py`: `set_dark`, `set_display_options(options, text_scale,
-  width_scale, same_scale, lock_view)`, `apply_view(cx, cy, sx, sy)`,
-  `render_offscreen(width_px, height_px, ratio, transparent) -> QImage`,
-  `theme_colors()`, proprietà `text_scale`, `width_scale`, attributo
-  `options: SceneOptions`.
-- `controller.py`: segnali + `document_modified`; `undo()/redo()`,
-  `apply_settings()`, `sync_settings()`, `update_settings(settings)`,
-  `load_document(doc)`, `new_document()`, `capture_view()`, `set_dark(dark)`,
-  `export_data()`, `export_targets()`, `csv_text(target)`.
-- `export.py`: `export_png(canvas, parent)`, `export_svg(canvas, controller,
-  parent)`, `copy_image(canvas)`, `export_csv(controller, parent, base)`,
-  `build_svg(canvas, controller)`.
-- `settings_dialog.py`: `SettingsDialog(settings, parent)` → `settings()`.
-- `compute.build_job(..., axes=(log_x, log_y), angle_scale=...)`;
-  sampling: `sample_explicit_y/x(..., log_x, log_y)`,
-  `sample_parametric(..., log_x, log_y)`, `sample_polar(..., angle_scale,
-  log_x, log_y)`, `polar_period(rf, samples=64, angle_scale=1.0)`,
-  `mask_grid(..., log_x, log_y)`.
+- `compute.build_feature_job(ws, info, seq, view, axes, partners) -> Job|None`
+  (id = `FEATURE_ID_BASE + id`), `ComputeWorker.submit(job, low=False)`:
+  i job a priorità bassa girano solo a coda curve vuota.
+- `controller`: selezione curva (`_selected_id`), `_request_features`,
+  etichette fissate `_pins`; `canvas2d`: `set_features(pts)`,
+  `set_feature_labels(labels)`, `feature_at(px, py)` (px fisici), anelli
+  grigi disegnati dopo le curve.
+- Fase 8 (in uso): `serialize`, `GraphSettings`, `View2D` log/assi,
+  `scene2d.build_scene`, `theme`, `History`, `export`, `SettingsDialog`,
+  `controller.undo/redo/update_settings/export_*`.
 
 ## Decisioni
 
-- Branch `fase-8` creato da `fase-7` (`main` è ferma alla fase 3).
-- Spazio-asse = coordinate log10 quando l'asse è log: `View2D` converte,
-  i sampler ricevono bordi/àncore in spazio-asse (passi uniformi = uniformi
-  in pixel), la funzione è valutata in mondo e l'output convertito in log;
-  coordinate non positive → NaN (regioni vuote). Il trace resta in mondo.
-- Gli snap delle maschere (disequazioni) sono salvati in spazio-asse; il
-  canvas passa `view.axis_cx()/axis_cy()` alla trasformativa della maschera.
-- Undo a istantanee (deepcopy del documento) con raggruppamento per
-  (chiave-operazione, 1 s): digitazione stessa riga, trascinamento slider o
-  punto (passo unico: `sliderPressed`/`sliderReleased`, maniglia
-  grabbed/released); l'animazione slider non chiama `before()`; la vista non
-  è nella cronologia. `Ctrl+Z` dell'app vince sugli editor (scorciatoia a
-  livello finestra + undo interno disattivato nei widget).
-- File: elementi con `type` esplicito; chiavi ignote → `reserved`, campi
-  ignoti → `item_extras`, tipi sconosciuti → `foreign_items` (accodati al
-  riscrittura). L'`autosave` è una chiave `{"path": ...}` scartata in lettura.
-- Recupero: il file di autosave viene cancellato alla chiusura pulita; se
-  esiste all'avvio si propone il ripristino (CLAUDE: niente test, solo
-  rilevazione da file residuo).
-- Tema: palette Fusion; i colori curva sono schiariti solo in
-  visualizzazione (`Controller._color`), il documento tiene l'hex originale.
-  Tema e geometria finestra in `QSettings`, impostazioni grafiche nel
-  documento.
-- PNG: readback wgpu 0.33 `map_sync("READ")/read_mapped()/unmap()`,
-  `bytes_per_row` multiplo di 256, limiti a `max_texture_dimension_2d`;
-  etichette QPainter sull'immagine letta dalla GPU.
-- SVG: `path` per le curve, triangoli delle disequazioni come `path` di
-  triangoli, maschere incorporate come PNG base64 `<image>`; l'export usa
-  la vista corrente.
+- Branch `fase-9` creato da `fase-8` (`main` è ferma alla fase 3).
+- Derivata: definita dalla fase 9. Il gancio `deriver` arriva dal
+  `Workspace`, che passa le definizioni utente (variabili = parami vuoti):
+  la sostituzione delle definizioni rende correta la derivata anche quando
+  `x` dipende da variabili; i parametri di regressione restano costanti.
+  Lo spazio delle funzioni ricorsive/casuali/liste torna `None` →
+  Richardson sul posto.
+- Gradi: `sin` ecc. producono `k·cos(u)·u'` (il `cos` resta in unità
+  utente); le arcinverse `F'(u)/k`; le iperboliche non hanno fattore `k`
+  (coerente con `builtins._ANGLE_INPUT/_ANGLE_OUTPUT`).
+- Integrali: l'integranda è valutata in blocchi di 8 campioni; il
+  raffinamento è vettoriale sugli intervalli (matrici `(m,B)` con NaN di
+  riempimento). Un campione che non accumula nulla dopo 4 round è passato
+  subito al tanh-sinh (poli/frontiere). I nodi GK non toccano gli estremi:
+  singolarità integrabili convergono.
+- Integrale divergente: NaN per i campioni che non convergono; messaggio
+  `l'integrale non converge` solo se nessuno converge.
+- Percorso cumulativo: `free_names(body) ⊆ {var} ∪ costanti`, `low`
+  costante, `high` strettamente monotono (la griglia dei campioni di
+  `EXPLICIT_Y` lo è).
+- Punti notevoli: cercati in spazio-asse (assi log inclusi; gli zeri e gli
+  estremi sono preservati dal cambio monotono di variabile), valori y in
+  mondo; su asse log l'intercetta `x=1` dell'asse log non è mostrata come
+  `YINT`. Cerchietti solo sulla curva selezionata (la selezione resta dopo
+  il rilascio); la pressione prolungata su un punto fissa/libera
+  l'etichetta; l'etichetta `"(x, y)"` aggiunge `≈ forma esatta` quando il
+  valore coincide entro 1e-12 relativo con intero, frazione (den ≤ 100) o
+  multiplo semplice di π.
+- Intersezioni curva-curva: solo tra curve con lo stesso parametro
+  (due `EXPLICIT_Y` o due `EXPLICIT_X`), calcolate dal job della curva
+  selezionata contro le `TraceInfo` delle altre.
 
 ## Problemi noti
 
-- `controller.py` ~1650 righe, `compute.py` ~900, `canvas2d.py` ~770: da
-  dividere in una fase successiva.
-- SVG: le maschera incorporata è posizionata con lo snap della vista al
-  campionamento; se la vista è cambiata senza ricampionamento la regione
-  può essere spostata rispetto allo schermo.
-- Etichette dei punti e trace non finiscono nell'SVG (overlay, non scena).
-- Limiti manuali non validi: ignorati in silenzio (la casella resta nel file).
-- Scala log: zeri/poli sulle frontiere log producono segmenti lunghi; le
-  potenze di 10 oltre 1e±280 non sono rappresentabili (LOG_FLOOR).
-- Il passo griglia in π vale solo su assi lineari; griglia polare con assi
-  log non disponibile (la polare sostituisce la griglia solo lineare).
-- L'avviso "versione più recente" confronta solo il numero intero `version`.
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
+- `0*a → 0` usa `a<=a` come dominio: `a=inf` resta definito (già vero nel
+  prodotto), `a` che segnala un errore propaga comunque l'errore.
+- `log_b`/`ln_b` con base da una variabile: `differentiate` riconosce solo
+  basi numeriche, altrimenti ripiego numerico (corretto ma meno preciso).
+- Sommatorie con `prod` non derivabili simbolicamente → numerico.
+- Integrali parzialmente divergenti: i campioni NaN non mostrano un avviso
+  di riga (solo il messaggio quando nessuno converge).
+- Buchi rilevati solo se il punto non definito cade su un campione della
+  griglia (~2 px).
+- Richiesta feature: `builtins.angle_scale()` è letta nel thread di lavoro;
+  se l'unità angoli cambia durante un job in coda, il simbolo può nascere
+  con il fattore vecchio (il job successivo lo corregge).
+- `controller.py` ~1800 righe, `compute.py` ~1080, `canvas2d.py` ~860: da
+  dividere in una fase successiva. Le etichette fissate non finiscono
+  nell'SVG (overlay come i trace).

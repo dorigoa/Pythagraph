@@ -35,14 +35,22 @@ from ..core.ast import (
     walk,
 )
 from ..core.classify import LineKind, free_names
+from ..core.differentiate import differentiate
 from ..core.document import ExpressionItem
 from ..core.errors import MathError
 from ..core.evaluator import SAMPLED_SET, Env, evaluate
 from ..core.parser import parse
+from ..core.simplify import simplify
 from ..core.values import Value, expect_number, expect_point, number
 from ..core.workspace import LineInfo, Workspace
 from ..sampling.adaptive import MARGIN_PX, SamplingCancelled
 from ..sampling.explicit import sample_explicit_x, sample_explicit_y
+from ..sampling.features import (
+    YINT,
+    Feature,
+    find_curve_features,
+    find_intersections,
+)
 from ..sampling.implicit import DRAG_CELL_PX, FINAL_CELL_PX, sample_implicit
 from ..sampling.parametric import polar_period, sample_parametric, sample_polar
 from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
@@ -50,6 +58,9 @@ from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
 MAX_INLINE_NODES = 30_000
 MAX_POINTS = 50_000
 POLAR_DEFAULT_SPAN = 12.0 * math.pi  # radians, converted to the angle unit
+# Feature requests share the worker queue with curve jobs under a distinct
+# id, so the per-line "newest wins" bookkeeping stays independent.
+FEATURE_ID_BASE = 1_000_000_000
 
 # View state the worker needs: world bounds and units per physical pixel.
 ViewState = tuple[float, float, float, float, float, float]
@@ -819,26 +830,152 @@ def build_job(
     return Built(Job(info.id, seq, compute), trace)
 
 
+# -- notable points ----------------------------------------------------------
+
+
+def _row0_fn(node: Node, gsnap: dict[str, Value], var: str) -> Callable:
+    """Scalar curve: first output row of the node over ``var`` samples."""
+
+    def f(t: np.ndarray) -> np.ndarray:
+        with np.errstate(all="ignore"):
+            data = expect_number(evaluate(node, Env({var: t}, globals=gsnap)))
+        arr = np.asarray(data, dtype=np.float64)
+        return arr[0] if arr.ndim == 2 else arr.reshape(-1)
+
+    return f
+
+
+def _richardson_fn(f: Callable[[np.ndarray], np.ndarray]) -> Callable:
+    """Numeric derivative fallback for a 1-D curve in the parameter."""
+
+    def d(ts: np.ndarray) -> np.ndarray:
+        ts = np.asarray(ts, dtype=np.float64)
+        h = np.finfo(np.float64).eps ** (1.0 / 3.0) * np.maximum(1.0, np.abs(ts))
+
+        def dd(hh: np.ndarray) -> np.ndarray:
+            with np.errstate(all="ignore"):
+                return (f(ts + hh) - f(ts - hh)) / (2.0 * hh)
+
+        with np.errstate(all="ignore"):
+            return (4.0 * dd(0.5 * h) - dd(h)) / 3.0
+
+    return d
+
+
+def _axis_log(ts: np.ndarray, log: bool) -> np.ndarray:
+    ts = np.asarray(ts, dtype=np.float64)
+    return np.power(10.0, np.clip(ts, -290.0, 290.0)) if log else ts
+
+
+def _partner_fn(trace: TraceInfo, axes: Axes) -> Callable:
+    """A partner curve as ``param -> first row``, reading axis parameters."""
+    log = axes[0] if trace.kind is LineKind.EXPLICIT_Y else axes[1]
+    row = 1 if trace.kind is LineKind.EXPLICIT_Y else 0
+
+    def g(ts: np.ndarray) -> np.ndarray:
+        pts = trace.world(_axis_log(ts, log))
+        return np.asarray(pts, dtype=np.float64)[0, row]
+
+    return g
+
+
+def build_feature_job(
+    ws: Workspace,
+    info: LineInfo,
+    seq: int,
+    view: ViewState,
+    axes: Axes = (False, False),
+    partners: list[TraceInfo] | None = None,
+) -> Job | None:
+    """Snapshot job for the notable points of one explicit curve, in the
+    current view.  The search runs in axis coordinates (log axes included)
+    and results are returned as world-coordinate ``Feature`` objects."""
+    kind = info.result.plot_as or info.kind
+    if kind not in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
+        return None
+    node = ws.value_node(info.id)
+    if node is None:
+        return None
+    params = ws.params(info.id)
+    var = params[0] if params else ("x" if kind is LineKind.EXPLICIT_Y else "y")
+    gsnap = _globals_snapshot(ws)
+    defs = ws.function_defs()
+    try:
+        node = _inline_variables(node, _var_nodes(ws))
+    except MathError:
+        return None
+    xmin, ymin, xmax, ymax, sx, sy = view
+    log_x, log_y = axes
+    if kind is LineKind.EXPLICIT_Y:
+        lo, hi, px, log_p = _ax(xmin, log_x), _ax(xmax, log_x), sx, log_x
+    else:
+        lo, hi, px, log_p = _ax(ymin, log_y), _ax(ymax, log_y), sy, log_y
+
+    def to_xy(t: float, h: float) -> tuple[float, float]:
+        if kind is LineKind.EXPLICIT_Y:
+            return (math.pow(10.0, t) if log_x else t, h)
+        return (h, math.pow(10.0, t) if log_y else t)
+
+    def compute(cancel: Callable[[], bool]) -> list[Feature]:
+        if cancel():
+            raise SamplingCancelled
+        f_world = _row0_fn(node, gsnap, var)
+
+        def f_axis(ts: np.ndarray) -> np.ndarray:
+            return f_world(_axis_log(ts, log_p))
+
+        sym = simplify(differentiate(node, var, defs))
+        if sym is not None:
+            d_world = _row0_fn(sym, gsnap, var)
+
+            def df_axis(ts: np.ndarray) -> np.ndarray:
+                with np.errstate(all="ignore"):
+                    base = d_world(_axis_log(ts, log_p))
+                    if log_p:
+                        return base * (math.log(10.0) * _axis_log(ts, True))
+                    return base
+
+        else:  # recursion, randomness, list functions: numeric derivative
+            df_axis = _richardson_fn(f_axis)
+        found = find_curve_features(f_axis, df_axis, lo, hi, px, to_xy)
+        if kind is LineKind.EXPLICIT_Y and log_x:
+            # Axis 0 is x = 1 on a logarithmic axis: not an axis crossing.
+            found = [ft for ft in found if ft.kind != YINT]
+        for trace in partners or []:
+            if cancel():
+                raise SamplingCancelled
+            if trace.kind is not kind:
+                continue  # intersections need a shared parameter
+            found = found + find_intersections(
+                f_axis, _partner_fn(trace, axes), lo, hi, px, to_xy
+            )
+        return found
+
+    return Job(FEATURE_ID_BASE + info.id, seq, compute)
+
+
 # -- worker -----------------------------------------------------------------
 
 
 class ComputeWorker(QtCore.QThread):
-    """One worker thread: newest request per line wins."""
+    """One worker thread: newest request per line wins.  Feature jobs sit
+    in a second queue and only run while the curve queue is empty."""
 
     result_ready = QtCore.Signal(int, int, object)  # id, seq, payload | None
 
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self._queue: queue.Queue[Job] = queue.Queue()
+        self._low: queue.Queue[Job] = queue.Queue()
         self._lock = threading.Lock()
         self._latest: dict[int, int] = {}
         self._stopping = threading.Event()
 
-    def submit(self, job: Job) -> None:
+    def submit(self, job: Job, low: bool = False) -> None:
         with self._lock:
             if job.seq >= self._latest.get(job.id, -1):
                 self._latest[job.id] = job.seq
-        self._queue.put(job)
+        (self._low if low else self._queue).put(job)
 
     def forget(self, id: int) -> None:
         with self._lock:
@@ -851,14 +988,24 @@ class ComputeWorker(QtCore.QThread):
 
     def run(self) -> None:  # noqa: N802 - Qt naming
         while not self._stopping.is_set():
-            for job in self._drain():
+            jobs = self._drain(self._queue, block=True)
+            if jobs:
+                for job in jobs:
+                    self._run_job(job)
+                continue
+            # No curve work: use the idle time for notable points.
+            idle = self._drain(self._low, block=True)
+            for job in idle:
+                if not self._queue.empty():
+                    break  # curve work came back: features can wait
                 self._run_job(job)
 
-    def _drain(self) -> list[Job]:
+    def _drain(self, q: queue.Queue[Job], block: bool) -> list[Job]:
         """Take everything queued, keeping only the newest job per line."""
         batch: dict[int, Job] = {}
+        first: Job | None = None
         try:
-            first = self._queue.get(timeout=0.1)
+            first = q.get(timeout=0.1) if block else q.get_nowait()
         except queue.Empty:
             return []
         pending: list[Job] | None = [first]
@@ -868,7 +1015,7 @@ class ComputeWorker(QtCore.QThread):
             pending = None
             while True:
                 try:
-                    job = self._queue.get_nowait()
+                    job = q.get_nowait()
                 except queue.Empty:
                     break
                 if pending is None:

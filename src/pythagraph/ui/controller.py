@@ -54,10 +54,12 @@ from ..render.fill2d import RegionSpec
 from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..render.scene2d import SceneOptions
+from ..sampling.features import Feature
 from ..sampling.triangulate import triangulate_polygon
 from . import strings, theme
 from .canvas2d import Canvas2D, Handle
 from .compute import (
+    FEATURE_ID_BASE,
     ComputeWorker,
     CurveResult,
     ImplicitResult,
@@ -65,6 +67,7 @@ from .compute import (
     RegionResult,
     RegressionResult,
     TraceInfo,
+    build_feature_job,
     build_job,
     eval_text,
 )
@@ -147,6 +150,13 @@ class Controller(QtCore.QObject):
         self._trace_id: int | None = None
         self._trace_grid_px: np.ndarray | None = None  # cached for nearest-t
         self._trace_t: np.ndarray | None = None
+
+        # Phase 9: notable points, the selected (last traced) curve and the
+        # coordinate labels pinned with a click.
+        self._features: dict[int, list[Feature]] = {}
+        self._feature_seq: dict[int, int] = {}
+        self._pins: dict[int, list[tuple[float, float, str]]] = {}
+        self._selected_id: int | None = None
         self._drag_modes: tuple[object, object] | None = None
         self._drag_modes_map: dict[int, tuple[object, object]] = {}
 
@@ -331,6 +341,10 @@ class Controller(QtCore.QObject):
     def load_document(self, doc: Document) -> None:
         """Replace the whole document (file opened or recovered)."""
         self._sync_timer.stop()
+        self._features.clear()
+        self._pins.clear()
+        self._selected_id = None
+        self._show_features()
         self._restoring = True
         try:
             self.doc.adopt(doc)
@@ -352,6 +366,10 @@ class Controller(QtCore.QObject):
         """Empty notebook, one blank row."""
         self._sync_timer.stop()
         self.doc.adopt(Document())
+        self._features.clear()
+        self._pins.clear()
+        self._selected_id = None
+        self._show_features()
         self._color_index = 0
         self._new_item()
         self._restoring = True
@@ -617,6 +635,14 @@ class Controller(QtCore.QObject):
         for one in ids:
             self._drag_modes_map.pop(one, None)
         self._worker.forget(id)
+        self._worker.forget(FEATURE_ID_BASE + id)
+        if self._selected_id == id:
+            self._selected_id = None
+        for feature_key in ([id] + list(column_ids)):
+            self._features.pop(feature_key, None)
+            self._feature_seq.pop(feature_key, None)
+            self._pins.pop(feature_key, None)
+        self._show_features()
 
     # -- style / visibility ---------------------------------------------------------
 
@@ -636,6 +662,8 @@ class Controller(QtCore.QObject):
             self._point_specs.pop(id, None)
             self._regions.pop(id, None)
             self._handles.pop(id, None)
+            if self._selected_id == id:
+                self._set_selected(None)
             self._refresh_labels()
             self._emit()
 
@@ -943,8 +971,11 @@ class Controller(QtCore.QObject):
                 self._point_specs.pop(id, None)
                 self._regions.pop(id, None)
                 self._handles.pop(id, None)
+                self._forget_features(id)
                 continue
             kind = info.result.plot_as or info.kind
+            if kind not in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
+                self._forget_features(id)
             if kind is LineKind.STAT_PLOT:
                 # Cheap geometry: computed here, not in the worker.
                 try:
@@ -966,6 +997,7 @@ class Controller(QtCore.QObject):
                 self._point_specs.pop(id, None)
                 self._regions.pop(id, None)
                 self._handles.pop(id, None)
+                self._forget_features(id)
                 continue
             self._worker.submit(built.job)
             if built.trace is not None:
@@ -974,6 +1006,8 @@ class Controller(QtCore.QObject):
     def _resample_all(self) -> None:
         self._view_timer.stop()
         self._resample(set(self.ws.order()))
+        if self._selected_id is not None:
+            self._request_features(self._selected_id)
 
     def _on_view_changed(self) -> None:
         if self._trace_id is not None:
@@ -993,6 +1027,9 @@ class Controller(QtCore.QObject):
             self._resample_all()
 
     def _on_result(self, id: int, seq: int, payload: object) -> None:
+        if id >= FEATURE_ID_BASE:
+            self._on_feature_result(id - FEATURE_ID_BASE, seq, payload)
+            return
         if self.doc.item(id) is None or seq != self._seq.get(id):
             return
         if payload is None:
@@ -1501,7 +1538,13 @@ class Controller(QtCore.QObject):
     # -- trace ------------------------------------------------------------------------
 
     def _on_press(self, px: float, py: float) -> bool:
-        """Press on a curve? The trace then follows the cursor."""
+        """Press on a curve? The trace then follows the cursor.  A press
+        on a notable point pins or unpins its coordinate label instead."""
+        if self._selected_id is not None:
+            index = self.canvas.feature_at(px, py)
+            if index is not None:
+                self._toggle_pin(index)
+                return False
         view = self.canvas.view
         best_id: int | None = None
         best_d = 10.0 * self.canvas.get_pixel_ratio()
@@ -1514,6 +1557,7 @@ class Controller(QtCore.QObject):
             if m < best_d:
                 best_d, best_id = m, id
         if best_id is None:
+            self._set_selected(None)
             return False
         self._trace_id = best_id
         self._trace_grid_px = None
@@ -1528,8 +1572,89 @@ class Controller(QtCore.QObject):
             self._trace_grid_px = view.world_to_px(
                 info.world(payload.t)[0].T
             )
+        self._set_selected(best_id)
+        self._request_features(best_id)
         self._on_trace_move(px, py)
         return True
+
+    # -- notable points ---------------------------------------------------------
+
+    def _set_selected(self, id: int | None) -> None:
+        self._selected_id = id
+        self._show_features()
+
+    def _request_features(self, id: int) -> None:
+        """Low-priority job: notable points of the curve in this view."""
+        item = self.doc.item(id)
+        info = self.ws.info(id)
+        if item is None or info is None or not self._is_drawable(info) or id not in self._specs:
+            return
+        kind = info.result.plot_as or info.kind
+        if kind not in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
+            return
+        seq = self._feature_seq[id] = self._feature_seq.get(id, 0) + 1
+        partners = [
+            trace
+            for other, trace in self._traces.items()
+            if other != id and other in self._specs and trace.kind is kind
+        ]
+        try:
+            job = build_feature_job(
+                self.ws, info, seq, self._view_state(), self._axes(), partners
+            )
+        except MathError:
+            return
+        if job is not None:
+            self._worker.submit(job, low=True)
+
+    def _on_feature_result(self, id: int, seq: int, payload: object) -> None:
+        if seq != self._feature_seq.get(id) or not isinstance(payload, list):
+            return
+        self._features[id] = payload
+        if id == self._selected_id:
+            self._show_features()
+
+    def _forget_features(self, id: int) -> None:
+        if self._features.pop(id, None) is not None or self._pins.pop(id, None) is not None:
+            if self._selected_id == id:
+                self._selected_id = None
+            self._show_features()
+
+    def _show_features(self) -> None:
+        """Rings on the selected curve; pinned labels always visible."""
+        points: list[tuple[float, float]] = []
+        labels: list[tuple[float, float, str]] = []
+        if self._selected_id is not None and self._selected_id in self._specs:
+            points.extend(
+                (f.x, f.y) for f in self._features.get(self._selected_id, [])
+            )
+        for curve_id, pins in self._pins.items():
+            if curve_id not in self._specs:
+                continue  # hidden or stale curve: labels wait with it
+            for x, y, text in pins:
+                if (x, y) not in points:
+                    points.append((x, y))
+                labels.append((x, y, text))
+        self.canvas.set_features(points)
+        self.canvas.set_feature_labels(labels)
+
+    def _toggle_pin(self, index: int) -> None:
+        id = self._selected_id
+        found = self._features.get(id or -1, [])
+        if id is None or index >= len(found):
+            return
+        feature = found[index]
+        pins = self._pins.setdefault(id, [])
+        for stored in pins:
+            if math.isclose(stored[0], feature.x, rel_tol=1e-9, abs_tol=1e-12) and \
+                    math.isclose(stored[1], feature.y, rel_tol=1e-9, abs_tol=1e-12):
+                pins.remove(stored)
+                break
+        else:
+            pins.append((feature.x, feature.y, feature.text))
+        if not pins:
+            self._pins.pop(id, None)
+        self._show_features()
 
     def _on_trace_move(self, px: float, py: float) -> None:
         if self._trace_id is None or self._trace_id not in self._traces:

@@ -16,7 +16,7 @@ from __future__ import annotations
 import math
 import re
 import sys
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -51,7 +51,7 @@ from .ast import (
     With,
 )
 from .builtins import BUILTINS, BuiltinCtx
-from .calculus import central_derivative, gauss_integral
+from .calculus import kronrod_integral, numerical_derivative
 from .errors import MathError
 from .names import CONSTANTS
 from .values import (
@@ -94,6 +94,10 @@ if sys.getrecursionlimit() < 30_000:
     sys.setrecursionlimit(30_000)
 
 
+# Symbolic derivative hook: (expr, var, order) -> derivative node or None.
+Deriver = Callable[[Node, str, int], "Node | None"]
+
+
 @dataclass
 class _State:
     ops: int = 0
@@ -111,6 +115,7 @@ class Env:
         active: np.ndarray | None = None,
         state: _State | None = None,
         rng: np.random.Generator | None = None,
+        deriver: Deriver | None = None,
     ) -> None:
         self.samples: dict[str, np.ndarray] = {
             name: np.asarray(data, dtype=np.float64)
@@ -120,6 +125,7 @@ class Env:
         self.local: dict[str, Value] = dict(local or {})
         self.state = state if state is not None else _State()
         self.rng = rng if rng is not None else np.random.default_rng()
+        self.deriver = deriver
         if active is not None:
             self.active = np.asarray(active, dtype=bool)
         else:
@@ -143,6 +149,7 @@ class Env:
             self.active,
             self.state,
             self.rng,
+            self.deriver,
         )
 
     def spend(self, n: int) -> None:
@@ -235,11 +242,15 @@ def evaluate(node: Node, env: Env) -> Value:
     if isinstance(node, Integral):
         low = evaluate(node.low, env)
         high = evaluate(node.high, env)
-        return gauss_integral(evaluate, node.body, node.variable.name, env, low, high)
+        return kronrod_integral(evaluate, node.body, node.variable.name, env, low, high)
     if isinstance(node, Derivative):
-        return central_derivative(evaluate, node.expr, node.variable.name, env, 1)
+        return _derive(node.variable.name, node.expr, 1, env)
     if isinstance(node, Prime):
-        return central_derivative(evaluate, node.expr, "x", env, node.order)
+        if node.order > 4:
+            raise MathError(
+                "l'ordine della derivata al massimo e 4", node.start, node.end
+            )
+        return _derive("x", node.expr, node.order, env)
     if isinstance(node, With):
         return _with(node, env)
     if isinstance(node, Factorial):
@@ -247,6 +258,15 @@ def evaluate(node: Node, env: Env) -> Value:
     if isinstance(node, (Equation, Regression, Action, ActionList)):
         raise MathError("questa riga non è un valore da calcolare")
     raise MathError("espressione non supportata")
+
+
+def _derive(var: str, expr: Node, order: int, env: Env) -> Value:
+    """Symbolic derivative when the workspace provides one, else numeric."""
+    if env.deriver is not None:
+        sym = env.deriver(expr, var, order)
+        if sym is not None:
+            return evaluate(sym, env)
+    return numerical_derivative(evaluate, expr, var, env, order)
 
 
 # -- operators --------------------------------------------------------------

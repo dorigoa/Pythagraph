@@ -12,7 +12,7 @@ cache is invalidated only for the line and its transitive dependents.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
 import numpy as np
@@ -36,11 +36,13 @@ from .ast import (
     transform,
 )
 from .classify import ClassResult, LineKind, classify, free_names
+from .differentiate import differentiate
 from .document import TableItem
 from .errors import MathError
 from .evaluator import SAMPLED_SET, Env, evaluate
 from .names import CONSTANTS, CONTROL_WORDS, FUNCTIONS, is_function_name
 from .parser import parse
+from .simplify import simplify
 from .tables import ColumnResult, TableEngine, split_header
 from .values import (
     Value,
@@ -370,6 +372,28 @@ class Workspace:
         """Parameter names when the line defines a function."""
         return self._params.get(id, ())
 
+    def function_defs(self) -> dict[str, tuple[tuple[str, ...], Node]]:
+        """Definitions ``name -> (params, body)`` for symbolic derivation;
+        variables appear with an empty parameter list."""
+        defs: dict[str, tuple[tuple[str, ...], Node]] = {}
+        for name, id in self.symbols.items():
+            node = self._value_node.get(id)
+            if node is None or isinstance(node, Empty):
+                continue
+            defs[name] = (self._params.get(id, ()), node)
+        return defs
+
+    def deriver(self) -> Callable[[Node, str, int], Node | None]:
+        """Hook for the evaluator: symbolic derivative, then ``None`` for
+        the numeric fallback."""
+        defs = self.function_defs()
+
+        def derive(expr: Node, var: str, order: int) -> Node | None:
+            sym = differentiate(expr, var, defs, order=order)
+            return None if sym is None else simplify(sym)
+
+        return derive
+
     def value(self, id: int, samples: Mapping[str, np.ndarray] | None = None) -> Value:
         """Compute the value of a line or table column (``MathError`` if
         invalid)."""
@@ -389,7 +413,7 @@ class Workspace:
         static = not (free_names(node) & SAMPLED_SET)
         if static and id in self._static:
             return self._static[id]
-        env = Env(samples or {}, globals=self._globals(samples or {}))
+        env = Env(samples or {}, globals=self._globals(samples or {}), deriver=self.deriver())
         out = evaluate(node, env)
         if static:
             self._static[id] = out
@@ -410,7 +434,7 @@ class Workspace:
         node = self._value_node.get(id)
         if node is None or isinstance(node, Empty):
             raise MathError("questa riga non ha un valore da calcolare")
-        env = Env(samples, globals=self._globals(samples))
+        env = Env(samples, globals=self._globals(samples), deriver=self.deriver())
         return evaluate(node, env)
 
     def _globals(self, samples: Mapping[str, np.ndarray]) -> Mapping[str, Value]:
