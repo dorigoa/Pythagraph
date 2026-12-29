@@ -70,7 +70,8 @@
 
 ## Decisioni
 
-- Branch `fase-9` creato da `fase-8` (`main` è ferma alla fase 3).
+- `main` contiene ora le fasi 1-9 (merge rapido di `fase-9`, creato da
+  `fase-8`).
 - Derivata: definita dalla fase 9. Il gancio `deriver` arriva dal
   `Workspace`, che passa le definizioni utente (variabili = parami vuoti):
   la sostituzione delle definizioni rende correta la derivata anche quando
