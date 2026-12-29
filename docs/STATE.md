@@ -93,8 +93,8 @@
 - Punti notevoli: cercati in spazio-asse (assi log inclusi; gli zeri e gli
   estremi sono preservati dal cambio monotono di variabile), valori y in
   mondo; su asse log l'intercetta `x=1` dell'asse log non è mostrata come
-  `YINT`. Griglia e soglia di fusione calibrate in unità mondo per pixel
-  (`(tmax-tmin)/px`): la formula invertita fondeva tutti i punti.
+  `YINT`. Il parametro `upp` di `features` è ciò che `View2D.sx` è: unità
+  mondo per pixel (non larghezza in pixel); griglia ~2 px, fusione ~3 px.
   Cerchietti solo sulla curva selezionata; un clic breve su una curva la
   seleziona (`click_fn` del canvas), un clic su un cerchietto fissa/libera
   l'etichetta, la pressione lunga 350 ms resta il gesto del trace;

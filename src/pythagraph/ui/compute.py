@@ -904,12 +904,13 @@ def build_feature_job(
         node = _inline_variables(node, _var_nodes(ws))
     except MathError:
         return None
+    # ``sx``/``sy`` are world units per physical pixel (see render/view2d).
     xmin, ymin, xmax, ymax, sx, sy = view
     log_x, log_y = axes
     if kind is LineKind.EXPLICIT_Y:
-        lo, hi, px, log_p = _ax(xmin, log_x), _ax(xmax, log_x), sx, log_x
+        lo, hi, upp, log_p = _ax(xmin, log_x), _ax(xmax, log_x), sx, log_x
     else:
-        lo, hi, px, log_p = _ax(ymin, log_y), _ax(ymax, log_y), sy, log_y
+        lo, hi, upp, log_p = _ax(ymin, log_y), _ax(ymax, log_y), sy, log_y
 
     def to_xy(t: float, h: float) -> tuple[float, float]:
         if kind is LineKind.EXPLICIT_Y:
@@ -937,7 +938,7 @@ def build_feature_job(
 
         else:  # recursion, randomness, list functions: numeric derivative
             df_axis = _richardson_fn(f_axis)
-        found = find_curve_features(f_axis, df_axis, lo, hi, px, to_xy)
+        found = find_curve_features(f_axis, df_axis, lo, hi, upp, to_xy)
         if kind is LineKind.EXPLICIT_Y and log_x:
             # Axis 0 is x = 1 on a logarithmic axis: not an axis crossing.
             found = [ft for ft in found if ft.kind != YINT]
@@ -947,7 +948,7 @@ def build_feature_job(
             if trace.kind is not kind:
                 continue  # intersections need a shared parameter
             found = found + find_intersections(
-                f_axis, _partner_fn(trace, axes), lo, hi, px, to_xy
+                f_axis, _partner_fn(trace, axes), lo, hi, upp, to_xy
             )
         return found
 

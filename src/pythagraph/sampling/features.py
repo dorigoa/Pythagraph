@@ -184,15 +184,11 @@ def _yscale(values: np.ndarray) -> float:
     return min(top if top > 0.0 else 1.0, 1e100)
 
 
-def _grid(tmin: float, tmax: float, px: float) -> np.ndarray:
-    """Samples of ``[tmin, tmax]`` about every ``_STEP_PX`` screen pixels."""
-    steps = int(min(_MAX_GRID, max(64.0, px / _STEP_PX)))
+def _grid(tmin: float, tmax: float, upp: float) -> np.ndarray:
+    """Samples of ``[tmin, tmax]`` about every ``_STEP_PX`` screen pixels
+    (``upp`` = world units of the parameter per screen pixel)."""
+    steps = int(min(_MAX_GRID, max(64.0, (tmax - tmin) / max(upp * _STEP_PX, 1e-300))))
     return np.linspace(tmin, tmax, steps + 1)
-
-
-def _per_px(tmin: float, tmax: float, px: float) -> float:
-    """World units of the parameter per screen pixel."""
-    return (tmax - tmin) / max(px, 1.0)
 
 
 def _make(kind: str, t: float, h: float, to_xy: XY) -> Feature:
@@ -222,11 +218,12 @@ def find_curve_features(
     df: Fn | None,
     tmin: float,
     tmax: float,
-    px: float,
+    upp: float,
     to_xy: XY = identity_xy,
 ) -> list[Feature]:
-    """All notable points of one explicit curve in ``[tmin, tmax]``."""
-    xs = _grid(tmin, tmax, px)
+    """All notable points of one explicit curve in ``[tmin, tmax]``;
+    ``upp`` is the world size of one screen pixel on the parameter axis."""
+    xs = _grid(tmin, tmax, upp)
     with np.errstate(all="ignore"):
         ys = np.asarray(f(xs), dtype=np.float64).reshape(-1)
     if ys.size != xs.size:  # safety: only a plain 1-1 curve is analyzed
@@ -235,7 +232,7 @@ def find_curve_features(
     scale = _yscale(ys)
     f1 = _scalar(f)
     d1 = _scalar(df) if df is not None else None
-    tol = MERGE_PX * _per_px(tmin, tmax, px)
+    tol = MERGE_PX * upp
     found: list[tuple[float, Feature]] = []
 
     def add(kind: str, t: float, h: float) -> None:
@@ -305,11 +302,11 @@ def find_intersections(
     g: Fn,
     tmin: float,
     tmax: float,
-    px: float,
+    upp: float,
     to_xy: XY = identity_xy,
 ) -> list[Feature]:
     """Points where two explicit curves over the same parameter cross."""
-    xs = _grid(tmin, tmax, px)
+    xs = _grid(tmin, tmax, upp)
     with np.errstate(all="ignore"):
         fv = np.asarray(f(xs), dtype=np.float64).reshape(-1)
         gv = np.asarray(g(xs), dtype=np.float64).reshape(-1)
@@ -325,7 +322,7 @@ def find_intersections(
         a, b = f1(t), g1(t)
         return a - b if math.isfinite(a) and math.isfinite(b) else math.nan
 
-    tol = MERGE_PX * _per_px(tmin, tmax, px)
+    tol = MERGE_PX * upp
     found: list[tuple[float, Feature]] = []
     s = np.sign(dv)
     idx = np.nonzero(both[:-1] & both[1:] & (s[:-1] * s[1:] < 0.0))[0]
