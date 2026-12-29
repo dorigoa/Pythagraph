@@ -211,6 +211,7 @@ class Controller(QtCore.QObject):
         self.canvas.handle_moved.connect(self._on_handle_moved)
         self.canvas.handle_released.connect(self._on_handle_released)
         self.canvas.press_fn = self._on_press
+        self.canvas.click_fn = self._on_click
         self.canvas.trace_fn = self._on_trace_move
         self.canvas.trace_end_fn = self._on_trace_end
 
@@ -1537,14 +1538,9 @@ class Controller(QtCore.QObject):
 
     # -- trace ------------------------------------------------------------------------
 
-    def _on_press(self, px: float, py: float) -> bool:
-        """Press on a curve? The trace then follows the cursor.  A press
-        on a notable point pins or unpins its coordinate label instead."""
-        if self._selected_id is not None:
-            index = self.canvas.feature_at(px, py)
-            if index is not None:
-                self._toggle_pin(index)
-                return False
+    def _pick_curve(self, px: float, py: float) -> int | None:
+        """Id of the curve closest to a press in physical pixels (within
+        10 px), or ``None`` for empty space."""
         view = self.canvas.view
         best_id: int | None = None
         best_d = 10.0 * self.canvas.get_pixel_ratio()
@@ -1556,6 +1552,31 @@ class Controller(QtCore.QObject):
             m = float(d.min()) if d.size else np.inf
             if m < best_d:
                 best_d, best_id = m, id
+        return best_id
+
+    def _on_click(self, px: float, py: float) -> bool:
+        """Short click: a ring toggles its pinned label; a curve selects
+        itself (its notable points appear); empty space clears the choice."""
+        if self._selected_id is not None:
+            index = self.canvas.feature_at(px, py)
+            if index is not None:
+                self._toggle_pin(index)
+                return True
+        best_id = self._pick_curve(px, py)
+        self._set_selected(best_id)
+        if best_id is not None:
+            self._request_features(best_id)
+        return best_id is not None
+
+    def _on_press(self, px: float, py: float) -> bool:
+        """Still press for ``HOLD_MS``: the trace starts and follows the
+        cursor.  A press on a notable point pins or unpins its label."""
+        if self._selected_id is not None:
+            index = self.canvas.feature_at(px, py)
+            if index is not None:
+                self._toggle_pin(index)
+                return False
+        best_id = self._pick_curve(px, py)
         if best_id is None:
             self._set_selected(None)
             return False

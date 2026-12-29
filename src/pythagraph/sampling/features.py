@@ -185,8 +185,14 @@ def _yscale(values: np.ndarray) -> float:
 
 
 def _grid(tmin: float, tmax: float, px: float) -> np.ndarray:
-    steps = int(min(_MAX_GRID, max(64, (tmax - tmin) / max(px * _STEP_PX, 1e-300))))
+    """Samples of ``[tmin, tmax]`` about every ``_STEP_PX`` screen pixels."""
+    steps = int(min(_MAX_GRID, max(64.0, px / _STEP_PX)))
     return np.linspace(tmin, tmax, steps + 1)
+
+
+def _per_px(tmin: float, tmax: float, px: float) -> float:
+    """World units of the parameter per screen pixel."""
+    return (tmax - tmin) / max(px, 1.0)
 
 
 def _make(kind: str, t: float, h: float, to_xy: XY) -> Feature:
@@ -194,16 +200,18 @@ def _make(kind: str, t: float, h: float, to_xy: XY) -> Feature:
     return Feature(kind, x, y, point_text(x, y))
 
 
-def _merge(features: list[Feature], px: float) -> list[Feature]:
-    features.sort(key=lambda f: f.x)
-    out: list[Feature] = []
-    for item in features:
-        if out and abs(item.x - out[-1].x) <= MERGE_PX * px:
-            if _PRIORITY[item.kind] < _PRIORITY[out[-1].kind]:
-                out[-1] = item
+def _merge(items: list[tuple[float, Feature]], tol: float) -> list[Feature]:
+    """``items`` are ``(parameter, feature)``; points closer than ``tol``
+    parameter units merge, the higher-priority kind wins."""
+    items.sort(key=lambda item: item[0])
+    out: list[tuple[float, Feature]] = []
+    for t, item in items:
+        if out and abs(t - out[-1][0]) <= tol:
+            if _PRIORITY[item.kind] < _PRIORITY[out[-1][1].kind]:
+                out[-1] = (t, item)
         else:
-            out.append(item)
-    return out[:MAX_FEATURES]
+            out.append((t, item))
+    return [item for _, item in out[:MAX_FEATURES]]
 
 
 # -- search -------------------------------------------------------------------
@@ -227,22 +235,26 @@ def find_curve_features(
     scale = _yscale(ys)
     f1 = _scalar(f)
     d1 = _scalar(df) if df is not None else None
-    found: list[Feature] = []
+    tol = MERGE_PX * _per_px(tmin, tmax, px)
+    found: list[tuple[float, Feature]] = []
+
+    def add(kind: str, t: float, h: float) -> None:
+        found.append((t, _make(kind, t, h, to_xy)))
 
     # Axis intercepts: exact zeros, then sign changes (poles rejected).
     for i in np.nonzero(fin & (ys == 0.0))[0]:
-        found.append(_make(ZERO, float(xs[i]), 0.0, to_xy))
+        add(ZERO, float(xs[i]), 0.0)
     s = np.sign(ys)
     crossings = np.nonzero(fin[:-1] & fin[1:] & (s[:-1] * s[1:] < 0.0))[0]
     for i in crossings:
         r, v = _refine_root(f1, float(xs[i]), float(xs[i + 1]),
                             float(ys[i]), float(ys[i + 1]), d1)
         if abs(v) <= _TINY * scale and abs(v) <= max(abs(float(ys[i])), abs(float(ys[i + 1]))):
-            found.append(_make(ZERO, r, v, to_xy))
+            add(ZERO, r, v)
     if xs[0] < 0.0 < xs[-1]:
         y0 = f1(0.0)
         if math.isfinite(y0):
-            found.append(_make(YINT, 0.0, y0, to_xy))
+            add(YINT, 0.0, y0)
 
     # Extrema from f' sign changes; a |f| below tolerance is also a root.
     if df is not None and d1 is not None:
@@ -257,9 +269,9 @@ def find_curve_features(
                 v = f1(r)
                 if not math.isfinite(v):
                     continue
-                found.append(_make(MAXIMUM if dys[i] > 0.0 else MINIMUM, r, v, to_xy))
+                add(MAXIMUM if dys[i] > 0.0 else MINIMUM, r, v)
                 if abs(v) <= _TINY * scale:
-                    found.append(_make(ZERO, r, v, to_xy))
+                    add(ZERO, r, v)
 
     # Domain ends: transitions finite <-> undefined.
     ends = np.nonzero(fin[:-1] & ~fin[1:])[0]
@@ -268,24 +280,24 @@ def find_curve_features(
         xb = _bisect_finite(f1, float(xs[i]), float(xs[i + 1]), True)
         vb = f1(xb)
         if math.isfinite(vb):
-            found.append(_make(END, xb, vb, to_xy))
+            add(END, xb, vb)
     for i in starts:
         xb = _bisect_finite(f1, float(xs[i]), float(xs[i + 1]), False)
         vb = f1(xb)
         if math.isfinite(vb):
-            found.append(_make(END, xb, vb, to_xy))
+            add(END, xb, vb)
 
     # Holes: a single undefined sample between two finite ones.
     holes = np.nonzero(fin[:-2] & ~fin[1:-1] & fin[2:])[0]
     for i in holes:
         xl = _bisect_finite(f1, float(xs[i]), float(xs[i + 1]), True)
         xr = _bisect_finite(f1, float(xs[i + 1]), float(xs[i + 2]), False)
-        if xr - xl <= MERGE_PX * px:
+        if xr - xl <= tol:
             yl, yr = f1(xl), f1(xr)
             if math.isfinite(yl) and math.isfinite(yr):
-                found.append(_make(HOLE, 0.5 * (xl + xr), 0.5 * (yl + yr), to_xy))
+                add(HOLE, 0.5 * (xl + xr), 0.5 * (yl + yr))
 
-    return _merge(found, px)
+    return _merge(found, tol)
 
 
 def find_intersections(
@@ -313,7 +325,8 @@ def find_intersections(
         a, b = f1(t), g1(t)
         return a - b if math.isfinite(a) and math.isfinite(b) else math.nan
 
-    found: list[Feature] = []
+    tol = MERGE_PX * _per_px(tmin, tmax, px)
+    found: list[tuple[float, Feature]] = []
     s = np.sign(dv)
     idx = np.nonzero(both[:-1] & both[1:] & (s[:-1] * s[1:] < 0.0))[0]
     for i in idx:
@@ -321,8 +334,9 @@ def find_intersections(
                             float(dv[i]), float(dv[i + 1]), None)
         yr = f1(r)
         if abs(v) <= _TINY * scale and math.isfinite(yr):
-            found.append(_make(CROSS, r, yr, to_xy))
+            found.append((r, _make(CROSS, r, yr, to_xy)))
     exact = np.nonzero(both & (dv == 0.0))[0]
     for i in exact:
-        found.append(_make(CROSS, float(xs[i]), float(fv[i]), to_xy))
-    return _merge(found, px)
+        t = float(xs[i])
+        found.append((t, _make(CROSS, t, float(fv[i]), to_xy)))
+    return _merge(found, tol)

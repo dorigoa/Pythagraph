@@ -93,10 +93,13 @@
 - Punti notevoli: cercati in spazio-asse (assi log inclusi; gli zeri e gli
   estremi sono preservati dal cambio monotono di variabile), valori y in
   mondo; su asse log l'intercetta `x=1` dell'asse log non è mostrata come
-  `YINT`. Cerchietti solo sulla curva selezionata (la selezione resta dopo
-  il rilascio); la pressione prolungata su un punto fissa/libera
-  l'etichetta; l'etichetta `"(x, y)"` aggiunge `≈ forma esatta` quando il
-  valore coincide entro 1e-12 relativo con intero, frazione (den ≤ 100) o
+  `YINT`. Griglia e soglia di fusione calibrate in unità mondo per pixel
+  (`(tmax-tmin)/px`): la formula invertita fondeva tutti i punti.
+  Cerchietti solo sulla curva selezionata; un clic breve su una curva la
+  seleziona (`click_fn` del canvas), un clic su un cerchietto fissa/libera
+  l'etichetta, la pressione lunga 350 ms resta il gesto del trace;
+  l'etichetta `"(x, y)"` aggiunge `≈ forma esatta` quando il valore
+  coincide entro 1e-12 relativo con intero, frazione (den ≤ 100) o
   multiplo semplice di π.
 - Intersezioni curva-curva: solo tra curve con lo stesso parametro
   (due `EXPLICIT_Y` o due `EXPLICIT_X`), calcolate dal job della curva

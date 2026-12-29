@@ -14,6 +14,8 @@ handle starts a point drag (``handle_grabbed``/``handle_moved``/
 ``handle_released``); a press that stays still for ``HOLD_MS`` on a curve
 (checked by the controller's ``press_fn``) starts the trace, which follows
 the cursor until release.  Only then does plain dragging pan the view.
+A short click (pressed and released without moving, hold not fired) calls
+``click_fn`` so the controller can select a curve or pin a label.
 """
 
 from __future__ import annotations
@@ -179,16 +181,20 @@ class Canvas2D(QRenderWidget):
         self._drag_handle: object | None = None
         self._tracing = False
         self._hold_press: tuple[float, float] | None = None
+        self._press_pos: tuple[float, float] | None = None
+        self._hold_fired = False
         self._hold_timer = QtCore.QTimer(self)
         self._hold_timer.setSingleShot(True)
         self._hold_timer.setInterval(HOLD_MS)
         self._hold_timer.timeout.connect(self._on_hold_fired)
 
         # Controller callbacks: press_fn(px, py) -> took the press (trace),
-        # trace_fn(px, py) updates the trace point, trace_end_fn() closes it.
+        # trace_fn(px, py) updates the trace point, trace_end_fn() closes
+        # it, click_fn(px, py) -> took a short click (selection, pins).
         self.press_fn: Callable[[float, float], bool] | None = None
         self.trace_fn: Callable[[float, float], None] | None = None
         self.trace_end_fn: Callable[[], None] | None = None
+        self.click_fn: Callable[[float, float], bool] | None = None
 
         self.add_event_handler(self._on_wheel, "wheel")
         self.add_event_handler(self._on_pointer_down, "pointer_down")
@@ -327,6 +333,8 @@ class Canvas2D(QRenderWidget):
         x, y = float(event["x"]), float(event["y"])
         self._drag_last = (x, y)
         self._hold_press = (x, y)
+        self._press_pos = (x, y)
+        self._hold_fired = False
         self._hold_timer.stop()
         self._tracing = False
         # setFocus() takes a Qt.FocusReason; Qt.FocusPolicy is only for
@@ -352,12 +360,13 @@ class Canvas2D(QRenderWidget):
             if self.trace_fn is not None:
                 self.trace_fn(x * ratio, y * ratio)
             return
-        if self._drag_last is None or 1 not in event.get("buttons", ()) or self._lock_view:
-            return
         if self._hold_timer.isActive() and self._hold_press is not None:
             moved = math.hypot(x - self._hold_press[0], y - self._hold_press[1])
-            if moved > HOLD_MOVE_PX:
-                self._hold_timer.stop()
+            if moved <= HOLD_MOVE_PX:
+                return  # holding still: keep the view fixed, a trace may start
+            self._hold_timer.stop()  # clear drag intent: pan from here
+        if self._drag_last is None or 1 not in event.get("buttons", ()) or self._lock_view:
+            return
         self.view.pan((x - self._drag_last[0]) * ratio, (y - self._drag_last[1]) * ratio)
         self._drag_last = (x, y)
         self.view_changed.emit()
@@ -365,6 +374,7 @@ class Canvas2D(QRenderWidget):
 
     def _on_pointer_up(self, event: dict) -> None:
         self._hold_timer.stop()
+        was_tracing = self._tracing
         if self._drag_handle is not None:
             self.handle_released.emit(self._drag_handle)
             self._drag_handle = None
@@ -374,6 +384,18 @@ class Canvas2D(QRenderWidget):
             if self.trace_end_fn is not None:
                 self.trace_end_fn()
             self.request_draw()
+        if (
+            self.click_fn is not None
+            and self._drag_handle is None
+            and not was_tracing
+            and not self._hold_fired
+            and self._press_pos is not None
+        ):
+            x, y = float(event["x"]), float(event["y"])
+            if math.hypot(x - self._press_pos[0], y - self._press_pos[1]) <= HOLD_MOVE_PX:
+                ratio = self.get_pixel_ratio()
+                self.click_fn(x * ratio, y * ratio)
+        self._press_pos = None
         self._drag_last = None
 
     def _on_double_click(self, event: dict) -> None:
@@ -384,6 +406,7 @@ class Canvas2D(QRenderWidget):
     def _on_hold_fired(self) -> None:
         if self._hold_press is None or self.press_fn is None:
             return
+        self._hold_fired = True
         ratio = self.get_pixel_ratio()
         x, y = self._hold_press
         if self.press_fn(x * ratio, y * ratio):
