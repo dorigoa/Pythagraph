@@ -33,7 +33,7 @@ WGSL = """
 struct Cam {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
-    nmat: mat3x4<f32>,
+    nmat: mat3x3<f32>,
     box_min: vec4f,
     box_size: vec4f,
 };
@@ -62,9 +62,9 @@ struct VOut {
 @vertex
 fn vs(i: VIn) -> VOut {
     var o: VOut;
-    let clip = cam.proj @ (cam.view @ vec4f(i.pos, 1.0));
+    let clip = cam.proj * (cam.view * vec4f(i.pos, 1.0));
     o.pos = clip;
-    o.nrm = normalize(cam.nmat @ vec4f(i.nrm, 0.0));
+    o.nrm = normalize(cam.nmat * i.nrm);
     o.world = cam.box_min.xyz + i.pos * cam.box_size.xyz;
     o.col = i.col;
     o.boxp = i.pos;

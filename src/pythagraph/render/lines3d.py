@@ -29,7 +29,7 @@ _COMMON = """
 struct Cam {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
-    nmat: mat3x4<f32>,
+    nmat: mat3x3<f32>,
     box_min: vec4f,
     box_size: vec4f,
 };
@@ -50,7 +50,7 @@ struct VOut {
     @location(2) b: vec2f,
 };
 
-fn clip_of(p: vec3f) -> vec4f { return cam.proj @ (cam.view @ vec4f(p, 1.0)); }
+fn clip_of(p: vec3f) -> vec4f { return cam.proj * (cam.view * vec4f(p, 1.0)); }
 
 fn to_px(c: vec4f) -> vec2f {
     let w = max(c.w, 1e-4);
@@ -110,7 +110,7 @@ struct VOut {
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
     let c = pts[ii];
-    let clip = cam.proj @ (cam.view @ vec4f(c, 1.0));
+    let clip = cam.proj * (cam.view * vec4f(c, 1.0));
     let r = max(style.radius_px, 0.5);
     var corner = vec2f(-1.0, -1.0);
     if ((vi & 1u) == 1u) { corner.x = 1.0; }
