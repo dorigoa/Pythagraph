@@ -122,6 +122,11 @@
 - MSAA: texture colore e profondità proprie con `sample_count=4` e
   `resolve_target` sul canvas (il `configure` di rendercanvas non espone
   il conteggio); ricreate al resize; offscreen a 1 campione.
+- Telecamera: la view ha righe (destra, su, direzione): guarda `-z_view`,
+  quindi `w = -z_view > 0` davanti. La proiezione CPU (`project`,
+  `project_box`) usa la forma a riga `p @ mvp[:, :3].T + mvp[:, 3]` (i
+  tagli giusti sono le COLONNE di mvp). Verificato: gli 8 vertici della
+  scatola hanno `w > 0` e profondità in [0,1] con qualsiasi vista.
 - La maglia della superficie è calcolata dagli shader dalle coordinate del
   mondo (`fract(world/step)` / `fwidth`): nessuna geometria extra per le
   linee.
