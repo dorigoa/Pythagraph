@@ -139,7 +139,7 @@ class View3D:
         view = np.eye(4, dtype=np.float64)
         view[0, :3] = right
         view[1, :3] = up
-        view[2, :3] = -direction
+        view[2, :3] = direction  # the camera looks along -z_view (w > 0)
         view[:3, 3] = -view[:3, :3] @ eye
         f = 1.0 / math.tan(self.fov / 2.0)
         aspect = self.width_px / self.height_px
@@ -171,6 +171,14 @@ class View3D:
 
     # -- projection for labels and picking ---------------------------------------
 
+    def _clip(self, box: np.ndarray) -> np.ndarray:
+        """Clip coordinates ``(n, 4)`` of cube points in row-vector form:
+        the equivalent of ``mvp @ [x, y, z, 1]`` for many points at once.
+        The homogeneous point is spread over the *columns* of ``mvp``, so
+        the slices are ``mvp[:, :3]`` and ``mvp[:, 3]`` (not the rows)."""
+        m = self.mvp()
+        return box @ m[:, :3].T + m[:, 3]
+
     def project(self, world: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """World ``(n, 3)`` to ``(px, py)`` physical pixels, depth and ``w > 0``.
 
@@ -179,8 +187,7 @@ class View3D:
         """
         pts = np.atleast_2d(np.asarray(world, dtype=np.float64))
         box = self.world_to_box(pts)
-        m = self.mvp()
-        clip = box @ m[:3, :].T + m[3, :]
+        clip = self._clip(box)
         w = clip[:, 3]
         safe = np.where(np.abs(w) > 1e-12, w, 1e-12)
         ndc = clip[:, :3] / safe[:, None]
@@ -192,8 +199,7 @@ class View3D:
     def project_box(self, box_points: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Same as :meth:`project` for points already in cube coordinates."""
         pts = np.atleast_2d(np.asarray(box_points, dtype=np.float64))
-        m = self.mvp()
-        clip = pts @ m[:3, :].T + m[3, :]
+        clip = self._clip(pts)
         w = clip[:, 3]
         safe = np.where(np.abs(w) > 1e-12, w, 1e-12)
         ndc = clip[:, :3] / safe[:, None]
