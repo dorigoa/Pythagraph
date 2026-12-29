@@ -24,6 +24,7 @@ from . import strings
 if TYPE_CHECKING:
     from ..render.fill2d import RegionSpec
     from .canvas2d import Canvas2D
+    from .canvas3d import Canvas3D
     from .controller import Controller
 
 MULTIPLIERS = (1, 2, 3, 4)
@@ -56,7 +57,7 @@ def png_options_dialog(parent: QtWidgets.QWidget) -> tuple[int, bool] | None:
     return int(multiplier.currentData()), transparent.isChecked()
 
 
-def export_png(canvas: Canvas2D, parent: QtWidgets.QWidget) -> None:
+def export_png(canvas: Canvas2D | Canvas3D, parent: QtWidgets.QWidget) -> None:
     options = png_options_dialog(parent)
     if options is None:
         return
@@ -73,14 +74,15 @@ def export_png(canvas: Canvas2D, parent: QtWidgets.QWidget) -> None:
         image.save(path, "PNG")
 
 
-def render_png(canvas: Canvas2D, multiplier: int, transparent: bool) -> QtGui.QImage:
+def render_png(canvas: Canvas2D | Canvas3D, multiplier: int,
+               transparent: bool) -> QtGui.QImage:
     ratio = canvas.get_pixel_ratio() * multiplier
     width, height = canvas.get_physical_size()
     return canvas.render_offscreen(width * multiplier, height * multiplier,
                                    ratio, transparent)
 
 
-def copy_image(canvas: Canvas2D) -> bool:
+def copy_image(canvas: Canvas2D | Canvas3D) -> bool:
     """Copy the current picture (current zoom) to the clipboard."""
     image = render_png(canvas, 1, False)
     if image.isNull():

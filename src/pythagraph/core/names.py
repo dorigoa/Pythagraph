@@ -49,7 +49,7 @@ DIST_MEMBERS = frozenset({"pdf", "cdf"})
 DIST_NAMES: frozenset[str] = frozenset(_DISTRIBUTIONS)
 STAT_PLOT_NAMES: frozenset[str] = frozenset(_STAT_FUNCTIONS)
 
-_POINT_FUNCTIONS = tuple("distance midpoint rgb hsv".split())
+_POINT_FUNCTIONS = tuple("distance midpoint segment vector rgb hsv".split())
 
 SPECIAL_FORMS: frozenset[str] = frozenset({"sum", "prod", "int"})
 

@@ -24,6 +24,9 @@ class LineStyle:
     point_shape: str = "circle"  # "circle" | "ring" | "cross" | "square" | "diamond"
     point_join: bool = False
     point_fill: bool = False
+    # Surface rows only (phase 10): world-step mesh lines and z color scale.
+    mesh: bool = False
+    colormap: bool = False
 
 
 @dataclass
@@ -46,6 +49,9 @@ class ExpressionItem:
     # ("2pi" is fine); None means the default (0..1, or 0..period/12pi).
     t_min: str | None = None
     t_max: str | None = None
+    # Second parameter interval (u, v) of 3D parametric surfaces (phase 10).
+    v_min: str | None = None
+    v_max: str | None = None
     # Optional point label; ${name} is replaced by the value of `name`.
     label: str | None = None
 
@@ -138,9 +144,31 @@ class View2DState:
 
 
 @dataclass
+class View3DState:
+    """3D camera and box limits saved with the document (phase 10).
+
+    Angles are radians; the limits are world units.  The defaults are the
+    same as ``render.view3d.View3D``'s initial camera.
+    """
+
+    xmin: float = -5.0
+    xmax: float = 5.0
+    ymin: float = -5.0
+    ymax: float = 5.0
+    zmin: float = -5.0
+    zmax: float = 5.0
+    azimuth: float = -0.9
+    elevation: float = 0.35
+    distance: float = 4.6
+
+
+@dataclass
 class Document:
     items: list[Item] = field(default_factory=list)
     view2d: View2DState = field(default_factory=View2DState)
+    view3d: View3DState = field(default_factory=View3DState)
+    #: Which canvas the document opens on: "2d" or "3d" (phase 10).
+    mode: str = "2d"
     next_id: int = 1
     # Seed of ``random(dist, n)``: the "new random numbers" command raises it.
     random_seed: int = 1

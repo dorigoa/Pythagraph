@@ -30,6 +30,7 @@ from .document import (
     TableColumn,
     TableItem,
     View2DState,
+    View3DState,
 )
 
 FORMAT = "pythagraph"
@@ -50,8 +51,10 @@ _STYLE_KEYS = frozenset(f.name for f in dataclasses.fields(LineStyle))
 _SLIDER_KEYS = frozenset(f.name for f in dataclasses.fields(SliderSpec))
 _SETTINGS_KEYS = frozenset(f.name for f in dataclasses.fields(GraphSettings))
 _VIEW_KEYS = frozenset(f.name for f in dataclasses.fields(View2DState))
+_VIEW3D_KEYS = frozenset(f.name for f in dataclasses.fields(View3DState))
 _EXPRESSION_KEYS = frozenset(
-    {"type", "id", "text", "style", "slider", "t_min", "t_max", "label"}
+    {"type", "id", "text", "style", "slider", "t_min", "t_max", "v_min", "v_max",
+     "label"}
 )
 _TABLE_KEYS = frozenset({"type", "id", "columns", "rows"})
 
@@ -100,6 +103,8 @@ def _expression_to_dict(item: ExpressionItem, extras: dict[str, Any]) -> dict[st
         "slider": dataclasses.asdict(item.slider) if item.slider else None,
         "t_min": item.t_min,
         "t_max": item.t_max,
+        "v_min": item.v_min,
+        "v_max": item.v_max,
         "label": item.label,
     }
     data.update(extras)
@@ -141,6 +146,8 @@ def dump_payload(doc: Document) -> dict[str, Any]:
         "version": VERSION,
         "items": items,
         "view2d": dataclasses.asdict(doc.view2d),
+        "view3d": dataclasses.asdict(doc.view3d),
+        "mode": doc.mode,
         "settings": dataclasses.asdict(doc.settings),
         "next_id": int(doc.next_id),
         "random_seed": int(doc.random_seed),
@@ -205,6 +212,8 @@ def _expression_from_dict(
         else None,
         t_min=_num_or_none_text(data.get("t_min")),
         t_max=_num_or_none_text(data.get("t_max")),
+        v_min=_num_or_none_text(data.get("v_min")),
+        v_max=_num_or_none_text(data.get("v_max")),
         label=_num_or_none_text(data.get("label")),
     )
 
@@ -308,6 +317,9 @@ def apply_payload(payload: Any, doc: Document) -> str | None:
     if not (math.isfinite(view.sy) and view.sy > 0.0):
         view.sy = 0.02
 
+    view3d = _read_view3d(payload.get("view3d"))
+    mode = payload.get("mode") if payload.get("mode") in ("2d", "3d") else "2d"
+
     settings_data = payload.get("settings") or {}
     if not isinstance(settings_data, dict):
         settings_data = {}
@@ -331,8 +343,8 @@ def apply_payload(payload: Any, doc: Document) -> str | None:
     reserved = {
         k: v
         for k, v in payload.items()
-        if k not in {"format", "version", "items", "view2d", "settings",
-                     "next_id", "random_seed", "autosave"}
+        if k not in {"format", "version", "items", "view2d", "view3d", "mode",
+                     "settings", "next_id", "random_seed", "autosave"}
     }
     try:
         next_id = int(payload.get("next_id", 1))
@@ -345,6 +357,8 @@ def apply_payload(payload: Any, doc: Document) -> str | None:
     fresh = Document(
         items=items,  # type: ignore[arg-type]
         view2d=view,
+        view3d=view3d,
+        mode=mode,
         next_id=next_id,
         random_seed=random_seed,
         settings=settings,
@@ -354,6 +368,31 @@ def apply_payload(payload: Any, doc: Document) -> str | None:
     )
     doc.adopt(fresh)
     return warning
+
+
+def _read_view3d(view_data: Any) -> View3DState:
+    """Camera and box limits from a file; bad numbers fall back to defaults."""
+    base = View3DState()
+    if not isinstance(view_data, dict):
+        return base
+    view = View3DState(
+        xmin=_number(view_data.get("xmin"), base.xmin),
+        xmax=_number(view_data.get("xmax"), base.xmax),
+        ymin=_number(view_data.get("ymin"), base.ymin),
+        ymax=_number(view_data.get("ymax"), base.ymax),
+        zmin=_number(view_data.get("zmin"), base.zmin),
+        zmax=_number(view_data.get("zmax"), base.zmax),
+        azimuth=_number(view_data.get("azimuth"), base.azimuth),
+        elevation=_number(view_data.get("elevation"), base.elevation),
+        distance=_number(view_data.get("distance"), base.distance),
+    )
+    for lo, hi in ((view.xmin, view.xmax), (view.ymin, view.ymax),
+                   (view.zmin, view.zmax)):
+        if not hi > lo:  # a collapsed axis: whole camera back to defaults
+            return base
+    if not 0.05 < view.distance < 100.0:
+        view.distance = base.distance
+    return view
 
 
 def _max_id(item: Any) -> int:

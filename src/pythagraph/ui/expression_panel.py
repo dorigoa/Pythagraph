@@ -42,6 +42,8 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     slider_speed = QtCore.Signal(int, float)
     slider_drag = QtCore.Signal(int, bool)  # id, grabbed
     t_range_changed = QtCore.Signal(int, str, str)
+    uv_range_changed = QtCore.Signal(int, str, str, str, str)
+    surface_options_changed = QtCore.Signal(int, bool, bool)
     label_changed = QtCore.Signal(int, str)
     point_options_changed = QtCore.Signal(int, str, bool, bool)
     table_changed = QtCore.Signal(int)
@@ -131,6 +133,12 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.slider_speed.connect(lambda s, i=id: self.slider_speed.emit(i, s))
         row.slider_drag.connect(lambda d, i=id: self.slider_drag.emit(i, d))
         row.t_range_changed.connect(lambda a, b, i=id: self.t_range_changed.emit(i, a, b))
+        row.uv_range_changed.connect(
+            lambda a, b, c, d, i=id: self.uv_range_changed.emit(i, a, b, c, d)
+        )
+        row.surface_options_changed.connect(
+            lambda m, c, i=id: self.surface_options_changed.emit(i, m, c)
+        )
         row.label_changed.connect(lambda text, i=id: self.label_changed.emit(i, text))
         row.point_options_changed.connect(
             lambda s, j, f, i=id: self.point_options_changed.emit(i, s, j, f)
@@ -204,10 +212,20 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         label: str | None = None,
         point: tuple[str, bool, bool] | None = None,
         t_hint: tuple[str, str] = ("0", "1"),
+        surface: tuple[str, str, str, str, bool, bool] | None = None,
     ) -> None:
         row = self._rows.get(id)
         if row is not None:
-            row.set_options(t_range, label, point, t_hint)
+            row.set_options(t_range, label, point, t_hint, surface)
+
+    def set_surface_options(
+        self, id: int, u_min: str, u_max: str, v_min: str, v_max: str,
+        mesh: bool, colormap: bool,
+    ) -> None:
+        """Fill the u/v edits and the surface checkboxes of a 3D row."""
+        row = self.row(id)
+        if row is not None:
+            row.set_options(surface=(u_min, u_max, v_min, v_max, mesh, colormap))
 
     def focus_row(self, id: int) -> None:
         row = self._rows.get(id)

@@ -201,6 +201,8 @@ class ExpressionRow(QtWidgets.QWidget):
     slider_speed = QtCore.Signal(float)
     slider_drag = QtCore.Signal(bool)  # grabbed / released
     t_range_changed = QtCore.Signal(str, str)  # min, max texts
+    uv_range_changed = QtCore.Signal(str, str, str, str)  # u min/max, v min/max
+    surface_options_changed = QtCore.Signal(bool, bool)  # mesh, colormap
     label_changed = QtCore.Signal(str)
     point_options_changed = QtCore.Signal(str, bool, bool)  # shape, join, fill
     regression_residuals = QtCore.Signal()  # "show residuals" button
@@ -302,6 +304,34 @@ class ExpressionRow(QtWidgets.QWidget):
         layout.addWidget(self._t_dash)
         layout.addWidget(self._t_max)
 
+        self._uv_widgets: list[QtWidgets.QWidget] = []
+        for caption, ph in ((strings.ROW_U_RANGE, "0…1"), (strings.ROW_V_RANGE, "0…1")):
+            cap = QtWidgets.QLabel(caption + ":")
+            lo = QtWidgets.QLineEdit()
+            lo.setPlaceholderText(ph.split("…")[0])
+            lo.setFixedWidth(56)
+            dash = QtWidgets.QLabel("…")
+            hi = QtWidgets.QLineEdit()
+            hi.setPlaceholderText(ph.split("…")[1])
+            hi.setFixedWidth(56)
+            lo.editingFinished.connect(self._emit_uv)
+            hi.editingFinished.connect(self._emit_uv)
+            for w in (cap, lo, dash, hi):
+                layout.addWidget(w)
+                self._uv_widgets.append(w)
+            if caption == strings.ROW_U_RANGE:
+                self._u_min, self._u_max = lo, hi
+            else:
+                self._v_min, self._v_max = lo, hi
+
+        self._mesh_check = QtWidgets.QCheckBox(strings.SURFACE_MESH)
+        self._colormap_check = QtWidgets.QCheckBox(strings.SURFACE_COLORMAP)
+        for w in (self._mesh_check, self._colormap_check):
+            w.setStyleSheet("QCheckBox { color: #555; }")
+            w.stateChanged.connect(self._emit_surface_options)
+            layout.addWidget(w)
+            self._uv_widgets.append(w)
+
         self._label_caption = QtWidgets.QLabel(strings.ROW_LABEL + ":")
         self._label_edit = QtWidgets.QLineEdit()
         self._label_edit.setPlaceholderText("${a}")
@@ -330,6 +360,17 @@ class ExpressionRow(QtWidgets.QWidget):
 
     def _emit_range(self) -> None:
         self.t_range_changed.emit(self._t_min.text(), self._t_max.text())
+
+    def _emit_uv(self) -> None:
+        self.uv_range_changed.emit(
+            self._u_min.text(), self._u_max.text(),
+            self._v_min.text(), self._v_max.text(),
+        )
+
+    def _emit_surface_options(self) -> None:
+        self.surface_options_changed.emit(
+            self._mesh_check.isChecked(), self._colormap_check.isChecked()
+        )
 
     def _emit_point_options(self) -> None:
         shape = self._shape_combo.currentData() or "circle"
@@ -398,10 +439,12 @@ class ExpressionRow(QtWidgets.QWidget):
         label: str | None = None,
         point: tuple[str, bool, bool] | None = None,
         t_hint: tuple[str, str] = ("0", "1"),
+        surface: tuple[str, str, str, str, bool, bool] | None = None,
     ) -> None:
         """Show the parameter interval (parametric/polar), the label editor
-        (points) or the point options; ``None`` hides each group.
-        ``t_hint`` is the placeholder pair shown when the limits are empty."""
+        (points), the point options or the u/v interval with the surface
+        checkboxes (3D rows); ``None`` hides each group.  ``t_hint`` is the
+        placeholder pair shown when the limits are empty."""
         widgets = [
             (
                 t_range is not None,
@@ -412,6 +455,7 @@ class ExpressionRow(QtWidgets.QWidget):
                 point is not None,
                 [self._join_check, self._fill_check, self._shape_combo],
             ),
+            (surface is not None, self._uv_widgets),
         ]
         any_visible = False
         for visible, group in widgets:
@@ -440,6 +484,19 @@ class ExpressionRow(QtWidgets.QWidget):
             self._shape_combo.setCurrentIndex(max(index, 0))
             self._shape_combo.blockSignals(False)
             for check, checked in ((self._join_check, join), (self._fill_check, fill)):
+                check.blockSignals(True)
+                check.setChecked(checked)
+                check.blockSignals(False)
+        if surface is not None:
+            edits = (self._u_min, self._u_max, self._v_min, self._v_max)
+            for w, text in zip(edits, surface[:4], strict=True):
+                w.blockSignals(True)
+                if w.text() != text:
+                    w.setText(text)
+                w.blockSignals(False)
+            for check, checked in (
+                (self._mesh_check, surface[4]), (self._colormap_check, surface[5])
+            ):
                 check.blockSignals(True)
                 check.setChecked(checked)
                 check.blockSignals(False)

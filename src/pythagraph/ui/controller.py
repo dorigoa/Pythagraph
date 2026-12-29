@@ -58,6 +58,8 @@ from ..sampling.features import Feature
 from ..sampling.triangulate import triangulate_polygon
 from . import strings, theme
 from .canvas2d import Canvas2D, Handle
+from .canvas3d import Canvas3D
+from .controller3d import DRAWABLE3D, Controller3D
 from .compute import (
     FEATURE_ID_BASE,
     ComputeWorker,
@@ -113,12 +115,16 @@ class Controller(QtCore.QObject):
     #: The document changed since the last save (title asterisk, autosave).
     document_modified = QtCore.Signal()
 
+    #: The plane/space mode changed: the window swaps the stacked canvases.
+    mode_changed = QtCore.Signal(str)
+
     def __init__(
         self,
         document: Document,
         workspace: Workspace,
         panel: ExpressionPanel,
         canvas: Canvas2D,
+        canvas3d: Canvas3D | None = None,
         parent: QtCore.QObject | None = None,
     ) -> None:
         super().__init__(parent)
@@ -126,6 +132,7 @@ class Controller(QtCore.QObject):
         self.ws = workspace
         self.panel = panel
         self.canvas = canvas
+        self.canvas3d = canvas3d
         self.history = History()
         self._restoring = False  # undo/redo: rows update without new steps
         self._dark = False
@@ -146,6 +153,14 @@ class Controller(QtCore.QObject):
 
         self._worker = ComputeWorker(self)
         self._worker.result_ready.connect(self._on_result)
+
+        # Phase 10: the 3D companion owns the second canvas; both modes
+        # share this worker so "newest per line" spans the two views.
+        self._c3d: Controller3D | None = None
+        if canvas3d is not None:
+            self._c3d = Controller3D(self.doc, self.ws, panel, canvas3d,
+                                     self._worker, parent=self)
+        self._last_mode = self.doc.mode
 
         self._trace_id: int | None = None
         self._trace_grid_px: np.ndarray | None = None  # cached for nearest-t
@@ -201,6 +216,8 @@ class Controller(QtCore.QObject):
         p.slider_mode.connect(self._on_slider_mode)
         p.slider_speed.connect(self._on_slider_speed)
         p.t_range_changed.connect(self._on_t_range)
+        p.uv_range_changed.connect(self._on_uv_range)
+        p.surface_options_changed.connect(self._on_surface_options)
         p.label_changed.connect(self._on_label)
         p.point_options_changed.connect(self._on_point_options)
         p.table_changed.connect(self._on_table_changed)
@@ -214,6 +231,8 @@ class Controller(QtCore.QObject):
         self.canvas.click_fn = self._on_click
         self.canvas.trace_fn = self._on_trace_move
         self.canvas.trace_end_fn = self._on_trace_end
+        # The 3D camera, like the 2D view, is not a history step: it is
+        # stored with the document when saving or switching mode.
 
     def start(self) -> None:
         """Push the initial document into the workspace and draw."""
@@ -226,6 +245,7 @@ class Controller(QtCore.QObject):
         self.panel.sync_rows(self.doc.items)
         self._sync_workspace()
         self.panel.focus_row(self.doc.items[-1].id)
+        self._apply_mode(force=True)
 
     # -- history / dirty flag ------------------------------------------------------
 
@@ -244,6 +264,8 @@ class Controller(QtCore.QObject):
             self._rebuild_drawable(id)
         self._sync_tables()
         self._emit()
+        if self._c3d is not None:
+            self._c3d.set_dark(dark)
 
     def _color(self, color: str) -> tuple[float, float, float]:
         """Curve color for display: lightened on a dark background only."""
@@ -268,6 +290,7 @@ class Controller(QtCore.QObject):
             widget = self.panel.row(item.id) or self.panel.table_row(item.id)
             if widget is not None and widget.hasFocus():
                 focus_id = item.id
+        self._hold_3d()
         self._restoring = True
         try:
             self.doc.adopt(snapshot)
@@ -276,6 +299,7 @@ class Controller(QtCore.QObject):
             self._apply_canvas_settings()
             changed = self.ws.update()
             self._after_update(changed)
+            self._apply_mode()
         finally:
             self._restoring = False
         if focus_id is not None:
@@ -325,6 +349,10 @@ class Controller(QtCore.QObject):
             options, s.text_scale, s.width_scale, s.same_scale, s.lock_view
         )
         builtins.set_angle_unit(s.angle_unit)
+        if self.canvas3d is not None:
+            self.canvas3d.set_display_options(s.text_scale, s.width_scale)
+            self.canvas3d.set_grid_visible(s.show_grid)
+            self.canvas3d.set_numbers_visible(s.show_numbers)
 
     def _apply_limits(self) -> None:
         s = self.doc.settings
@@ -346,6 +374,7 @@ class Controller(QtCore.QObject):
         self._pins.clear()
         self._selected_id = None
         self._show_features()
+        self._hold_3d()
         self._restoring = True
         try:
             self.doc.adopt(doc)
@@ -359,6 +388,7 @@ class Controller(QtCore.QObject):
             self._apply_limits()
             changed = self.ws.update()
             self._after_update(changed)
+            self._apply_mode(force=True)
         finally:
             self._restoring = False
         self.history.clear()
@@ -373,6 +403,7 @@ class Controller(QtCore.QObject):
         self._show_features()
         self._color_index = 0
         self._new_item()
+        self._hold_3d()
         self._restoring = True
         try:
             self.panel.sync_rows(self.doc.items)
@@ -380,6 +411,7 @@ class Controller(QtCore.QObject):
             self._apply_canvas_settings()
             changed = self.ws.update()
             self._after_update(changed)
+            self._apply_mode(force=True)
         finally:
             self._restoring = False
         self.history.clear()
@@ -391,6 +423,60 @@ class Controller(QtCore.QObject):
         self.doc.view2d.cy = view.cy
         self.doc.view2d.sx = view.sx
         self.doc.view2d.sy = view.sy
+        if self.canvas3d is not None:
+            state = self.canvas3d.view.state()
+            for name, value in state.items():
+                if hasattr(self.doc.view3d, name):
+                    setattr(self.doc.view3d, name, value)
+
+    # -- plane / space mode (phase 10) ------------------------------------------------
+
+    def set_mode(self, mode: str) -> None:
+        """Vista menu: switch between the 2D plane and the 3D space."""
+        if mode not in ("2d", "3d") or mode == self.doc.mode:
+            return
+        self.capture_view()  # keep both cameras as the user left them
+        self._before(("mode",))
+        self.doc.mode = mode
+        self._apply_mode(force=True)
+        self._touch()
+
+    def _hold_3d(self) -> None:
+        """Stop 3D resampling while a document swap re-feeds the workspace."""
+        if self._c3d is not None:
+            self._c3d.set_active(False)
+
+    def _apply_mode(self, force: bool = False) -> None:
+        """Bring the canvases in line with ``doc.mode`` (menu, load, undo).
+
+        The camera is applied only when the mode actually changes or the
+        document was replaced; an undo inside one mode keeps the live
+        camera, mirroring the 2D pan/zoom behaviour.
+        """
+        mode3d = self.doc.mode == "3d"
+        crossing = mode3d != (self._last_mode == "3d")
+        self.mode_changed.emit(self.doc.mode)
+        if mode3d:
+            if self.canvas3d is not None and self._c3d is not None:
+                if force or crossing:
+                    v3 = self.doc.view3d
+                    self.canvas3d.apply_view(
+                        {"xmin": v3.xmin, "xmax": v3.xmax,
+                         "ymin": v3.ymin, "ymax": v3.ymax,
+                         "zmin": v3.zmin, "zmax": v3.zmax,
+                         "azimuth": v3.azimuth, "elevation": v3.elevation,
+                         "distance": v3.distance}
+                    )
+                    self.canvas3d.request_draw()
+                self._c3d.clear_scene()
+                self._c3d.set_active(True)  # one full resample, new limits
+        else:
+            if self._c3d is not None:
+                self._c3d.set_active(False)
+                self._c3d.clear_scene()
+            if crossing:
+                self._resample_all()  # rows edited while space was showing
+        self._last_mode = self.doc.mode
 
     # -- document editing ---------------------------------------------------------
 
@@ -637,6 +723,8 @@ class Controller(QtCore.QObject):
             self._drag_modes_map.pop(one, None)
         self._worker.forget(id)
         self._worker.forget(FEATURE_ID_BASE + id)
+        if self._c3d is not None:
+            self._c3d.forget(id)
         if self._selected_id == id:
             self._selected_id = None
         for feature_key in ([id] + list(column_ids)):
@@ -663,6 +751,8 @@ class Controller(QtCore.QObject):
             self._point_specs.pop(id, None)
             self._regions.pop(id, None)
             self._handles.pop(id, None)
+            if self.doc.mode == "3d" and self._c3d is not None:
+                self._c3d.forget(id)  # drop it from the 3D scene too
             if self._selected_id == id:
                 self._set_selected(None)
             self._refresh_labels()
@@ -685,8 +775,13 @@ class Controller(QtCore.QObject):
         style.point_shape = item.style.point_shape
         style.point_join = item.style.point_join
         style.point_fill = item.style.point_fill
+        style.mesh = item.style.mesh  # 3D-only flags the popup does not edit
+        style.colormap = item.style.colormap
         item.style = style
         self.panel.set_style(id, item.style)
+        if self.doc.mode == "3d" and self._c3d is not None:
+            self._c3d.rebuild(id)
+            return
         self._rebuild_drawable(id)
         self._emit()
 
@@ -900,7 +995,7 @@ class Controller(QtCore.QObject):
             if status == "undefined":
                 return strings.ROW_UNDEFINED, False
             return "", False
-        if kind in DRAWABLE or kind is LineKind.EMPTY:
+        if kind in DRAWABLE or kind in DRAWABLE3D or kind is LineKind.EMPTY:
             return "", False
         return strings.ROW_NOT_DRAWN, False
 
@@ -952,7 +1047,9 @@ class Controller(QtCore.QObject):
     def _is_drawable(self, info: LineInfo | None) -> bool:
         if info is None or info.error is not None:
             return False
-        return (info.result.plot_as or info.kind) in DRAWABLE
+        kind = info.result.plot_as or info.kind
+        pool = DRAWABLE3D if self.doc.mode == "3d" else DRAWABLE
+        return kind in pool
 
     def _view_state(self) -> tuple[float, float, float, float, float, float]:
         view = self.canvas.view
@@ -964,6 +1061,10 @@ class Controller(QtCore.QObject):
         return (view.log_x, view.log_y)
 
     def _resample(self, ids: set[int]) -> None:
+        if self.doc.mode == "3d" and self._c3d is not None:
+            for id in ids:  # the 3D companion owns sampling and specs
+                self._c3d.resample_row(id)
+            return
         for id in ids:
             info = self.ws.info(id)
             item = self.doc.item(id)
@@ -1006,6 +1107,9 @@ class Controller(QtCore.QObject):
 
     def _resample_all(self) -> None:
         self._view_timer.stop()
+        if self.doc.mode == "3d" and self._c3d is not None:
+            self._c3d.resample_all()
+            return
         self._resample(set(self.ws.order()))
         if self._selected_id is not None:
             self._request_features(self._selected_id)
@@ -1325,6 +1429,9 @@ class Controller(QtCore.QObject):
         if kind is LineKind.POINT:
             point = (item.style.point_shape, item.style.point_join, item.style.point_fill)
         self.panel.set_options(id, t_range, label, point, t_hint)
+        if self.doc.mode == "3d" and self._c3d is not None:
+            if kind is LineKind.PARAMETRIC_SURFACE:
+                self._c3d.sync_options(id)  # shows the u/v group and checks
 
     def _on_t_range(self, id: int, lo: str, hi: str) -> None:
         item = self.doc.item(id)
@@ -1335,6 +1442,23 @@ class Controller(QtCore.QObject):
         item.t_min = lo.strip() or None
         item.t_max = hi.strip() or None
         self._resample({id})
+
+    def _on_uv_range(self, id: int, u_min: str, u_max: str, v_min: str,
+                     v_max: str) -> None:
+        item = self.doc.item(id)
+        if item is None or self._c3d is None:
+            return
+        self._before()
+        self._touch()
+        self._c3d.set_uv_range(id, u_min, u_max, v_min, v_max)
+
+    def _on_surface_options(self, id: int, mesh: bool, colormap: bool) -> None:
+        item = self.doc.item(id)
+        if item is None or self._c3d is None:
+            return
+        self._before()
+        self._touch()
+        self._c3d.set_surface_options(id, mesh, colormap)
 
     def _on_label(self, id: int, text: str) -> None:
         item = self.doc.item(id)

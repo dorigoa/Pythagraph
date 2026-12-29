@@ -13,6 +13,7 @@ from ..core.document import Document
 from ..core.workspace import Workspace
 from . import export, strings, theme
 from .canvas2d import Canvas2D
+from .canvas3d import Canvas3D
 from .controller import Controller
 from .expression_panel import ExpressionPanel
 from .settings_dialog import SettingsDialog
@@ -43,6 +44,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.setSizePolicy(expanding, expanding)
         self.canvas.set_dark(dark)
 
+        # Phase 10: the second canvas lives in a stack; the hidden one
+        # neither computes nor draws (its draw() returns when invisible).
+        self.canvas3d = Canvas3D(self)
+        self.canvas3d.setSizePolicy(expanding, expanding)
+        self.canvas3d.set_dark(dark)
+        self._stack = QtWidgets.QStackedWidget()
+        self._stack.addWidget(self.canvas)
+        self._stack.addWidget(self.canvas3d)
+        self._stack.setSizePolicy(expanding, expanding)
+
         self.document = Document()
         self.panel = ExpressionPanel(document=self.document)
 
@@ -70,7 +81,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._splitter.setSizePolicy(expanding, expanding)
         self._splitter.addWidget(self._panel_container)
         self._splitter.addWidget(self._toggle)
-        self._splitter.addWidget(self.canvas)
+        self._splitter.addWidget(self._stack)
         self._splitter.setStretchFactor(0, 0)
         self._splitter.setStretchFactor(1, 0)
         self._splitter.setStretchFactor(2, 1)
@@ -83,10 +94,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setCentralWidget(central)
 
         self.controller = Controller(
-            self.document, Workspace(), self.panel, self.canvas, self
+            self.document, Workspace(), self.panel, self.canvas,
+            self.canvas3d, self,
         )
         self.controller.set_dark(dark)
         self.controller.document_modified.connect(self._on_modified)
+        self.controller.mode_changed.connect(self._on_mode)
 
         self._sizes_applied = False
         self._make_menus()
@@ -183,8 +196,38 @@ class MainWindow(QtWidgets.QMainWindow):
         random_action.triggered.connect(self.controller.randomize_numbers)
 
         view_menu = menu_bar.addMenu(strings.MENU_VIEW)
+        mode_group = QtGui.QActionGroup(self)
+        self._mode2d_action = mode_group.addAction(strings.MODE_2D)
+        self._mode3d_action = mode_group.addAction(strings.MODE_3D)
+        for action, mode in ((self._mode2d_action, "2d"),
+                             (self._mode3d_action, "3d")):
+            action.setCheckable(True)
+            action.triggered.connect(
+                lambda _checked, m=mode: self.controller.set_mode(m)
+            )
+        self._mode2d_action.setChecked(self.document.mode != "3d")
+        self._mode3d_action.setChecked(self.document.mode == "3d")
+        view_menu.addActions([self._mode2d_action, self._mode3d_action])
+        view_menu.addSeparator()
         reset_action = view_menu.addAction(strings.MENU_RESET_VIEW)
-        reset_action.triggered.connect(self.canvas.reset_view)
+        reset_action.triggered.connect(self._reset_view)
+        view_menu.addSeparator()
+        for label, preset in (
+            (strings.MENU_VIEW_FRONT, "front"),
+            (strings.MENU_VIEW_SIDE, "side"),
+            (strings.MENU_VIEW_TOP, "top"),
+        ):
+            action = view_menu.addAction(label)
+            action.triggered.connect(
+                lambda _checked, n=preset: self.canvas3d.set_preset(n)
+            )
+        view_menu.addSeparator()
+        self._inertia_action = view_menu.addAction(strings.MENU_INERTIA)
+        self._inertia_action.setCheckable(True)
+        inertia = str(self._settings.value("view3d/inertia", "true"))
+        self._inertia_action.setChecked(inertia == "true")
+        self._inertia_action.triggered.connect(self._set_inertia)
+        self.canvas3d.set_inertia(self._inertia_action.isChecked())
 
         export_menu = menu_bar.addMenu(strings.MENU_EXPORT)
         png_action = export_menu.addAction(strings.EXPORT_PNG)
@@ -217,6 +260,24 @@ class MainWindow(QtWidgets.QMainWindow):
                 lambda _checked, m=mode: self._set_theme_mode(m)
             )
         theme_menu.addActions(group.actions())
+
+    # -- plane / space mode ---------------------------------------------------------------
+
+    def _on_mode(self, mode: str) -> None:
+        """The controller switched mode: raise the right canvas."""
+        self._stack.setCurrentIndex(1 if mode == "3d" else 0)
+        self._mode2d_action.setChecked(mode != "3d")
+        self._mode3d_action.setChecked(mode == "3d")
+
+    def _active_canvas(self) -> Canvas2D | Canvas3D:
+        return self.canvas3d if self.document.mode == "3d" else self.canvas
+
+    def _reset_view(self) -> None:
+        self._active_canvas().reset_view()
+
+    def _set_inertia(self, checked: bool) -> None:
+        self.canvas3d.set_inertia(checked)
+        self._settings.setValue("view3d/inertia", "true" if checked else "false")
 
     # -- title and dirty flag ---------------------------------------------------------
 
@@ -423,6 +484,7 @@ class MainWindow(QtWidgets.QMainWindow):
         app = QtWidgets.QApplication.instance()
         dark = theme.apply_theme(app, mode) if app is not None else False
         self.canvas.set_dark(dark)
+        self.canvas3d.set_dark(dark)
         self.controller.set_dark(dark)
 
     def _open_settings(self) -> None:
@@ -433,9 +495,14 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- export --------------------------------------------------------------------------------
 
     def _export_png(self) -> None:
-        export.export_png(self.canvas, self)
+        export.export_png(self._active_canvas(), self)
 
     def _export_svg(self) -> None:
+        if self.document.mode == "3d":
+            QtWidgets.QMessageBox.information(
+                self, strings.APP_TITLE, strings.EXPORT_SVG_NOT_3D
+            )
+            return
         export.export_svg(self.canvas, self.controller, self)
 
     def _export_csv(self) -> None:
@@ -447,7 +514,7 @@ class MainWindow(QtWidgets.QMainWindow):
         export.export_csv(self.controller, self, base)
 
     def _copy_image(self) -> None:
-        export.copy_image(self.canvas)
+        export.copy_image(self._active_canvas())
 
     # -- misc ----------------------------------------------------------------------------------
 

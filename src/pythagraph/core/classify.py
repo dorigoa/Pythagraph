@@ -56,12 +56,18 @@ class LineKind(str, Enum):
     DISTRIBUTION = "distribution"  # density curve of normal(...) & friends
     STAT_PLOT = "stat_plot"  # histogram / dotplot / boxplot
     ACTION = "action"
-    SURFACE_Z = "surface_z"
+    SURFACE_Z = "surface_z"  # z = f(x, y)
+    SURFACE_Y = "surface_y"  # y = f(x, z)
+    SURFACE_X = "surface_x"  # x = f(y, z)
+    SEGMENT_3D = "segment_3d"  # segment((..), (..)) and vector((..), (..))
     PARAMETRIC_CURVE_3D = "parametric_curve_3d"
     PARAMETRIC_SURFACE = "parametric_surface"
     IMPLICIT_3D = "implicit_3d"
     POINT_3D = "point_3d"
     ERROR = "error"
+
+# Top-level reserved calls that draw a segment or a vector in space.
+SEGMENT_NAMES = frozenset({"segment", "vector"})
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -174,6 +180,8 @@ def classify(node: Node, defined: Mapping[str, str] | None = None) -> ClassResul
         return ClassResult(LineKind.DISTRIBUTION)
     if head in STAT_PLOT_NAMES:
         return ClassResult(LineKind.STAT_PLOT)
+    if head in SEGMENT_NAMES:
+        return ClassResult(LineKind.SEGMENT_3D)
     if _bare_function_name(node, defined or {}) is not None:
         params = tuple(a.name for a in node.args if isinstance(a, Name))
         plot = LineKind.EXPLICIT_Y if params == ("x",) else None
@@ -248,12 +256,17 @@ def _classify_named(name: str, rhs: Node) -> ClassResult:
         if "y" in free:
             return ClassResult(LineKind.IMPLICIT)
         if "z" in free:
+            # y = f(x, z) is a height surface along y; only x and z may vary.
+            if free <= {"x", "z"}:
+                return ClassResult(LineKind.SURFACE_Y)
             return ClassResult(LineKind.IMPLICIT_3D)
         return ClassResult(LineKind.EXPLICIT_Y)
     if name == "x":
         if "x" in free:
             return ClassResult(LineKind.IMPLICIT)
         if "z" in free:
+            if free <= {"y", "z"}:
+                return ClassResult(LineKind.SURFACE_X)
             return ClassResult(LineKind.IMPLICIT_3D)
         return ClassResult(LineKind.EXPLICIT_X)
     if name == "r":
@@ -261,6 +274,8 @@ def _classify_named(name: str, rhs: Node) -> ClassResult:
             return ClassResult(LineKind.IMPLICIT)
         return ClassResult(LineKind.POLAR)
     if name == "z":
+        if "z" in free:
+            return ClassResult(LineKind.IMPLICIT_3D)
         return ClassResult(LineKind.SURFACE_Z)
     if _is_literal(rhs):
         return ClassResult(LineKind.NUMBER_DEF, slider=True)

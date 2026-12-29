@@ -17,110 +17,122 @@
 - Fase 8: `.pygraph` (salva/apri/recenti/autosave), undo/redo, export
   PNG/SVG/CSV/appunti, impostazioni, tema.
 - Fase 9: derivate simboliche con ripiego numerico, integrali Gauss-Kronrod
-  7-15 (tanh-sinh di riserva, somma cumulativa per `int(t=0,x,·)`), punti
-  notevoli con cerchietti grigi ed etichette fissabili con le coordinate.
+  7-15, punti notevoli con etichette fissabili.
+- Fase 10: spazio 3D: telecamera orbitale, scatole con spigoli/assi/griglia,
+  superfici `z=…`/`x=…`/`y=…`, parametriche `u,v`, curve 3D adattive,
+  punti 3D, segmenti, maglia e scala di colori OKLab, inerzia, esportazione
+  PNG, modalità 2D/3D nel menu Vista.
 
-## Interfacce pubbliche (principali; fase 9 in cima)
+## Interfacce pubbliche (principali; fase 10 in cima)
 
-### core/differentiate.py
-- `differentiate(node, var, context=None, order=1) -> Node|None`: derivata
-  `order`-esima (1–4); `context` = defs `nome → (parami, corpo)` o
-  `Workspace`; `None` = ripiego numerico. Cache per (nodo, var, ordine, defs,
-  unità angoli); oltre 5 000 nodi → `None`.
+### render/view3d.py (puro NumPy)
+- `View3D(width_px, height_px)`: campi `azimuth/elevation/distance/fov`,
+  limiti `xmin..zmax` (mondo). `state() -> dict`, `apply_state(dict)`,
+  `reset()`, `resize`, `clone_size(w,h,ratio)`, `center`, `half_extents`,
+  `world_to_box(arr)` / `box_to_world(arr)` (scatola = cubo [-1,1]³),
+  `camera_basis()`, `mvp()`, `units_per_px()`, `project(world) ->
+  (px, depth, vis)`, `project_box`, `orbit(dx,dy)`, `set_view(az,el)`,
+  `pan(dx,dy)`, `zoom(factor)`, `camera_uniform() -> float32[148]`
+  (view+proj trasposte, matrice normale 3×4, box_min, box_size).
 
-### core/simplify.py
-- `simplify(node)`, `node_count(node)`, `fold_constant(node) -> float|None`,
-  `is_constant(node)`. `0*a → 0` solo se `a` sempre definito, altrimenti
-  `Restrict(0, a<=a)`.
+### render/box3d.py (puro NumPy)
+- `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
+  con `edges/axes/grid/ticks` (pezzi in coordinate del cubo) e `labels`
+  (`Label(x,y,text,halign,valign)` in pixel logici); `plane_steps(view,
+  ratio) -> (step_x, step_y)`: passi della griglia sul piano z=0.
 
-### core/calculus.py
-- `kronrod_integral(evaluate, body, var, env, low, high) -> Value`: GK7-15
-  adattivo (tol 1e-10 rel / 1e-12 abs, max 2 000 suddivisioni per campione),
-  estremi infiniti con `t=u/(1-u²)`, ordine scambiato → segno, tanh-sinh per
-  campioni lenti, `NaN` se non converge, `MathError` se nessun campione
-  converge; percorso cumulativo quando `low` è costante, `high` ordinato e
-  l'integranda dipende solo da `var`.
-- `numerical_derivative(evaluate, body, var, env, order)`: stencil centrali
-  + Richardson, ordini 1–4.
+### sampling/surfaces.py (puro, senza Qt)
+- `surface_mesh(position(u,v)->(3,n), u_lo,u_hi,v_lo,v_hi, nu,nv, center,
+  half, cancel) -> (verts, norms, params, idx)`; `norms` da differenze
+  centrali in coordinate normalizzate; quad con salti scartate, bordi del
+  dominio riempiti con 10 bisezioni; `SurfaceCancelled(SamplingCancelled)`.
+- `sample_curve3d(position(t)->(3,n), project->(px,vis), t_lo,t_hi, cancel)
+  -> (segs (m,2,3), groups int32)`: suddivisione adattiva sulla proiezione
+  (soglia 2 px, 6 livelli).
 
-### core/evaluator.py, core/workspace.py
-- `Env(..., deriver=None)`: gancio `Deriver = (Node, var, order) → Node|None`
-  propagato da `child()`; `Derivative`/`Prime` → `_derive` (simbolico poi
-  numerico; `Prime` oltre ordine 4 → `MathError`).
-- `Workspace.function_defs() -> {nome: (parami, corpo)}`,
-  `Workspace.deriver()` installato negli `Env` di `value/plot_value`.
+### render/lines3d.py, render/mesh3d.py (wgpu/WGSL)
+- `Line3DSpec(segs (n,2,3) cubo f32, color rgba, width_px)` con
+  `Line3DRenderer`: larghezza costante in pixel (offset in spazio schermo),
+  depth test senza scrittura; `Point3DSpec/Point3DRenderer`: quads rivolti
+  alla camera, profondità corretta nel frammento.
+- `SurfaceSpec(pos,nrm,col,idx,color,opacity,mesh,step)` con
+  `SurfaceRenderer`: luce doppia fissa sulla camera + ambiente, facce
+  bidirezionali, linee di maglia dai passi del mondo (`fwidth`), `discard`
+  fuori scatola; multisample 4, `depth32float`. `colormap_z(z, lo, hi)`:
+  OKLab su 5 fermi percettivi.
 
-### sampling/features.py (puro, senza Qt)
-- `Feature(kind, x, y, text)`, costanti `ZERO/YINT/MAXIMUM/MINIMUM/END/
-  HOLE/CROSS`; `find_curve_features(f, df, tmin, tmax, px, to_xy)`,
-  `find_intersections(f, g, ...)`, `format_number`, `point_text`,
-  `identity_xy`/`swap_xy`. Fusione <3 px, max 100 per curva.
+### ui/compute3d.py
+- payload `SurfacePayload(verts,norms,idx)`, `Curve3DPayload(segs,groups)`,
+  `Point3DPayload(pts)` (mondo, float64); `build_job3d(ws, item, info, seq,
+  view, coarse) -> Job|None` (griglia 128² in interazione, 384² a riposo).
 
-### ui/
-- `compute.build_feature_job(ws, info, seq, view, axes, partners) -> Job|None`
-  (id = `FEATURE_ID_BASE + id`), `ComputeWorker.submit(job, low=False)`:
-  i job a priorità bassa girano solo a coda curve vuota.
-- `controller`: selezione curva (`_selected_id`), `_request_features`,
-  etichette fissate `_pins`; `canvas2d`: `set_features(pts)`,
-  `set_feature_labels(labels)`, `feature_at(px, py)` (px fisici), anelli
-  grigi disegnati dopo le curve.
-- Fase 8 (in uso): `serialize`, `GraphSettings`, `View2D` log/assi,
-  `scene2d.build_scene`, `theme`, `History`, `export`, `SettingsDialog`,
-  `controller.undo/redo/update_settings/export_*`.
+### ui/canvas3d.py
+- `Canvas3D(QRenderWidget)`: segnali `view_changed`, `interaction(bool)`;
+  `set_surfaces/set_curves/set_points`, `set_dark`, `set_display_options
+  (text_scale, width_scale)`, `set_grid_visible`, `set_numbers_visible`,
+  `set_inertia`, `reset_view`, `apply_view(dict)`, `set_preset(front|side|
+  top)`, `render_offscreen(...) -> QImage`. Trascina = orbita, Shift = pan,
+  rotella = zoom, doppio clic = reset, tasti F/L/A. `draw()` non fa nulla
+  se il widget è nascosto.
+
+### ui/controller3d.py
+- `DRAWABLE3D` (insieme di `LineKind`); `Controller3D(doc, ws, panel,
+  canvas, worker)`: `set_active`, `resample_row/resample_all`, `rebuild(id)`,
+  `forget/forget_all/clear_scene`, `set_uv_range`, `set_surface_options`,
+  `sync_options`, `set_dark`. Il worker è lo stesso del 2D: "l'ultimo job
+  per riga vince" vale su entrambe le modalità; i payload si distinguono
+  dal tipo.
+
+### ui/controller.py, ui/main_window.py (modalità)
+- `Controller(doc, ws, panel, canvas, canvas3d, parent)`, segnale
+  `mode_changed(str)`; `set_mode("2d"|"3d")`, `capture_view()` salva anche
+  la camera 3D; `_resample/_resample_all/_is_drawable/_kind_text` delegano
+  al companions 3D quando `doc.mode == "3d"`. `MainWindow`: `QStackedWidget`
+  dei due canvas, menu Vista (modalità, frontale/laterale/alto, inerzia in
+  `QSettings`), PNG/appunti dal canvas attivo, SVG bloccato in 3D.
+
+### core (aggiunte fase 10)
+- `LineKind.SURFACE_X/Y/Z`, `PARAMETRIC_SURFACE`, `PARAMETRIC_CURVE_3D`,
+  `POINT_3D`, `SEGMENT_3D`, `IMPLICIT_3D`; `segment(a,b)`/`vector(a,b)`
+  nomi riservati; `ExpressionItem.v_min/v_max`; `LineStyle.mesh/colormap`;
+  `View3DState` e `Document.mode/view3d` (serializzati).
 
 ## Decisioni
 
-- `main` contiene ora le fasi 1-9 (merge rapido di `fase-9`, creato da
-  `fase-8`).
-- Derivata: definita dalla fase 9. Il gancio `deriver` arriva dal
-  `Workspace`, che passa le definizioni utente (variabili = parami vuoti):
-  la sostituzione delle definizioni rende correta la derivata anche quando
-  `x` dipende da variabili; i parametri di regressione restano costanti.
-  Lo spazio delle funzioni ricorsive/casuali/liste torna `None` →
-  Richardson sul posto.
-- Gradi: `sin` ecc. producono `k·cos(u)·u'` (il `cos` resta in unità
-  utente); le arcinverse `F'(u)/k`; le iperboliche non hanno fattore `k`
-  (coerente con `builtins._ANGLE_INPUT/_ANGLE_OUTPUT`).
-- Integrali: l'integranda è valutata in blocchi di 8 campioni; il
-  raffinamento è vettoriale sugli intervalli (matrici `(m,B)` con NaN di
-  riempimento). Un campione che non accumula nulla dopo 4 round è passato
-  subito al tanh-sinh (poli/frontiere). I nodi GK non toccano gli estremi:
-  singolarità integrabili convergono.
-- Integrale divergente: NaN per i campioni che non convergono; messaggio
-  `l'integrale non converge` solo se nessuno converge.
-- Percorso cumulativo: `free_names(body) ⊆ {var} ∪ costanti`, `low`
-  costante, `high` strettamente monotono (la griglia dei campioni di
-  `EXPLICIT_Y` lo è).
-- Punti notevoli: cercati in spazio-asse (assi log inclusi; gli zeri e gli
-  estremi sono preservati dal cambio monotono di variabile), valori y in
-  mondo; su asse log l'intercetta `x=1` dell'asse log non è mostrata come
-  `YINT`. Il parametro `upp` di `features` è ciò che `View2D.sx` è: unità
-  mondo per pixel (non larghezza in pixel); griglia ~2 px, fusione ~3 px.
-  Cerchietti solo sulla curva selezionata; un clic breve su una curva la
-  seleziona (`click_fn` del canvas), un clic su un cerchietto fissa/libera
-  l'etichetta, la pressione lunga 350 ms resta il gesto del trace;
-  l'etichetta `"(x, y)"` aggiunge `≈ forma esatta` quando il valore
-  coincide entro 1e-12 relativo con intero, frazione (den ≤ 100) o
-  multiplo semplice di π.
-- Intersezioni curva-curva: solo tra curve con lo stesso parametro
-  (due `EXPLICIT_Y` o due `EXPLICIT_X`), calcolate dal job della curva
-  selezionata contro le `TraceInfo` delle altre.
+- `main` contiene le fasi 1-9; la fase 10 è sul branch `fase-10`.
+- La camera 3D, come la vista 2D, non è uno step di history: viene salva-
+  ta nel documento al salvataggio e al cambio di modalità (`capture_view`).
+- `y = f(x)` in 3D diventa un cilindro lungo z; i `POINT` 2D si disegnano
+  su z=0; `IMPLICIT_3D` e le disequazioni non sono disegnabili (la riga
+  dice «non viene disegnata»).
+- Quad con salti: deviazione del centro valutato sui vertici; ≤0.15 trian-
+  goli semplici, ≤0.5 ventaglio attraverso il centro, altrimenti quad
+  scartata.
+  I bordi del dominio (es. `sqrt(4-x²-y²)`) si riempiono con punti bise-
+  zionati sul bordo (pentagoni/quad), max 20 000 ventagli per mesh.
+- Valutazione dei centri quad vettorizzata: a 384² un ciclo Python per
+  quad costerebbe ~15 s.
+- `SurfaceCancelled` deriva da `SamplingCancelled`: la cancellazione non
+  stampa traceback nel worker condiviso.
+- MSAA: texture colore e profondità proprie con `sample_count=4` e
+  `resolve_target` sul canvas (il `configure` di rendercanvas non espone
+  il conteggio); ricreate al resize; offscreen a 1 campione.
+- La maglia della superficie è calcolata dagli shader dalle coordinate del
+  mondo (`fract(world/step)` / `fwidth`): nessuna geometria extra per le
+  linee.
+- Switch di modalità: `canvas3d.apply_view(doc.view3d)` (fermo) poi
+  `set_active(True)` (un solo ricampionamento completo); `load/undo/new`
+  mettono 3D in pausa (`_hold_3d`) e riallineano con `_apply_mode`.
 
 ## Problemi noti
 
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
-- `0*a → 0` usa `a<=a` come dominio: `a=inf` resta definito (già vero nel
-  prodotto), `a` che segnala un errore propaga comunque l'errore.
-- `log_b`/`ln_b` con base da una variabile: `differentiate` riconosce solo
-  basi numeriche, altrimenti ripiego numerico (corretto ma meno preciso).
-- Sommatorie con `prod` non derivabili simbolicamente → numerico.
-- Integrali parzialmente divergenti: i campioni NaN non mostrano un avviso
-  di riga (solo il messaggio quando nessuno converge).
-- Buchi rilevati solo se il punto non definito cade su un campione della
-  griglia (~2 px).
-- Richiesta feature: `builtins.angle_scale()` è letta nel thread di lavoro;
-  se l'unità angoli cambia durante un job in coda, il simbolo può nascere
-  con il fattore vecchio (il job successivo lo corregge).
-- `controller.py` ~1800 righe, `compute.py` ~1080, `canvas2d.py` ~860: da
-  dividere in una fase successiva. Le etichette fissate non finiscono
-  nell'SVG (overlay come i trace).
+- Curve/superfici parametriche con componenti multiple (def a più righe)
+  usano la prima riga anche in 3D.
+- Segmenti con un estremo non definito sono scartati interi.
+- SVG non disponibile in 3D; l'export CSV non dipende dalla modalità.
+- Le funzioni con `z` dentro funzioni a più variabili o liste restano
+  `IMPLICIT_3D` (non disegnate).
+- L'inerzia della rotazione è attiva di default, si disattiva dal menu
+  Vista (valore memorizzato in `QSettings`).
+- `controller.py` ~1900 righe: da dividere in una fase successiva.

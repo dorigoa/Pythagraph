@@ -80,6 +80,19 @@ ROW_CREATE_SLIDER_ALL = "tutti"
 ROW_T_RANGE = "intervallo di t"
 ROW_LABEL = "etichetta"
 
+# -- 3D mode (phase 10) ---------------------------------------------------------
+MODE_2D = "Piano &2D"
+MODE_3D = "Spazio &3D"
+MENU_VIEW_FRONT = "Vista &frontale"
+MENU_VIEW_SIDE = "Vista &laterale"
+MENU_VIEW_TOP = "Vista &dall’alto"
+MENU_INERTIA = "&Rotazione con inerzia"
+EXPORT_SVG_NOT_3D = "L’immagine SVG non è disponibile nella vista 3D."
+ROW_U_RANGE = "intervallo di u"
+ROW_V_RANGE = "intervallo di v"
+SURFACE_MESH = "maglia"
+SURFACE_COLORMAP = "scala di colori"
+
 POINT_JOIN = "unisci con linee"
 POINT_FILL = "riempi poligono"
 POINT_SHAPES: tuple[tuple[str, str], ...] = (
