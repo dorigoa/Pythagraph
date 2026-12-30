@@ -120,11 +120,10 @@
   quad costerebbe ~15 s.
 - `SurfaceCancelled` deriva da `SamplingCancelled`: la cancellazione non
   stampa traceback nel worker condiviso.
-- MSAA: texture colore e profondità proprie con `sample_count=4` e
-  `resolve_target` sul canvas (il `configure` di rendercanvas non espone
-  il conteggio); ricreate al resize; offscreen a 1 campione. Pipeline e
-  bind group per conteggio campioni: il layout `auto` è esclusivo della
-  pipeline che lo crea.
+- MSAA: texture proprie `sample_count=4` con `resolve_target` sul canvas
+  (il `configure` di rendercanvas non espone il conteggio); ricreate al
+  resize; offscreen a 1 campione. Pipeline e bind group per conteggio:
+  il layout `auto` è esclusivo della pipeline che lo crea.
 - Telecamera: la view ha righe (destra, su, direzione): guarda `-z_view`,
   quindi `w = -z_view > 0` davanti. La proiezione CPU (`project`,
   `project_box`) usa la forma a riga `p @ mvp[:, :3].T + mvp[:, 3]` (i
