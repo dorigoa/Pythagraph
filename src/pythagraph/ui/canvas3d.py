@@ -330,7 +330,7 @@ class Canvas3D(QRenderWidget):
                 "view": self._depth.create_view(),
                 "depth_load_op": "clear",
                 "depth_store_op": "discard",
-                "clear_value": 1.0,
+                "depth_clear_value": 1.0,
             },
         )
         self._draw_into(rp, w_px, h_px, ratio, colors, scene)
@@ -415,7 +415,7 @@ class Canvas3D(QRenderWidget):
                     "view": depth.create_view(),
                     "depth_load_op": "clear",
                     "depth_store_op": "discard",
-                    "clear_value": 1.0,
+                    "depth_clear_value": 1.0,
                 },
             )
             self._draw_into(rp, width_px, height_px, ratio, colors, scene)

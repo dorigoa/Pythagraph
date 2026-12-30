@@ -38,7 +38,8 @@
   (questo build rifiuta `@` come operatore); il tipo è `mat4x4<f32>`/
   `mat3x3<f32>`, non gli alias `mat4x4f`/`mat3x3f`; la matrice normale è
   `mat3x3<f32>` (stride uniform 16/colonna = 12 float, compatibile con
-  `camera_uniform`).
+  `camera_uniform`). Nell'attacco di profondità del render pass la chiave
+  è `depth_clear_value` (`clear_value` vale solo negli attacchi colore).
 
 ### render/box3d.py (puro NumPy)
 - `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
