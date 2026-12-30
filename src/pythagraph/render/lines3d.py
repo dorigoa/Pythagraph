@@ -168,7 +168,9 @@ class _Slot:
         self.capacity = max(capacity, 16)
         self.vert_bytes = vert_bytes
         self.geo_buf = self._make_geo()
-        self.bind_group: wgpu.GPUBindGroup | None = None
+        # One bind group per sample count: an auto layout belongs to
+        # the pipeline that created it (see _BaseRenderer._pipeline).
+        self.bind_groups: dict[int, wgpu.GPUBindGroup] = {}
 
     def _make_geo(self) -> wgpu.GPUBuffer:
         return self.device.create_buffer(
@@ -182,11 +184,16 @@ class _Slot:
         while self.capacity < count:
             self.capacity *= 2
         self.geo_buf = self._make_geo()
-        self.bind_group = None
+        self.bind_groups.clear()
 
 
 class _BaseRenderer:
-    """Shared camera buffer and slot rotation for the two 3D pipelines."""
+    """Shared camera buffer and slot rotation for the two 3D pipelines.
+
+    One pipeline per sample count is built lazily: the pipeline must
+    match the attachments of the pass (MSAA 4 on screen, 1 offscreen),
+    see :meth:`set_sample_count`.
+    """
 
     def __init__(
         self, device: wgpu.GPUDevice, label: str, code: str, target_format: str,
@@ -194,31 +201,54 @@ class _BaseRenderer:
     ) -> None:
         self._device = device
         self._vert_bytes = vert_bytes
-        shader = device.create_shader_module(label=label, code=code)
-        comp = {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"}
-        self._pipe = device.create_render_pipeline(
-            label=label,
-            layout="auto",
-            vertex={"module": shader, "entry_point": "vs", "buffers": []},
-            primitive={"topology": "triangle-strip"},
-            depth_stencil={
-                "format": DEPTH_FORMAT,
-                "depth_write_enabled": depth_write,
-                "depth_compare": "less",
-            },
-            fragment={
-                "module": shader,
-                "entry_point": "fs",
-                "targets": [{"format": target_format, "blend": {"color": comp, "alpha": comp}}],
-            },
-        )
-        self._layout = self._pipe.get_bind_group_layout(0)
+        self._label = label
+        self._shader = device.create_shader_module(label=label, code=code)
+        self._target_format = target_format
+        self._depth_write = depth_write
+        self._pipes: dict[int, wgpu.GPURenderPipeline] = {}
+        self._samples = 1
+        self._layouts: dict[int, wgpu.GPUBindGroupLayout] = {}
         self.cam_buf = device.create_buffer(
             size=592, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
         )
         self._slots: list[_Slot] = []
         self._index = 0
         self._size_px: tuple[float, float] = (1.0, 1.0)
+
+    def set_sample_count(self, count: int) -> None:
+        self._samples = max(1, int(count))
+
+    def _pipeline(self) -> wgpu.GPURenderPipeline:
+        pipe = self._pipes.get(self._samples)
+        if pipe is None:
+            comp = {
+                "src_factor": "one",
+                "dst_factor": "one-minus-src-alpha",
+                "operation": "add",
+            }
+            pipe = self._device.create_render_pipeline(
+                label=f"{self._label} x{self._samples}",
+                layout="auto",
+                vertex={"module": self._shader, "entry_point": "vs", "buffers": []},
+                primitive={"topology": "triangle-strip"},
+                depth_stencil={
+                    "format": DEPTH_FORMAT,
+                    "depth_write_enabled": self._depth_write,
+                    "depth_compare": "less",
+                },
+                fragment={
+                    "module": self._shader,
+                    "entry_point": "fs",
+                    "targets": [
+                        {"format": self._target_format,
+                         "blend": {"color": comp, "alpha": comp}}
+                    ],
+                },
+                multisample={"count": self._samples},
+            )
+            self._layouts[self._samples] = pipe.get_bind_group_layout(0)
+            self._pipes[self._samples] = pipe
+        return pipe
 
     def set_size(self, width_px: float, height_px: float) -> None:
         self._size_px = (max(width_px, 1.0), max(height_px, 1.0))
@@ -244,9 +274,10 @@ class _BaseRenderer:
         queue.write_buffer(slot.size_buf, 0, size_data)
         queue.write_buffer(slot.style_buf, 0, style)
         queue.write_buffer(slot.geo_buf, 0, np.ascontiguousarray(geo, np.float32).reshape(-1))
-        if slot.bind_group is None:
-            slot.bind_group = self._device.create_bind_group(
-                layout=self._layout,
+        if self._samples not in slot.bind_groups:
+            self._pipeline()  # builds self._layouts[self._samples]
+            slot.bind_groups[self._samples] = self._device.create_bind_group(
+                layout=self._layouts[self._samples],
                 entries=[
                     {"binding": 0, "resource": {"buffer": self.cam_buf}},
                     {"binding": 1, "resource": {"buffer": slot.size_buf}},
@@ -272,8 +303,8 @@ class Line3DRenderer(_BaseRenderer):
         style = np.array([*spec.color, spec.width_px, 0.0, 0.0, 0.0], np.float32)
         self._prepare(slot, np.ascontiguousarray(spec.segs, np.float32).reshape(n * 2, 3),
                       style)
-        render_pass.set_pipeline(self._pipe)
-        render_pass.set_bind_group(0, slot.bind_group)
+        render_pass.set_pipeline(self._pipeline())
+        render_pass.set_bind_group(0, slot.bind_groups[self._samples])
         render_pass.draw(4, n)
 
 
@@ -292,6 +323,6 @@ class Point3DRenderer(_BaseRenderer):
         style = np.array([*spec.color, spec.radius_px, 0.0, 0.0, 0.0], np.float32)
         self._prepare(slot, np.ascontiguousarray(spec.pts, np.float32).reshape(n, 3),
                       style)
-        render_pass.set_pipeline(self._pipe)
-        render_pass.set_bind_group(0, slot.bind_group)
+        render_pass.set_pipeline(self._pipeline())
+        render_pass.set_bind_group(0, slot.bind_groups[self._samples])
         render_pass.draw(4, n)

@@ -51,6 +51,8 @@ INERTIA_MS = 16
 INERTIA_DECAY = 0.93
 INERTIA_MIN_PX = 3.0  # release faster than this (px per move) to keep spinning
 
+MSAA_SAMPLES = 4  # on-screen sample count; the offscreen PNG renders at 1
+
 _LIGHT = {
     "clear": (0.973, 0.973, 0.98, 1.0),
     "grid": (0.72, 0.72, 0.77, 0.75),
@@ -284,13 +286,18 @@ class Canvas3D(QRenderWidget):
         self._overlay.raise_()
         return ratio
 
+    def _set_samples(self, count: int) -> None:
+        """Match the pipelines to the sample count of the pass."""
+        for renderer in (self._surfaces, self._lines, self._points):
+            renderer.set_sample_count(count)
+
     def _ensure_textures(self, w_px: int, h_px: int) -> None:
         if self._tex_size == (w_px, h_px) and self._msaa is not None:
             return
         self._msaa = self._device.create_texture(
             label="msaa3d",
             size=(w_px, h_px, 1),
-            sample_count=4,
+            sample_count=MSAA_SAMPLES,
             dimension="2d",
             format=self._fmt,
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
@@ -298,7 +305,7 @@ class Canvas3D(QRenderWidget):
         self._depth = self._device.create_texture(
             label="depth3d",
             size=(w_px, h_px, 1),
-            sample_count=4,
+            sample_count=MSAA_SAMPLES,
             dimension="2d",
             format=wgpu.TextureFormat.depth32float,
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
@@ -311,6 +318,7 @@ class Canvas3D(QRenderWidget):
         ratio = self._sync_size()
         w_px, h_px = int(self.view.width_px), int(self.view.height_px)
         self._ensure_textures(w_px, h_px)
+        self._set_samples(MSAA_SAMPLES)
         colors = self._colors()
         scene = build_box3d(self.view, ratio, self._show_grid, self._show_numbers)
         texture = self.ctx.get_current_texture()
@@ -382,6 +390,7 @@ class Canvas3D(QRenderWidget):
         saved = self.view
         self.view = view
         try:
+            self._set_samples(1)
             colors = self._colors()
             scene = build_box3d(view, ratio, self._show_grid, self._show_numbers)
             texture = self._device.create_texture(

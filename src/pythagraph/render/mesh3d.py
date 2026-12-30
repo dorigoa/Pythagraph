@@ -214,7 +214,9 @@ class _Slot:
         self.i_cap = max(i_cap, 192)
         self.vbuf = self._make_v()
         self.ibuf = self._make_i()
-        self.bind_group: wgpu.GPUBindGroup | None = None
+        # One bind group per sample count: an auto layout belongs to the
+        # pipeline that created it (MSAA pass and offscreen pass differ).
+        self.bind_groups: dict[int, wgpu.GPUBindGroup] = {}
 
     def _make_v(self) -> wgpu.GPUBuffer:
         return self.device.create_buffer(
@@ -239,50 +241,77 @@ class _Slot:
             self.ibuf = self._make_i()
             grew = True
         if grew:
-            self.bind_group = None
+            self.bind_groups.clear()
 
 
 class SurfaceRenderer:
-    """Draws ``SurfaceSpec`` batches; buffers rotate through slots."""
+    """Draws ``SurfaceSpec`` batches; buffers rotate through slots.
+
+    The sample count of the render pass (4 on screen with MSAA, 1 for
+    the offscreen PNG) is set with :meth:`set_sample_count`; pipelines
+    are built lazily, one per count, because a pipeline must match the
+    sample count of the attachments it draws into.
+    """
 
     def __init__(self, device: wgpu.GPUDevice, target_format: str) -> None:
         self._device = device
-        shader = device.create_shader_module(label="mesh3d", code=WGSL)
-        comp = {"src_factor": "one", "dst_factor": "one-minus-src-alpha", "operation": "add"}
-        self._pipe = device.create_render_pipeline(
-            label="mesh3d",
-            layout="auto",
-            vertex={
-                "module": shader,
-                "entry_point": "vs",
-                "buffers": [{
-                    "array_stride": 48,
-                    "step": {"mode": "vertex"},
-                    "attributes": [
-                        {"format": "float32x3", "offset": 0, "shader_location": 0},
-                        {"format": "float32x3", "offset": 12, "shader_location": 1},
-                        {"format": "float32x3", "offset": 24, "shader_location": 2},
-                    ],
-                }],
-            },
-            primitive={"topology": "triangle-list", "cull_mode": "none"},
-            depth_stencil={
-                "format": DEPTH_FORMAT,
-                "depth_write_enabled": True,
-                "depth_compare": "less",
-            },
-            fragment={
-                "module": shader,
-                "entry_point": "fs",
-                "targets": [{"format": target_format, "blend": {"color": comp, "alpha": comp}}],
-            },
-        )
-        self._layout = self._pipe.get_bind_group_layout(0)
+        self._shader = device.create_shader_module(label="mesh3d", code=WGSL)
+        self._target_format = target_format
+        self._pipes: dict[int, wgpu.GPURenderPipeline] = {}
+        self._samples = 1
+        self._layouts: dict[int, wgpu.GPUBindGroupLayout] = {}
         self.cam_buf = device.create_buffer(
             size=592, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
         )
         self._slots: list[_Slot] = []
         self._index = 0
+
+    def set_sample_count(self, count: int) -> None:
+        self._samples = max(1, int(count))
+
+    def _pipeline(self) -> wgpu.GPURenderPipeline:
+        pipe = self._pipes.get(self._samples)
+        if pipe is None:
+            comp = {
+                "src_factor": "one",
+                "dst_factor": "one-minus-src-alpha",
+                "operation": "add",
+            }
+            pipe = self._device.create_render_pipeline(
+                label=f"mesh3d x{self._samples}",
+                layout="auto",
+                vertex={
+                    "module": self._shader,
+                    "entry_point": "vs",
+                    "buffers": [{
+                        "array_stride": 48,
+                        "step": {"mode": "vertex"},
+                        "attributes": [
+                            {"format": "float32x3", "offset": 0, "shader_location": 0},
+                            {"format": "float32x3", "offset": 12, "shader_location": 1},
+                            {"format": "float32x3", "offset": 24, "shader_location": 2},
+                        ],
+                    }],
+                },
+                primitive={"topology": "triangle-list", "cull_mode": "none"},
+                depth_stencil={
+                    "format": DEPTH_FORMAT,
+                    "depth_write_enabled": True,
+                    "depth_compare": "less",
+                },
+                fragment={
+                    "module": self._shader,
+                    "entry_point": "fs",
+                    "targets": [
+                        {"format": self._target_format,
+                         "blend": {"color": comp, "alpha": comp}}
+                    ],
+                },
+                multisample={"count": self._samples},
+            )
+            self._layouts[self._samples] = pipe.get_bind_group_layout(0)
+            self._pipes[self._samples] = pipe
+        return pipe
 
     def set_camera(self, data: np.ndarray) -> None:
         self._device.queue.write_buffer(self.cam_buf, 0, data)
@@ -305,16 +334,20 @@ class SurfaceRenderer:
         queue.write_buffer(slot.mat_buf, 0, mat)
         queue.write_buffer(slot.vbuf, 0, verts)
         queue.write_buffer(slot.ibuf, 0, spec.idx.astype(np.uint32).reshape(-1))
-        if slot.bind_group is None:
-            slot.bind_group = self._device.create_bind_group(
-                layout=self._layout,
+        pipe = self._pipeline()
+        bg = slot.bind_groups.get(self._samples)
+        if bg is None:
+            bg = self._device.create_bind_group(
+                layout=self._layouts[self._samples],
                 entries=[
                     {"binding": 0, "resource": {"buffer": self.cam_buf}},
                     {"binding": 1, "resource": {"buffer": slot.mat_buf}},
                 ],
             )
-        render_pass.set_pipeline(self._pipe)
-        render_pass.set_bind_group(0, slot.bind_group)
+            slot.bind_groups[self._samples] = bg
+        render_pass.set_pipeline(pipe)
+        render_pass.set_bind_group(0, bg)
+        render_pass.set_vertex_buffer(0, slot.vbuf)
         render_pass.set_index_buffer(slot.ibuf, "uint32")
         render_pass.draw_indexed(n_idx, 0, 0, 0, 0)
 
