@@ -211,10 +211,16 @@ class View3D:
     # -- interactions -------------------------------------------------------------
 
     def orbit(self, dx_px: float, dy_px: float) -> None:
-        """Drag rotation: azimuth and elevation follow the pointer."""
-        self.azimuth = (self.azimuth - dx_px * ORBIT_RATE) % (2.0 * math.pi)
+        """Drag rotation: the scene follows the pointer like a turntable.
+
+        At azimuth 0 the eye sits on +x and the screen's right is world
+        ``-y``, so dragging right must *increase* the azimuth (the eye
+        travels the opposite way around the box), and dragging down
+        (positive dy) lowers the eye.
+        """
+        self.azimuth = (self.azimuth + dx_px * ORBIT_RATE) % (2.0 * math.pi)
         self.elevation = float(
-            np.clip(self.elevation + dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
+            np.clip(self.elevation - dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
         )
 
     def set_view(self, azimuth: float, elevation: float) -> None:

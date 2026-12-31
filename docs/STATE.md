@@ -118,10 +118,10 @@
   zionati sul bordo (pentagoni/quad), max 20 000 ventagli per mesh.
 - Valutazione dei centri quad vettorizzata: a 384² un ciclo Python costa ~15 s.
 - `SurfaceCancelled` deriva da `SamplingCancelled`: niente traceback nel worker.
-- MSAA: texture proprie `sample_count=4` con `resolve_target` sul canvas
-  (il `configure` di rendercanvas non espone il conteggio); ricreate al
-  resize; offscreen a 1 campione. Pipeline e bind group per conteggio:
-  il layout `auto` è esclusivo della pipeline che lo crea.
+- MSAA: texture proprie 4x con `resolve_target` sul canvas, offscreen a 1
+  campione. Pipeline e bind group per conteggio: il layout `auto` è
+  esclusivo della pipeline che lo crea. Tacche e numeri all'altezza del
+  piano z=0 sul bordo vicino: così sono allineati ai grigliati.
 - Buffer di archiviazione: `array<vec3f>` ha stride 16 in WGSL, `lines3d`
   carica vec4. In wgpu-py `draw_indexed(n, instance_count, ...)`: 0 = nulla.
 - Telecamera: la view ha righe (destra, su, direzione): guarda `-z_view`,

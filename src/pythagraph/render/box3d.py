@@ -167,28 +167,42 @@ def _plane_steps(view: View3D, ratio: float) -> tuple[float, float]:
 # -- front-edge ticks -------------------------------------------------------------
 
 
-def _front_ticks(view: View3D, ratio: float) -> tuple[np.ndarray, list[Label]]:
-    """Ticks and numbers on the two bottom edges nearest to the camera.
+def _grid_z(center: np.ndarray, half: np.ndarray, view: View3D) -> float:
+    """Cube height of the world plane ``z = 0`` (the grid plane), or ``-1``
+    when that plane is outside the box."""
+    if view.zmin <= 0.0 <= view.zmax:
+        return (0.0 - center[2]) / half[2]
+    return -1.0
 
-    The bottom corner closest to the eye joins one edge running along
-    ``x`` (labelled with ``x`` values) and one running along ``y``.
+
+def _front_ticks(view: View3D, ratio: float) -> tuple[np.ndarray, list[Label]]:
+    """Ticks and numbers on the two box edges nearest to the camera.
+
+    They sit at the height where the ``z = 0`` grid plane meets those
+    edges, so each number lands exactly on its grid line at any camera
+    angle (on the bottom edges when the plane is outside the box).  The
+    corner closest to the eye joins one edge running along ``x`` (marked
+    with ``x`` values) and one running along ``y``.
     """
     cx, cy = _nearest_bottom_corner(view)
     step_x, step_y = _plane_steps(view, ratio)
     center = view.center()
     half = view.half_extents()
+    zc = _grid_z(center, half, view)
     segs: list[list[list[float]]] = []
     labels: list[Label] = []
     for value in grid2d.tick_values(view.xmin, view.xmax, step_x):
         t = (value - center[0]) / half[0]
-        a = [t, cy, -1.0]
-        segs.append([a, [t, cy, -1.0 - _TICK_LEN]])
-        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_x)))
+        a = [t, cy, zc]
+        segs.append([a, [t, cy, zc - _TICK_LEN]])
+        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_x),
+                                  [0.0, cy, zc]))
     for value in grid2d.tick_values(view.ymin, view.ymax, step_y):
         t = (value - center[1]) / half[1]
-        a = [cx, t, -1.0]
-        segs.append([a, [cx, t, -1.0 - _TICK_LEN]])
-        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_y)))
+        a = [cx, t, zc]
+        segs.append([a, [cx, t, zc - _TICK_LEN]])
+        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_y),
+                                  [cx, 0.0, zc]))
     if not segs:
         return np.zeros((0, 2, 3), np.float32), []
     return np.asarray(segs, dtype=np.float32), labels
@@ -208,9 +222,12 @@ def _nearest_bottom_corner(view: View3D) -> tuple[float, float]:
     return best
 
 
-def _tick_label(view: View3D, ratio: float, box_point: list[float], text: str) -> Label:
+def _tick_label(view: View3D, ratio: float, box_point: list[float], text: str,
+                base: list[float]) -> Label:
+    """Label beside ``box_point``, pushed away from the scale's ``base``
+    point (the middle of the same box edge)."""
     px, visible = view.project_box(np.asarray([box_point], dtype=np.float64))
-    center_px, _vis = view.project_box(np.array([[0.0, 0.0, -1.0]]))
+    center_px, _vis = view.project_box(np.asarray([base], dtype=np.float64))
     if not visible[0]:
         return Label(-1e6, -1e6, text, CENTER, MIDDLE)
     p = px[0]
