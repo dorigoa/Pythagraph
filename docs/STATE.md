@@ -40,9 +40,8 @@
   `mat3x3<f32>` (stride uniform 16/colonna = 12 float, compatibile con
   `camera_uniform`). Nell'attacco di profondità del render pass la chiave
   è `depth_clear_value` (`clear_value` vale solo negli attacchi colore).
-  In `lines3d` i pixel di `to_px` hanno l'origine in alto (come
-  `@builtin(position)`): la inversione y va fatta UNA volta sola,
-  altrimenti la scena GPU risulta speculare rispetto alle etichette CPU.
+  In `lines3d` i pixel di `to_px` hanno origine in alto: la inversione y
+  va fatta UNA volta sola (il doppio flip specchiava la scena GPU).
 
 ### render/box3d.py (puro NumPy)
 - `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
@@ -109,22 +108,21 @@
 ## Decisioni
 
 - `main` contiene le fasi 1-9; la fase 10 è sul branch `fase-10`.
-- La camera 3D, come la vista 2D, non è uno step di history: viene salva-
-  ta nel documento al salvataggio e al cambio di modalità (`capture_view`).
+- La camera 3D non è uno step di history: salvata nel documento (`capture_view`).
 - `y = f(x)` in 3D diventa un cilindro lungo z; i `POINT` 2D si disegnano
   su z=0; `IMPLICIT_3D` e le disequazioni non sono disegnabili (la riga
   dice «non viene disegnata»).
-- Quad con salti: deviazione del centro valutato sui vertici; ≤0.15 trian-
-  goli semplici, ≤0.5 ventaglio attraverso il centro, altrimenti quad
-  scartata.
-  I bordi del dominio (es. `sqrt(4-x²-y²)`) si riempiono con punti bise-
-  zionati sul bordo (pentagoni/quad), max 20 000 ventagli per mesh.
+- Quad con salti: deviazione del centro sui vertici; ≤0.15 triangoli
+  semplici, ≤0.5 ventaglio attraverso il centro, altrimenti quad scartata.
+  I bordi del dominio (es. `sqrt(4-x²-y²)`) si riempiono con punti
+  bisezionati sul bordo, max 20 000 ventagli per mesh.
 - Valutazione dei centri quad vettorizzata: a 384² un ciclo Python costa ~15 s.
 - `SurfaceCancelled` deriva da `SamplingCancelled`: niente traceback nel worker.
 - MSAA: texture proprie 4x con `resolve_target` sul canvas, offscreen a 1
   campione. Pipeline e bind group per conteggio: il layout `auto` è
   esclusivo della pipeline che lo crea. Tacche e numeri all'altezza del
-  piano z=0 sul bordo vicino: così sono allineati ai grigliati.
+  piano z=0 sul bordo vicino; offset etichetta = lontano dal centro
+  proiettato della scatola (regole perpendicolari al bordo tremano).
 - Buffer di archiviazione: `array<vec3f>` ha stride 16 in WGSL, `lines3d`
   carica vec4. In wgpu-py `draw_indexed(n, instance_count, ...)`: 0 = nulla.
 - Telecamera: righe view (destra, su, direzione) destrorse (`det = +1`,
@@ -132,6 +130,8 @@
   `-z_view`, quindi `w = -z_view > 0`. La proiezione CPU (`project`,
   `project_box`) usa la forma a riga `p @ mvp[:, :3].T + mvp[:, 3]` (i
   tagli giusti sono le COLONNE di mvp); gli 8 vertici hanno `w > 0`.
+  Trascina = "afferra la scatola": trascinando giù la faccia vicina
+  scende (eye sale); il salto di scala allo spigolo equidistante è voluto.
 - La maglia della superficie è calcolata dagli shader dalle coordinate del
   mondo (`fract(world/step)` / `fwidth`): nessuna geometria extra per le
   linee.
@@ -142,12 +142,9 @@
 ## Problemi noti
 
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
-- Curve/superfici parametriche con componenti multiple (def a più righe)
-  usano la prima riga anche in 3D.
+- Le def a più righe usano la prima riga anche in 3D.
 - Segmenti con un estremo non definito sono scartati interi.
 - SVG non disponibile in 3D; l'export CSV non dipende dalla modalità.
-- Le funzioni con `z` dentro funzioni a più variabili o liste restano
-  `IMPLICIT_3D` (non disegnate).
-- L'inerzia della rotazione è attiva di default, si disattiva dal menu
-  Vista (valore memorizzato in `QSettings`).
+- Funzioni con `z` in liste o più variabili restano `IMPLICIT_3D`.
+- Inerzia della rotazione attiva di default (menu Vista, `QSettings`).
 - `controller.py` ~1900 righe: da dividere in una fase successiva.

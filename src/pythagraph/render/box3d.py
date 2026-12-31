@@ -195,14 +195,12 @@ def _front_ticks(view: View3D, ratio: float) -> tuple[np.ndarray, list[Label]]:
         t = (value - center[0]) / half[0]
         a = [t, cy, zc]
         segs.append([a, [t, cy, zc - _TICK_LEN]])
-        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_x),
-                                  [0.0, cy, zc]))
+        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_x)))
     for value in grid2d.tick_values(view.ymin, view.ymax, step_y):
         t = (value - center[1]) / half[1]
         a = [cx, t, zc]
         segs.append([a, [cx, t, zc - _TICK_LEN]])
-        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_y),
-                                  [cx, 0.0, zc]))
+        labels.append(_tick_label(view, ratio, a, grid2d.format_number(value, step_y)))
     if not segs:
         return np.zeros((0, 2, 3), np.float32), []
     return np.asarray(segs, dtype=np.float32), labels
@@ -222,20 +220,22 @@ def _nearest_bottom_corner(view: View3D) -> tuple[float, float]:
     return best
 
 
-def _tick_label(view: View3D, ratio: float, box_point: list[float], text: str,
-                base: list[float]) -> Label:
-    """Label beside ``box_point``, pushed away from the scale's ``base``
-    point (the middle of the same box edge)."""
+def _tick_label(view: View3D, ratio: float, box_point: list[float], text: str) -> Label:
+    """Label beside ``box_point``, pushed 8 physical px away from the
+    projection of the box center (outside the box silhouette).
+
+    The direction comes from the box center, not from the edge middle:
+    a tick near the middle of its edge makes that reference degenerate,
+    and any perpendicular-to-the-edge rule flips sign there (the dot
+    product with a perpendicular is zero, so rounding noise decides and
+    the numbers jitter while orbiting)."""
     px, visible = view.project_box(np.asarray([box_point], dtype=np.float64))
-    center_px, _vis = view.project_box(np.asarray([base], dtype=np.float64))
+    center_px, _vis = view.project_box(np.zeros((1, 3)))
     if not visible[0]:
         return Label(-1e6, -1e6, text, CENTER, MIDDLE)
     p = px[0]
     d = p - center_px[0]
-    n = np.array([-d[1], d[0]])
-    norm = float(np.linalg.norm(n))
-    n = n / norm * 8.0 if norm > 1e-9 else np.array([0.0, 8.0])
-    if float(np.dot(n, d)) < 0.0:
-        n = -n
+    norm = float(np.linalg.norm(d))
+    n = d / norm * 8.0 if norm > 1e-9 else np.array([0.0, 8.0])
     return Label(float(p[0] + n[0]) / ratio, float(p[1] + n[1]) / ratio,
                  text, CENTER, MIDDLE)
