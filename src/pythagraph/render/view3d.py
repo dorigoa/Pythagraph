@@ -119,16 +119,21 @@ class View3D:
     # -- camera basis and matrices ----------------------------------------------
 
     def camera_basis(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Unit ``right``, ``up`` and ``forward`` (view) vectors."""
+        """Unit ``right``, ``up`` and ``forward`` (view) vectors.
+
+        Right-handed screen frame: ``right x up`` points back at the eye,
+        so ``right = forward x z_up`` and ``up = right x forward`` (the
+        other order mirrors the scene left-to-right).
+        """
         ce, se = math.cos(self.elevation), math.sin(self.elevation)
         direction = np.array(
             [ce * math.cos(self.azimuth), ce * math.sin(self.azimuth), se],
             dtype=np.float64,
         )
         forward = -direction
-        right = np.cross(_UP_WORLD, forward)
+        right = np.cross(forward, _UP_WORLD)
         right /= max(np.linalg.norm(right), 1e-300)
-        up = np.cross(forward, right)
+        up = np.cross(right, forward)
         up /= max(np.linalg.norm(up), 1e-300)
         return right, up, direction  # direction = eye offset / distance
 
@@ -214,13 +219,13 @@ class View3D:
         """Drag rotation: the scene follows the pointer like a turntable.
 
         At azimuth 0 the eye sits on +x and the screen's right is world
-        ``-y``, so dragging right must *increase* the azimuth (the eye
+        ``+y``, so dragging right must *decrease* the azimuth (the eye
         travels the opposite way around the box), and dragging down
-        (positive dy) lowers the eye.
+        (positive dy) raises the eye.
         """
-        self.azimuth = (self.azimuth + dx_px * ORBIT_RATE) % (2.0 * math.pi)
+        self.azimuth = (self.azimuth - dx_px * ORBIT_RATE) % (2.0 * math.pi)
         self.elevation = float(
-            np.clip(self.elevation - dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
+            np.clip(self.elevation + dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
         )
 
     def set_view(self, azimuth: float, elevation: float) -> None:

@@ -124,11 +124,11 @@
   piano z=0 sul bordo vicino: così sono allineati ai grigliati.
 - Buffer di archiviazione: `array<vec3f>` ha stride 16 in WGSL, `lines3d`
   carica vec4. In wgpu-py `draw_indexed(n, instance_count, ...)`: 0 = nulla.
-- Telecamera: la view ha righe (destra, su, direzione): guarda `-z_view`,
-  quindi `w = -z_view > 0` davanti. La proiezione CPU (`project`,
+- Telecamera: righe view (destra, su, direzione) destrorse (`det = +1`,
+  `right = forward x z_up`, altrimenti la scena è speculare): guarda
+  `-z_view`, quindi `w = -z_view > 0`. La proiezione CPU (`project`,
   `project_box`) usa la forma a riga `p @ mvp[:, :3].T + mvp[:, 3]` (i
-  tagli giusti sono le COLONNE di mvp). Verificato: gli 8 vertici della
-  scatola hanno `w > 0` e profondità in [0,1] con qualsiasi vista.
+  tagli giusti sono le COLONNE di mvp); gli 8 vertici hanno `w > 0`.
 - La maglia della superficie è calcolata dagli shader dalle coordinate del
   mondo (`fract(world/step)` / `fwidth`): nessuna geometria extra per le
   linee.
