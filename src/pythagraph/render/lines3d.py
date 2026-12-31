@@ -54,9 +54,12 @@ struct VOut {
 
 fn clip_of(p: vec3f) -> vec4f { return cam.proj * (cam.view * vec4f(p, 1.0)); }
 
+// Framebuffer pixels: y measured from the top, like @builtin(position).
+// NDC +y is up, hence the minus on the y term; the inverse below flips
+// it back exactly once (flipping twice mirrored the whole scene).
 fn to_px(c: vec4f) -> vec2f {
     let w = max(c.w, 1e-4);
-    return (c.xy / w * 0.5 + 0.5) * sz.size_px;
+    return vec2f(c.x / w * 0.5 + 0.5, 0.5 - c.y / w * 0.5) * sz.size_px;
 }
 
 @vertex
@@ -77,7 +80,7 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let clip = select(ca, cb, (vi & 1u) == 1u);
     let w = select(wa, wb, (vi & 1u) == 1u);
     let z = select(ca.z, cb.z, (vi & 1u) == 1u) / select(wa, wb, (vi & 1u) == 1u);
-    // Pixel -> NDC: x_ndc = 2 px / W - 1, y_ndc = 1 - 2 py / H (y flips).
+    // Framebuffer pixel -> NDC: x_ndc = 2 px / W - 1, y_ndc = 1 - 2 py / H.
     let rcp = vec2f(2.0 / sz.size_px.x, -2.0 / sz.size_px.y);
     var o: VOut;
     o.pos = vec4f((p * rcp + vec2f(-1.0, 1.0)) * w, z * w, w);

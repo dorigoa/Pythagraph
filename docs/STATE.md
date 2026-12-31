@@ -40,6 +40,9 @@
   `mat3x3<f32>` (stride uniform 16/colonna = 12 float, compatibile con
   `camera_uniform`). Nell'attacco di profondità del render pass la chiave
   è `depth_clear_value` (`clear_value` vale solo negli attacchi colore).
+  In `lines3d` i pixel di `to_px` hanno l'origine in alto (come
+  `@builtin(position)`): la inversione y va fatta UNA volta sola,
+  altrimenti la scena GPU risulta speculare rispetto alle etichette CPU.
 
 ### render/box3d.py (puro NumPy)
 - `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
