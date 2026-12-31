@@ -349,7 +349,8 @@ class SurfaceRenderer:
         render_pass.set_bind_group(0, bg)
         render_pass.set_vertex_buffer(0, slot.vbuf)
         render_pass.set_index_buffer(slot.ibuf, "uint32")
-        render_pass.draw_indexed(n_idx, 0, 0, 0, 0)
+        # wgpu-py order: index_count, instance_count, first_index, ...
+        render_pass.draw_indexed(n_idx)
 
     def _next_slot(self, spec: SurfaceSpec) -> _Slot:
         n_v = int(spec.pos.shape[0])

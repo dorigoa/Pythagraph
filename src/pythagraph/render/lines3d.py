@@ -41,7 +41,9 @@ struct Style { color: vec4f, width_px: f32, pad0: f32, pad1: f32, pad2: f32 };
 @group(0) @binding(0) var<uniform> cam: Cam;
 @group(0) @binding(1) var<uniform> sz: Size;
 @group(0) @binding(2) var<uniform> style: Style;
-@group(0) @binding(3) var<storage, read> segs: array<vec3f>;
+// vec4 (not vec3): WGSL gives array<vec3f> a 16-byte stride in storage
+// buffers, so the CPU packs each endpoint into 16 bytes anyway.
+@group(0) @binding(3) var<storage, read> segs: array<vec4f>;
 
 struct VOut {
     @builtin(position) pos: vec4f,
@@ -59,8 +61,8 @@ fn to_px(c: vec4f) -> vec2f {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let ca = clip_of(segs[2u * ii]);
-    let cb = clip_of(segs[2u * ii + 1u]);
+    let ca = clip_of(segs[2u * ii].xyz);
+    let cb = clip_of(segs[2u * ii + 1u].xyz);
     let wa = max(ca.w, 1e-4);
     let wb = max(cb.w, 1e-4);
     let pa = to_px(ca);
@@ -75,8 +77,10 @@ fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut 
     let clip = select(ca, cb, (vi & 1u) == 1u);
     let w = select(wa, wb, (vi & 1u) == 1u);
     let z = select(ca.z, cb.z, (vi & 1u) == 1u) / select(wa, wb, (vi & 1u) == 1u);
+    // Pixel -> NDC: x_ndc = 2 px / W - 1, y_ndc = 1 - 2 py / H (y flips).
+    let rcp = vec2f(2.0 / sz.size_px.x, -2.0 / sz.size_px.y);
     var o: VOut;
-    o.pos = vec4f((p / sz.size_px * vec2f(2.0, -2.0) + vec2f(1.0, 1.0)) * w, z * w, w);
+    o.pos = vec4f((p * rcp + vec2f(-1.0, 1.0)) * w, z * w, w);
     o.p = p;
     o.a = pa;
     o.b = pb;
@@ -100,7 +104,7 @@ struct Style { color: vec4f, radius_px: f32, pad0: f32, pad1: f32, pad2: f32 };
 @group(0) @binding(0) var<uniform> cam: Cam;
 @group(0) @binding(1) var<uniform> sz: Size;
 @group(0) @binding(2) var<uniform> style: Style;
-@group(0) @binding(3) var<storage, read> pts: array<vec3f>;
+@group(0) @binding(3) var<storage, read> pts: array<vec4f>;
 
 struct VOut {
     @builtin(position) pos: vec4f,
@@ -109,7 +113,7 @@ struct VOut {
 
 @vertex
 fn vs(@builtin(vertex_index) vi: u32, @builtin(instance_index) ii: u32) -> VOut {
-    let c = pts[ii];
+    let c = pts[ii].xyz;
     let clip = cam.proj * (cam.view * vec4f(c, 1.0));
     let r = max(style.radius_px, 0.5);
     var corner = vec2f(-1.0, -1.0);
@@ -287,13 +291,21 @@ class _BaseRenderer:
             )
 
 
+def _pad_vec4(points: np.ndarray) -> np.ndarray:
+    """``(n, 3)`` -> ``(n, 4)`` float32: one vec4 per WGSL storage element."""
+    rows = int(points.shape[0])
+    out = np.zeros((rows, 4), dtype=np.float32)
+    out[:, :3] = np.ascontiguousarray(points, dtype=np.float32).reshape(rows, 3)
+    return out
+
+
 class Line3DRenderer(_BaseRenderer):
     """3D segments with a constant pixel width, no depth writes."""
 
     def __init__(self, device: wgpu.GPUDevice, target_format: str) -> None:
-        # Storage holds 2 endpoints of 12 bytes each per segment.
+        # Storage holds 2 endpoints of 16 bytes each per segment.
         super().__init__(device, "lines3d", WGSL_LINES, target_format,
-                         depth_write=False, vert_bytes=24)
+                         depth_write=False, vert_bytes=32)
 
     def draw(self, render_pass: GPURenderPassEncoder, spec: Line3DSpec) -> None:
         n = int(spec.segs.shape[0]) if spec.segs.size else 0
@@ -301,10 +313,10 @@ class Line3DRenderer(_BaseRenderer):
             return
         slot = self._next_slot(n)
         style = np.array([*spec.color, spec.width_px, 0.0, 0.0, 0.0], np.float32)
-        self._prepare(slot, np.ascontiguousarray(spec.segs, np.float32).reshape(n * 2, 3),
-                      style)
+        self._prepare(slot, _pad_vec4(spec.segs.reshape(n * 2, 3)), style)
         render_pass.set_pipeline(self._pipeline())
         render_pass.set_bind_group(0, slot.bind_groups[self._samples])
+        # 4 vertices per segment, one instance per segment.
         render_pass.draw(4, n)
 
 
@@ -313,7 +325,7 @@ class Point3DRenderer(_BaseRenderer):
 
     def __init__(self, device: wgpu.GPUDevice, target_format: str) -> None:
         super().__init__(device, "points3d", WGSL_POINTS, target_format,
-                         depth_write=True, vert_bytes=12)
+                         depth_write=True, vert_bytes=16)
 
     def draw(self, render_pass: GPURenderPassEncoder, spec: Point3DSpec) -> None:
         n = int(spec.pts.shape[0]) if spec.pts.size else 0
@@ -321,8 +333,7 @@ class Point3DRenderer(_BaseRenderer):
             return
         slot = self._next_slot(n)
         style = np.array([*spec.color, spec.radius_px, 0.0, 0.0, 0.0], np.float32)
-        self._prepare(slot, np.ascontiguousarray(spec.pts, np.float32).reshape(n, 3),
-                      style)
+        self._prepare(slot, _pad_vec4(spec.pts.reshape(n, 3)), style)
         render_pass.set_pipeline(self._pipeline())
         render_pass.set_bind_group(0, slot.bind_groups[self._samples])
         render_pass.draw(4, n)
