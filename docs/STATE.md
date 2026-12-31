@@ -81,6 +81,8 @@
 - `Controller3D.stl_meshes() -> [(verts_mondo, idx)]`; curve di sezione
   ricalcolate con `clip_triangles` a ogni movimento del piano; spec
   trasparenti separate da `set_transparent` (opacità < 1).
+- `Controller3D.mark_coarse()`: griglia grossolana finché uno slider si
+  muove (lo chiama `Controller._on_slider_value` in modalità 3D).
 - `export.export_stl(c3d, parent)`: STL binario, coordinate del mondo,
   80 byte header + uint32 + record (normale, 3 vertici, attr uint16).
 - `Controller.controller3d` (property). Menu Vista → «Piano di sezione»
@@ -115,10 +117,23 @@
 - Piano di sezione: posizione `t ∈ [0,1]` sulla scatola, persistita non
   (solo asse in `QSettings`); trascinamento con Ctrl proiettando l'asse.
 
+- Zoom e pan 3D: la geometria mondo già calcolata viene rimappata subito
+  nella nuova scatola (`_remap_specs`); il ricampionamento segue, al più
+  uno ogni 40 ms e mai mentre un calcolo grossolano è in corso, altrimenti
+  ogni scatto di rotellina annullerebbe il precedente.
+- Entrando in 3D si azzerano nel worker condiviso i numeri di sequenza del
+  2D: con quelli vecchi i primi lavori 3D verrebbero scartati.
+- Export PNG 3D (1 campione): i pass scrivono con `store`, e senza
+  superfici trasparenti disegnano direttamente nella texture di export.
+
 ## Problemi noti
 
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
 - WBOIT non ha sorting esatto: sovrapposizioni dense possono sbagliare.
+- `compose` somma `accum` senza dividerlo per il peso: due strati
+  sovrapposti risultano più chiari del dovuto.
+- Le equazioni implicite usano sempre opacità 0,55 e ignorano quella
+  scelta nello stile della riga.
 - Coperchi delle disequazioni a griglia fissa: bordi un po' rugosi.
 - `z = f(x,y) {…}` con dominio molto irregolare può produrre mesh pesanti.
 - STL senza verifica di manifold: il file potrebbe non essere

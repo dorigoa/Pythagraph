@@ -152,20 +152,21 @@ class Scene3DGpu:
         ws = ratio  # line widths scale with the pixel ratio
         clear = frame.colors["clear"]
         # At 1 sample there is nothing to resolve: the opaque pass draws
-        # straight into the scene texture (no MSAA attachment needed).
+        # straight into its destination, which must then be stored.
         if self._samples > 1:
             color_view: wgpu.GPUTexture = self._msaa
             resolve = self._scene1 if oit else target
         else:
-            color_view = self._scene1
+            color_view = self._scene1 if oit else target
             resolve = None
+        store = "discard" if self._samples > 1 else "store"
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
                     "view": color_view.create_view(),
                     "resolve_target": resolve.create_view() if resolve is not None else None,
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": store,
                     "clear_value": clear,
                 }
             ],
@@ -216,20 +217,21 @@ class Scene3DGpu:
         else:
             acc_view, acc_resolve = self._acc1, None
             trans_view, trans_resolve = self._trans1, None
+        store = "discard" if self._samples > 1 else "store"
         rp = enc.begin_render_pass(
             color_attachments=[
                 {
                     "view": acc_view.create_view(),
                     "resolve_target": acc_resolve.create_view() if acc_resolve is not None else None,
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": store,
                     "clear_value": (0.0, 0.0, 0.0, 0.0),
                 },
                 {
                     "view": trans_view.create_view(),
                     "resolve_target": trans_resolve.create_view() if trans_resolve is not None else None,
                     "load_op": "clear",
-                    "store_op": "discard",
+                    "store_op": store,
                     "clear_value": (1.0, 1.0, 1.0, 1.0),
                 },
             ],

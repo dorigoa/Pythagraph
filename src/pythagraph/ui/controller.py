@@ -859,7 +859,10 @@ class Controller(QtCore.QObject):
             self.panel.set_text(id, item.text)
         self._expand_limits(id)
         self._refresh_all_infos()
-        self._mark_coarse()
+        if self.doc.mode == "3d" and self._c3d is not None:
+            self._c3d.mark_coarse()
+        else:
+            self._mark_coarse()
         self._resample_all()
         self._schedule_emit()
 

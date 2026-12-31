@@ -11,9 +11,15 @@ World ``float64`` geometry coming back from the worker is mapped into
 the cube and down to ``float32`` here, right before handing the specs
 to the canvas — the only place the precision drop happens (the normals
 were already computed in normalized space by the sampler).
+
+When the box changes (wheel, Shift+drag) the stored world geometry is
+mapped into the new box at once, so the picture follows the pointer; the
+resampling that fills the new limits runs behind it, throttled.
 """
 
 from __future__ import annotations
+
+from dataclasses import replace
 
 from PySide6 import QtCore
 
@@ -65,6 +71,7 @@ DRAWABLE3D = {
 }
 POINT_RADIUS_PX = 5.0
 FINE_DELAY_MS = 220  # quiet time after an interaction before the 384 grid
+VIEW_RESAMPLE_MS = 40  # at most one coarse resampling per interval
 # Boundary surfaces and caps of an inequality: semi-transparent (phase 11).
 IMPLIED_OPACITY = 0.55
 SECTION_COLOR = (0.95, 0.55, 0.10)
@@ -99,6 +106,13 @@ class Controller3D(QtCore.QObject):
         self._curves: dict[int, Line3DSpec] = {}
         self._points: dict[int, Point3DSpec] = {}
         self._section_curve: Line3DSpec | None = None
+        # Rows whose coarse geometry is still being computed.
+        self._coarse_pending: set[int] = set()
+
+        self._view_timer = QtCore.QTimer(self)
+        self._view_timer.setSingleShot(True)
+        self._view_timer.setInterval(VIEW_RESAMPLE_MS)
+        self._view_timer.timeout.connect(self._resample_throttled)
 
         self._fine_timer = QtCore.QTimer(self)
         self._fine_timer.setSingleShot(True)
@@ -116,9 +130,14 @@ class Controller3D(QtCore.QObject):
         """Activate on mode switch: rebuild everything for the new mode."""
         self.active = active
         if active:
+            # The 2D mode numbers its jobs separately: without this, the
+            # shared worker would drop the first 3D jobs as outdated.
+            for id in self.ws.order():
+                self._worker.forget(id)
             self._resample_all()
         else:
             self._fine_timer.stop()
+            self._view_timer.stop()
 
     def set_dark(self, dark: bool) -> None:
         self._dark = dark
@@ -136,8 +155,18 @@ class Controller3D(QtCore.QObject):
             self._resample({id})
 
     def resample_all(self) -> None:
-        if self.active:
+        if not self.active:
+            return
+        if self._coarse:
+            self._request_resample()
+        else:
             self._resample_all()
+
+    def mark_coarse(self) -> None:
+        """A slider is moving: stay on the coarse grid until it rests."""
+        if self.active:
+            self._coarse = True
+            self._fine_timer.start(FINE_DELAY_MS)
 
     def rebuild(self, id: int) -> None:
         """Style changed: rebuild the spec from the stored geometry."""
@@ -147,16 +176,22 @@ class Controller3D(QtCore.QObject):
 
     def forget(self, id: int) -> None:
         self._worker.forget(id)
-        self._geoms.pop(id, None)
+        had_geometry = self._geoms.pop(id, None) is not None
         self._seq.pop(id, None)
+        self._coarse_pending.discard(id)
         self._surfaces.pop(id, None)
         self._curves.pop(id, None)
         self._points.pop(id, None)
+        if had_geometry:
+            self._rebuild_section()
         if self.active:
             self._emit()
 
     def forget_all(self) -> None:
-        for id in list(self._geoms) + list(self._seq):
+        ids = set(self._geoms) | set(self._seq)
+        self._geoms.clear()
+        self._section_curve = None
+        for id in ids:
             self.forget(id)
 
     def _resample(self, ids: set[int]) -> None:
@@ -175,19 +210,45 @@ class Controller3D(QtCore.QObject):
             except MathError:
                 job = None
             if job is None:
+                self._coarse_pending.discard(id)
                 self._geoms.pop(id, None)
                 self._surfaces.pop(id, None)
                 self._curves.pop(id, None)
                 self._points.pop(id, None)
                 continue
+            if self._coarse:
+                self._coarse_pending.add(id)
+            else:
+                self._coarse_pending.discard(id)
             self._worker.submit(job)
 
     def _resample_all(self) -> None:
+        self._view_timer.stop()
         self._resample(set(self.ws.order()))
 
     def _on_view_changed(self) -> None:
-        if self.active:
-            self._resample_all()
+        """New box: redraw the known geometry in it now, resample later."""
+        if not self.active:
+            return
+        self._remap_specs()
+        self._rebuild_section()
+        self._emit()
+        self._request_resample()
+
+    def _request_resample(self) -> None:
+        """Throttle, not debounce: a running timer is left alone, so a
+        steady stream of events still produces geometry."""
+        if not self._view_timer.isActive():
+            self._view_timer.start()
+
+    def _resample_throttled(self) -> None:
+        if not self.active:
+            return
+        if self._coarse and self._coarse_pending:
+            # A newer job would cancel the running one before it delivers.
+            self._view_timer.start()
+            return
+        self._resample_all()
 
     def _on_interaction(self, started: bool) -> None:
         if not self.active:
@@ -208,6 +269,7 @@ class Controller3D(QtCore.QObject):
     def _on_result(self, id: int, seq: int, payload: object) -> None:
         if self.doc.item(id) is None or seq != self._seq.get(id):
             return
+        self._coarse_pending.discard(id)
         if payload is None:
             # A 3D row that failed: drop whatever it drew before.
             if self.is_drawable3d(self.ws.info(id)):
@@ -218,6 +280,7 @@ class Controller3D(QtCore.QObject):
             return
         self._geoms[id] = payload
         self._rebuild_spec(id)
+        self._rebuild_section()
         if self.active:
             self._emit()
 
@@ -232,48 +295,69 @@ class Controller3D(QtCore.QObject):
         item = self.doc.item(id)
         if payload is None or item is None:
             return
+        # An edited row may have changed type (surface -> curve -> point).
+        self._surfaces.pop(id, None)
+        self._curves.pop(id, None)
+        self._points.pop(id, None)
         view = self.canvas.view
         rgb = self._color(item.style.color)
-        if isinstance(payload, Implicit3DPayload):
-            specs = [
-                self._surface_spec(s, item, view, rgb, IMPLIED_OPACITY)
-                for s in [*payload.surfaces, payload.caps]
-                if s is not None
+        meshes = _drawn_meshes(payload)
+        if meshes:
+            opacity = (IMPLIED_OPACITY if isinstance(payload, Implicit3DPayload)
+                       else item.style.opacity)
+            self._surfaces[id] = [
+                self._surface_spec(mesh, item, view, rgb, opacity) for mesh in meshes
             ]
-            specs = [s for s in specs if s is not None]
-            if specs:
-                self._surfaces[id] = specs
-            else:
-                self._surfaces.pop(id, None)
-        elif isinstance(payload, SurfacePayload):
-            spec = self._surface_spec(payload, item, view, rgb, item.style.opacity)
-            if spec is None:
-                self._surfaces.pop(id, None)
-            else:
-                self._surfaces[id] = [spec]
         elif isinstance(payload, Curve3DPayload):
-            if payload.segs.size == 0:
-                self._curves.pop(id, None)
-            else:
+            if payload.segs.size:
                 box = view.world_to_box(payload.segs).astype(np.float32)
                 self._curves[id] = Line3DSpec(
                     box, (*rgb, item.style.opacity), item.style.width
                 )
         elif isinstance(payload, Point3DPayload):
-            if payload.pts.size == 0:
-                self._points.pop(id, None)
-            else:
+            if payload.pts.size:
                 box = view.world_to_box(payload.pts).astype(np.float32)
                 self._points[id] = Point3DSpec(
                     box, (*rgb, item.style.opacity), POINT_RADIUS_PX
                 )
 
+    def _remap_specs(self) -> None:
+        """Map the stored world geometry into the current box.  Only the
+        positions and the mesh-line step change: colors do not depend on
+        the box, and neither do the normals, because panning and zooming
+        keep its proportions."""
+        view = self.canvas.view
+        step = self._mesh_step(view)
+        for id, payload in self._geoms.items():
+            if id in self._surfaces:
+                self._surfaces[id] = [
+                    replace(spec, pos=view.world_to_box(mesh.verts).astype(np.float32),
+                            step=step)
+                    for spec, mesh in zip(self._surfaces[id], _drawn_meshes(payload))
+                ]
+            elif id in self._curves and isinstance(payload, Curve3DPayload):
+                self._curves[id] = replace(
+                    self._curves[id],
+                    segs=view.world_to_box(payload.segs).astype(np.float32),
+                )
+            elif id in self._points and isinstance(payload, Point3DPayload):
+                self._points[id] = replace(
+                    self._points[id],
+                    pts=view.world_to_box(payload.pts).astype(np.float32),
+                )
+
+    def _mesh_step(self, view: View3D) -> tuple[float, float, float]:
+        """World spacing of the lines drawn on the surfaces."""
+        ratio = self.canvas.get_pixel_ratio()
+        step_x, step_y = plane_steps(view, ratio)
+        upp = view.units_per_px() / max(ratio, 1e-6)
+        step_z = grid2d.nice_step(upp * 0.5 * (view.zmax - view.zmin), 70.0)
+        return step_x, step_y, step_z
+
     def _surface_spec(
         self, payload: SurfacePayload, item: ExpressionItem, view: View3D,
         rgb: tuple[float, float, float], opacity: float,
-    ) -> SurfaceSpec | None:
-        if payload.verts.size == 0 or payload.idx.size == 0:
-            return None
+    ) -> SurfaceSpec:
         pos = view.world_to_box(payload.verts).astype(np.float32)
         nrm = np.ascontiguousarray(payload.norms, dtype=np.float32)
         if item.style.colormap:
@@ -284,14 +368,10 @@ class Controller3D(QtCore.QObject):
             col = colormap_z(z, lo, hi)
         else:
             col = np.tile(np.asarray(rgb, np.float32), (pos.shape[0], 1))
-        ratio = self.canvas.get_pixel_ratio()
-        step_x, step_y = plane_steps(view, ratio)
-        upp = view.units_per_px() / max(ratio, 1e-6)
-        step_z = grid2d.nice_step(upp * 0.5 * (view.zmax - view.zmin), 70.0)
-        step = (step_x, step_y, step_z)
         return SurfaceSpec(
             pos=pos, nrm=nrm, col=col, idx=payload.idx, color=rgb,
-            opacity=opacity, mesh=item.style.mesh, step=step,
+            opacity=opacity, mesh=item.style.mesh,
+            step=self._mesh_step(view),
         )
 
     def _color(self, color: str) -> tuple[float, float, float]:
@@ -418,6 +498,17 @@ class Controller3D(QtCore.QObject):
         self.canvas.set_transparent([])
         self.canvas.set_curves([])
         self.canvas.set_points([])
+
+
+def _drawn_meshes(payload: object) -> list[SurfacePayload]:
+    """The non-empty meshes of a payload, in the order of its specs."""
+    if isinstance(payload, SurfacePayload):
+        meshes = [payload]
+    elif isinstance(payload, Implicit3DPayload):
+        meshes = [*payload.surfaces, *([payload.caps] if payload.caps else [])]
+    else:
+        return []
+    return [m for m in meshes if m.verts.size and m.idx.size]
 
 
 def _is_table(item: object) -> bool:

@@ -134,6 +134,12 @@ def _clean(v: np.ndarray) -> np.ndarray:
     return np.where(np.isinf(v), np.nan, v)
 
 
+def _check(cancel: CancelCheck | None) -> None:
+    """Leave between two heavy steps when the job is superseded."""
+    if cancel is not None and cancel():
+        raise SamplingCancelled
+
+
 def _evaluate(
     F: Ffun,
     xs: np.ndarray,
@@ -377,6 +383,7 @@ def _extract(
     keys = np.where(tri_used, keys, -1)
     flat = keys.ravel()
     good = flat >= 0
+    _check(cancel)
     uniq, inv = np.unique(flat[good], return_inverse=True)
     if uniq.size == 0:
         return _empty()
@@ -401,6 +408,7 @@ def _extract(
         return _empty()
     tri = tri_vert[tri_ok].astype(np.int32)
 
+    _check(cancel)
     # Winding: the face normal must follow the gradient.
     centers = verts[tri].mean(axis=1)
     g = _gradient(F, grad, centers, base_step)
@@ -410,6 +418,7 @@ def _extract(
     flip = (np.einsum("ij,ij->i", face_n, g) < 0.0) & (np.linalg.norm(g, axis=1) > 0.0)
     tri = np.where(flip[:, None], tri[:, ::-1], tri).astype(np.int32)
 
+    _check(cancel)
     norms = _vertex_normals(F, grad, verts, tri, base_step)
     return Implicit3DMesh(verts=verts, norms=norms, idx=tri, status="ok")
 
@@ -669,6 +678,13 @@ def clip_triangles(
     if not ok.any():
         return np.zeros((0, 2, 3))
     s0, s1, s2 = d0 >= 0.0, d1 >= 0.0, d2 >= 0.0
+    # Only the few triangles astride the plane go through the heavy part:
+    # the curve is recomputed at every wheel or drag event.
+    ok &= (s0 != s1) | (s1 != s2)
+    if not ok.any():
+        return np.zeros((0, 2, 3))
+    idx, d0, d1, d2 = idx[ok], d0[ok], d1[ok], d2[ok]
+    s0, s1, s2 = s0[ok], s1[ok], s2[ok]
     cross01 = s0 != s1
     cross12 = s1 != s2
     cross20 = s2 != s0
@@ -676,7 +692,7 @@ def clip_triangles(
     p1 = _edge_point(verts[idx[:, 1]], verts[idx[:, 2]], d1, d2, cross12)
     p2 = _edge_point(verts[idx[:, 2]], verts[idx[:, 0]], d2, d0, cross20)
     pts = np.stack([p0, p1, p2], axis=1)  # (m, 3, 3)
-    valid = np.isfinite(pts).all(axis=2) & ok[:, None]
+    valid = np.isfinite(pts).all(axis=2)
     count = valid.sum(axis=1)
     sel = count == 2
     if not sel.any():
