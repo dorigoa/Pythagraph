@@ -109,13 +109,21 @@ fn shade(i: VOut, front: bool) -> vec4f {
     return vec4f(rgb, alpha);
 }
 
+struct OOut {
+    @location(0) accum: vec4f,
+    @location(1) trans: vec4f,
+};
+
 // Order-independent pass: premultiplied color into the accumulation,
 // alpha into the transmittance (its blend multiplies by 1 - alpha).
 @fragment
-fn fs_oit(i: VOut, @builtin(front_facing) front: bool) -> @location(0) vec4f, @location(1) vec4f {
+fn fs_oit(i: VOut, @builtin(front_facing) front: bool) -> OOut {
     if (any(abs(i.boxp) > vec3f(1.001))) { discard; }
     let c = shade(i, front);
-    return vec4f(c.rgb * c.a, c.a), vec4f(0.0, 0.0, 0.0, c.a);
+    var o: OOut;
+    o.accum = vec4f(c.rgb * c.a, c.a);
+    o.trans = vec4f(0.0, 0.0, 0.0, c.a);
+    return o;
 }
 
 // Fallback (no MSAA float on the adapter): plain premultiplied blending.
