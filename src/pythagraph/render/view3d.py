@@ -216,16 +216,18 @@ class View3D:
     # -- interactions -------------------------------------------------------------
 
     def orbit(self, dx_px: float, dy_px: float) -> None:
-        """Drag rotation: the scene follows the pointer like a turntable.
+        """Drag rotation, like an orbit camera in a CAD viewer.
 
         At azimuth 0 the eye sits on +x and the screen's right is world
         ``+y``, so dragging right must *decrease* the azimuth (the eye
-        travels the opposite way around the box), and dragging down
-        (positive dy) raises the eye.
+        travels the opposite way around the box, the near face follows
+        the pointer).  Dragging down (positive dy) lowers the eye, so
+        the view angle moves with the pointer and one ends up looking
+        from below.
         """
         self.azimuth = (self.azimuth - dx_px * ORBIT_RATE) % (2.0 * math.pi)
         self.elevation = float(
-            np.clip(self.elevation + dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
+            np.clip(self.elevation - dy_px * ORBIT_RATE, -MAX_ELEVATION, MAX_ELEVATION)
         )
 
     def set_view(self, azimuth: float, elevation: float) -> None:
