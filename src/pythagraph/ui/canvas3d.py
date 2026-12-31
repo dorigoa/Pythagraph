@@ -19,6 +19,7 @@ controller highlights the intersection curves (``section_moved``).
 from __future__ import annotations
 
 import math
+import traceback
 from typing import TYPE_CHECKING
 
 # PySide6 must be imported before rendercanvas.qt.
@@ -105,6 +106,7 @@ class Canvas3D(QRenderWidget):
         self._section_axis = "none"
         self._section_t = 0.5
         self._section_drag = False
+        self._oit_ok = True  # flipped off if the OIT pass fails at runtime
 
         self._drag_last: tuple[float, float] | None = None
         self._shift_drag = False
@@ -372,6 +374,12 @@ class Canvas3D(QRenderWidget):
             transparent=transparent, curves=curves, points=self._point_specs,
         )
 
+    def _render_once(self, w_px: int, h_px: int, ratio: float, frame: Frame3D) -> None:
+        texture = self.ctx.get_current_texture()
+        enc = self._device.create_command_encoder()
+        self._gpu.render(enc, texture, w_px, h_px, ratio, self.view, frame)
+        self._device.queue.submit([enc.finish()])
+
     def draw(self) -> None:
         if not self.isVisible():
             return
@@ -379,11 +387,20 @@ class Canvas3D(QRenderWidget):
         w_px, h_px = int(self.view.width_px), int(self.view.height_px)
         scene = build_box3d(self.view, ratio, self._show_grid, self._show_numbers)
         frame = self._frame(scene)
-        texture = self.ctx.get_current_texture()
-        enc = self._device.create_command_encoder()
         self._gpu.set_sample_count(MSAA_SAMPLES)
-        self._gpu.render(enc, texture, w_px, h_px, ratio, self.view, frame)
-        self._device.queue.submit([enc.finish()])
+        try:
+            self._render_once(w_px, h_px, ratio, frame)
+        except Exception:
+            if not self._oit_ok:
+                raise
+            # The OIT pass failed at run time on this adapter even though
+            # the startup probe accepted it (for example an unsupported
+            # MSAA resolve of the accumulation textures).  Print the
+            # traceback once, degrade to plain alpha blending and redraw.
+            self._oit_ok = False
+            self._gpu.transparent.supports_msaa = False
+            traceback.print_exc()
+            self._render_once(w_px, h_px, ratio, frame)
         colors = self._colors()
         overlay = [
             (lb.x, lb.y, lb.text, lb.halign, lb.valign, colors["tick"])

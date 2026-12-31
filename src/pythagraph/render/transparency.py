@@ -172,10 +172,11 @@ fn fs(i: VOut) -> @location(0) vec4f {
 class TransparentRenderer:
     """Draws ``SurfaceSpec`` batches through the OIT or blend pipeline.
 
-    One pipeline per sample count, built lazily (the pass attachments
-    decide the count).  ``supports_msaa`` tells whether the 4-sample OIT
-    path is usable on this adapter; otherwise the caller must draw with
-    :meth:`draw_blended` inside the main pass.
+    One pipeline per sample count; the 4-sample OIT and compose pipelines
+    are built (and validated) up front by :meth:`_probe`.
+    ``supports_msaa`` tells whether the 4-sample OIT path is usable on
+    this adapter; otherwise the caller must draw with :meth:`draw_blended`
+    inside the main pass.
     """
 
     def __init__(self, device: wgpu.GPUDevice, target_format: str) -> None:
@@ -185,7 +186,6 @@ class TransparentRenderer:
         self._compose_shader = device.create_shader_module(
             label="oit_compose", code=_COMPOSE_WGSL
         )
-        self.supports_msaa = self._probe_msaa()
         self.cam_buf = device.create_buffer(
             size=592, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
         )
@@ -198,10 +198,18 @@ class TransparentRenderer:
         self._sampler = device.create_sampler(mag_filter="nearest", min_filter="nearest")
         self._compose_pipe: wgpu.GPURenderPipeline | None = None
         self._compose_layout: wgpu.GPUBindGroupLayout | None = None
+        # The probe needs the caches above, so it runs last.
+        self.supports_msaa = self._probe()
 
-    def _probe_msaa(self) -> bool:
-        """Try to create a 4-sample ``rgba16float`` render texture: some
-        adapters refuse it, and then the OIT path is unavailable."""
+    def _probe(self) -> bool:
+        """Validate the whole OIT configuration on this adapter: a
+        4-sample ``rgba16float`` texture, the accumulation pipeline and
+        the compose pipeline.  Creating the pipelines also checks the
+        blend states against the target formats, which a texture probe
+        alone cannot.  Any refusal disables OIT — the caller then draws
+        with :meth:`draw_blended` — and prints the reason once, so a
+        failing adapter is visible in the terminal instead of blanking
+        every frame with a repeated exception."""
         try:
             self._device.create_texture(
                 label="oit_probe",
@@ -211,7 +219,10 @@ class TransparentRenderer:
                 format=ACCUM_FORMAT,
                 usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
             )
-        except Exception:
+            self._oit_pipeline(4)
+            self._compose_pipeline()
+        except Exception as exc:
+            print(f"oit transparency unavailable on this adapter: {exc!r}")
             return False
         return True
 
@@ -226,8 +237,9 @@ class TransparentRenderer:
 
     # -- surface pipelines ---------------------------------------------------------
 
-    def _oit_pipeline(self) -> wgpu.GPURenderPipeline:
-        pipe = self._oit_pipes.get(self._samples)
+    def _oit_pipeline(self, count: int | None = None) -> wgpu.GPURenderPipeline:
+        n = self._samples if count is None else max(1, int(count))
+        pipe = self._oit_pipes.get(n)
         if pipe is None:
             add = {"src_factor": "one", "dst_factor": "one", "operation": "add"}
             mul = {
@@ -236,7 +248,7 @@ class TransparentRenderer:
                 "operation": "add",
             }
             pipe = self._device.create_render_pipeline(
-                label=f"oit x{self._samples}",
+                label=f"oit x{n}",
                 layout="auto",
                 vertex={
                     "module": self._shader,
@@ -265,10 +277,10 @@ class TransparentRenderer:
                         {"format": TRANS_FORMAT, "blend": {"color": mul, "alpha": mul}},
                     ],
                 },
-                multisample={"count": self._samples},
+                multisample={"count": n},
             )
-            self._layouts[("oit", self._samples)] = pipe.get_bind_group_layout(0)
-            self._oit_pipes[self._samples] = pipe
+            self._layouts[("oit", n)] = pipe.get_bind_group_layout(0)
+            self._oit_pipes[n] = pipe
         return pipe
 
     def _blend_pipeline(self) -> wgpu.GPURenderPipeline:
@@ -389,6 +401,22 @@ class TransparentRenderer:
         trans_view: wgpu.GPUTextureView,
     ) -> None:
         """Full-screen ``accum + scene * transmittance`` into the pass."""
+        pipe = self._compose_pipeline()
+        assert self._compose_layout is not None
+        bg = self._device.create_bind_group(
+            layout=self._compose_layout,
+            entries=[
+                {"binding": 0, "resource": scene_view},
+                {"binding": 1, "resource": accum_view},
+                {"binding": 2, "resource": trans_view},
+                {"binding": 3, "resource": self._sampler},
+            ],
+        )
+        rp.set_pipeline(pipe)
+        rp.set_bind_group(0, bg)
+        rp.draw(6)
+
+    def _compose_pipeline(self) -> wgpu.GPURenderPipeline:
         if self._compose_pipe is None:
             self._compose_pipe = self._device.create_render_pipeline(
                 label="oit compose",
@@ -406,16 +434,4 @@ class TransparentRenderer:
                 },
             )
             self._compose_layout = self._compose_pipe.get_bind_group_layout(0)
-        assert self._compose_layout is not None
-        bg = self._device.create_bind_group(
-            layout=self._compose_layout,
-            entries=[
-                {"binding": 0, "resource": scene_view},
-                {"binding": 1, "resource": accum_view},
-                {"binding": 2, "resource": trans_view},
-                {"binding": 3, "resource": self._sampler},
-            ],
-        )
-        rp.set_pipeline(self._compose_pipe)
-        rp.set_bind_group(0, bg)
-        rp.draw(6)
+        return self._compose_pipe

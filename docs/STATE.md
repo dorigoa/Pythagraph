@@ -120,3 +120,6 @@
   "pronto per la stampa".
 - Funzioni con `z` in liste o più variabili restano `IMPLICIT_3D`.
 - `controller.py` ~1900 righe: da dividere in una fase successiva.
+- Se l'adapter rifiuta la pipeline OIT (il probe la crea subito) o il
+  pass fallisce a runtime, si passa al blending semplice e il motivo
+  viene stampato una sola volta nel terminale.
