@@ -276,7 +276,9 @@ def _refine(
     ii, jj, kk = np.nonzero(sel)
     if ii.size == 0:
         return Vn, axes
-    offs = np.array([-1, 1, 3], dtype=np.int64)
+    # All 27 points of the subdivided cell, including edge midpoints and
+    # face centres.  The all-even corners already contain the old values.
+    offs = np.array([0, 1, 2], dtype=np.int64)
     ix = (2 * ii[:, None, None] + offs[None, :, None]).ravel()
     iy = (2 * jj[:, None, None] + offs[None, :, None]).ravel()
     iz = (2 * kk[:, None, None] + offs[None, :, None]).ravel()
@@ -292,7 +294,7 @@ def _refine(
         (ux >= 0) & (ux < Vn.shape[0])
         & (uy >= 0) & (uy < ny2)
         & (uz >= 0) & (uz < nz2)
-        & ((ux + uy + uz) % 2 == 1)
+        & (((ux & 1) != 0) | ((uy & 1) != 0) | ((uz & 1) != 0))
     )
     ux, uy, uz = ux[inside], uy[inside], uz[inside]
     if ux.size:
@@ -362,25 +364,35 @@ def _extract(
 
     # Every triangle references three edges; flatten and deduplicate the
     # keys so each crossing is computed once and shared by all triangles.
-    tri_edges = np.where(cases >= 0, cases, 0).reshape(m * 6, 3)
-    tri_used = (cases >= 0).reshape(m * 6, 3)
-    keys = edge_keys.reshape(m * 6, 6)[np.arange(m * 6)[:, None], tri_edges]
+    # ``cases`` has shape (m, 6, 3, 3): cube, tetrahedron, triangle,
+    # edge.  Flatten to one row per triangle, keeping the tetrahedron row
+    # for the edge-key lookup (three triangles per tetrahedron).
+    tri_edges = np.where(cases >= 0, cases, 0).reshape(-1, 3)
+    tri_used = (cases >= 0).reshape(-1, 3)
+    tet_rows = np.repeat(np.arange(m * 6, dtype=np.int64), 3)[:, None]
+    keys = edge_keys.reshape(m * 6, 6)[tet_rows, tri_edges]
     keys = np.where(tri_used, keys, -1)
     flat = keys.ravel()
     good = flat >= 0
     uniq, inv = np.unique(flat[good], return_inverse=True)
+    if uniq.size == 0:
+        return _empty()
     inv_full = np.full(flat.shape, -1, dtype=np.int64)
     inv_full[good] = inv
 
     verts, keep = _edge_crossings(F, V, uniq, axes, ny, nz, cancel)
-    tri_vert = inv_full.reshape(m * 6, 3)
+    tri_vert = inv_full.reshape(-1, 3)
     n_verts = max(verts.shape[0], 1)
     tri_ok = (
         (tri_vert >= 0).all(axis=1)
         & keep[np.clip(tri_vert, 0, n_verts - 1)].all(axis=1)
     )
     # Degenerate slivers (two identical vertices) are dropped.
-    same = (tri_vert[:, 0] == tri_vert[:, 1]) | (tri_vert[:, 1] == tri_vert[:, 2])
+    same = (
+        (tri_vert[:, 0] == tri_vert[:, 1])
+        | (tri_vert[:, 1] == tri_vert[:, 2])
+        | (tri_vert[:, 0] == tri_vert[:, 2])
+    )
     tri_ok &= ~same
     if not tri_ok.any():
         return _empty()
