@@ -278,10 +278,13 @@ def _refine(
         return Vn, axes
     # All 27 points of the subdivided cell, including edge midpoints and
     # face centres.  The all-even corners already contain the old values.
-    offs = np.array([0, 1, 2], dtype=np.int64)
-    ix = (2 * ii[:, None, None] + offs[None, :, None]).ravel()
-    iy = (2 * jj[:, None, None] + offs[None, :, None]).ravel()
-    iz = (2 * kk[:, None, None] + offs[None, :, None]).ravel()
+    # The three offset axes must form a Cartesian product: indexing each
+    # coordinate with the same offset axis would evaluate only the main
+    # diagonal of the subdivided cell.
+    offs = np.array(list(itertools.product((0, 1, 2), repeat=3)), dtype=np.int64)
+    ix = (2 * ii[:, None] + offs[None, :, 0]).ravel()
+    iy = (2 * jj[:, None] + offs[None, :, 1]).ravel()
+    iz = (2 * kk[:, None] + offs[None, :, 2]).ravel()
     ny2, nz2 = 2 * ny - 1, 2 * nz - 1
     keys = np.unique(ix * (ny2 * nz2) + iy * nz2 + iz)
     ux = keys // (ny2 * nz2)

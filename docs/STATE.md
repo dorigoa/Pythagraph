@@ -108,6 +108,8 @@
 - Marching tetrahedra: i casi sono appiattiti per triangolo (tre triangoli
   per tetraedro); il raffinamento valuta spigoli, facce e centro di ogni
   cella selezionata, mantenendo i valori pari della griglia precedente.
+  Gli offset dei tre assi formano un prodotto cartesiano di 27 punti: non
+  sono combinati riga per riga lungo la sola diagonale della cella.
 - Cilindriche/sferiche convertite in superficie parametrica a tempo di
   job: il campionatore non conosce gli angoli.
 - Piano di sezione: posizione `t ∈ [0,1]` sulla scatola, persistita non
