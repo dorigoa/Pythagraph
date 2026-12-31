@@ -6,7 +6,10 @@ ones or is "near zero" (the phase-6 criterion: the smallest ``|F|`` on
 the corners is below the variation of ``F`` across the cell) are
 selected together with one cell of dilation; the selected blocks are
 subdivided (each axis doubled) up to ``REFINE_LEVELS`` times, so the
-finest lattice is equivalent to ``192^3``.  While a slider drags
+finest lattice is equivalent to ``192^3``.  Only the children of the
+selected cells are looked at in the next round: the other points of the
+fine lattice were never evaluated, and their ``NaN`` placeholder must
+not be mistaken for an undefined value of ``F``.  While a slider drags
 (``coarse=True``) the grid stays coarse.
 
 Each cube is split into six tetrahedra around the same main diagonal
@@ -56,6 +59,9 @@ CancelCheck = Callable[[], bool]
 Ffun = Callable[[np.ndarray, np.ndarray, np.ndarray], np.ndarray]
 GradFun = Callable[[np.ndarray], np.ndarray]
 CondFun = Callable[[np.ndarray], np.ndarray]
+
+# Indices (i, j, k) of a list of lattice cells.
+Cells = tuple[np.ndarray, np.ndarray, np.ndarray]
 
 # Bounds: (xmin, xmax, ymin, ymax, zmin, zmax), world units.
 Bounds = tuple[float, float, float, float, float, float]
@@ -208,19 +214,20 @@ def _sample(
     if bool(fin.all()) and bool(np.all(V == 0.0)):
         return _empty("identity")
 
-    sel = _select(V)
+    cells: Cells = np.nonzero(_select(V))
     if not coarse:
-        for _ in range(REFINE_LEVELS):
-            if not sel.any():
+        for level in range(REFINE_LEVELS):
+            if cells[0].size == 0:
                 break
             shape = V.shape
             if (2 * shape[0] - 1) * (2 * shape[1] - 1) * (2 * shape[2] - 1) > MAX_REFINE_POINTS:
                 break
-            V, axes = _refine(F, V, sel, axes, cancel)
-            sel = _select(V)
-    if not sel.any():
+            V, axes, cells = _refine(F, V, cells, axes, cancel)
+            if level + 1 < REFINE_LEVELS:
+                cells = _select_children(V, cells)
+    if cells[0].size == 0:
         return _empty()
-    return _extract(F, V, sel, axes, span / n, grad, cancel)
+    return _extract(F, V, cells, axes, span / n, grad, cancel)
 
 
 def _lattice_values(
@@ -247,11 +254,45 @@ def _select(V: np.ndarray) -> np.ndarray:
         v_max = np.maximum(v_max, np.where(fin, src, -np.inf))
         min_abs = np.minimum(min_abs, np.where(fin, np.abs(src), np.inf))
         count += fin.astype(np.int16)
+    return _dilate(_criterion(v_min, v_max, min_abs, count))
+
+
+def _criterion(
+    v_min: np.ndarray, v_max: np.ndarray, min_abs: np.ndarray, count: np.ndarray
+) -> np.ndarray:
+    """Phase-6 test on the corner statistics of each cell."""
     sign = (v_min < 0.0) & (v_max > 0.0)
     mixed = (count >= 1) & (count <= 7)
     near = min_abs < (v_max - v_min)
-    sel = sign | mixed | near
-    return _dilate(sel)
+    return sign | mixed | near
+
+
+def _corner_index(cells: Cells, shape: tuple[int, ...]) -> np.ndarray:
+    """Flat lattice index of the eight corners of every cell: (m, 8)."""
+    ii, jj, kk = cells
+    ci = ii[:, None] + _CORNERS[None, :, 0]
+    cj = jj[:, None] + _CORNERS[None, :, 1]
+    ck = kk[:, None] + _CORNERS[None, :, 2]
+    return (ci * shape[1] + cj) * shape[2] + ck
+
+
+def _select_children(V: np.ndarray, cells: Cells) -> Cells:
+    """:func:`_select` restricted to ``cells``, whose corners have all
+    been evaluated; the dilation never leaves that set."""
+    vals = V.reshape(-1)[_corner_index(cells, V.shape)]
+    fin = np.isfinite(vals)
+    hit = _criterion(
+        np.where(fin, vals, np.inf).min(axis=1),
+        np.where(fin, vals, -np.inf).max(axis=1),
+        np.where(fin, np.abs(vals), np.inf).min(axis=1),
+        fin.sum(axis=1),
+    )
+    shape = tuple(s - 1 for s in V.shape)
+    covered = np.zeros(shape, dtype=bool)
+    covered[cells] = True
+    sel = np.zeros(shape, dtype=bool)
+    sel[tuple(c[hit] for c in cells)] = True
+    return np.nonzero(_dilate(sel) & covered)
 
 
 def _dilate(sel: np.ndarray) -> np.ndarray:
@@ -269,19 +310,16 @@ def _dilate(sel: np.ndarray) -> np.ndarray:
 def _refine(
     F: Ffun,
     V: np.ndarray,
-    sel: np.ndarray,
+    cells: Cells,
     axes: list[np.ndarray],
     cancel: CancelCheck | None,
-) -> tuple[np.ndarray, list[np.ndarray]]:
-    """Double every axis; evaluate only the new points inside the halo
-    (``+/-1`` cell) of the selected blocks, so the next selection round
-    sees a consistent neighbourhood."""
+) -> tuple[np.ndarray, list[np.ndarray], Cells]:
+    """Double every axis; evaluate only the new points of ``cells`` and
+    return the new lattice, its axes and the eight children per cell."""
     nx, ny, nz = V.shape
     Vn = np.full((2 * nx - 1, 2 * ny - 1, 2 * nz - 1), np.nan)
     Vn[::2, ::2, ::2] = V
-    ii, jj, kk = np.nonzero(sel)
-    if ii.size == 0:
-        return Vn, axes
+    ii, jj, kk = cells
     # All 27 points of the subdivided cell, including edge midpoints and
     # face centres.  The all-even corners already contain the old values.
     # The three offset axes must form a Cartesian product: indexing each
@@ -320,7 +358,12 @@ def _refine(
     new_axes = [
         np.linspace(axes[k][0], axes[k][-1], 2 * axes[k].size - 1) for k in range(3)
     ]
-    return Vn, new_axes
+    children = (
+        (2 * ii[:, None] + _CORNERS[None, :, 0]).ravel(),
+        (2 * jj[:, None] + _CORNERS[None, :, 1]).ravel(),
+        (2 * kk[:, None] + _CORNERS[None, :, 2]).ravel(),
+    )
+    return Vn, new_axes, children
 
 
 # -- extraction ----------------------------------------------------------------
@@ -329,37 +372,24 @@ def _refine(
 def _extract(
     F: Ffun,
     V: np.ndarray,
-    sel: np.ndarray,
+    cells: Cells,
     axes: list[np.ndarray],
     base_step: np.ndarray,
     grad: GradFun | None,
     cancel: CancelCheck | None,
 ) -> Implicit3DMesh:
-    ii, jj, kk = np.nonzero(sel)
-    m = ii.size
+    ny, nz = V.shape[1], V.shape[2]
+    lin = _corner_index(cells, V.shape)
+    # Most cells only surround the surface: keep those it goes through.
+    positive = _signs(V.reshape(-1)[lin]) > 0.0
+    active = positive.any(axis=1) & ~positive.all(axis=1)
+    lin, positive = lin[active], positive[active]
+    m = lin.shape[0]
     if m == 0:
         return _empty()
-    ny, nz = V.shape[1], V.shape[2]
-    # Lattice index of every cube corner: (m, 8).
-    ci = ii[:, None] + _CORNERS[None, :, 0]
-    cj = jj[:, None] + _CORNERS[None, :, 1]
-    ck = kk[:, None] + _CORNERS[None, :, 2]
-    inside = (ci < V.shape[0]) & (cj < ny) & (ck < nz)
-    lin = np.where(inside, (ci * ny + cj) * nz + ck, 0)
-    lin_tet = lin[:, _TETS.reshape(-1)].reshape(m, 6, 4)  # (m, 6, 4)
-    vals = np.where(
-        inside[:, _TETS.reshape(-1)].reshape(m, 6, 4),
-        V.reshape(-1)[lin_tet],
-        np.nan,
-    )
-
-    signs = _signs(vals)
-    mask = (
-        (signs[..., 0] > 0).astype(np.int64)
-        + 2 * (signs[..., 1] > 0)
-        + 4 * (signs[..., 2] > 0)
-        + 8 * (signs[..., 3] > 0)
-    )
+    lin_tet = lin[:, _TETS.reshape(-1)].reshape(m, 6, 4)
+    pos_tet = positive[:, _TETS.reshape(-1)].reshape(m, 6, 4)
+    mask = (pos_tet * np.array([1, 2, 4, 8], dtype=np.int64)).sum(axis=-1)
     cases = _CASES[mask]  # (m, 6, 3, 3), -1 = unused slot
 
     # Global key of every local edge of every tetrahedron: the two

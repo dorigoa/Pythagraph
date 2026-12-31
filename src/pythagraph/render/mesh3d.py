@@ -14,6 +14,11 @@ Fragments outside the box are discarded.
 
 The z colormap is computed on the CPU per vertex (OKLab interpolation
 between stops defined here — perceptually smooth, no shader branching).
+
+Vertex and index buffers are written only when the arrays of a spec
+change.  Panning and zooming the box only change ``offset`` and
+``scale``, 32 bytes of the material uniform applied by the vertex
+shader, so the rescaling itself runs entirely on the GPU.
 """
 
 from __future__ import annotations
@@ -41,7 +46,8 @@ struct Mat {
     color: vec4f,
     step: vec3f,
     mesh_on: f32,
-    pad: vec3f,
+    offset: vec4f,
+    scale: vec4f,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
 @group(0) @binding(1) var<uniform> mat: Mat;
@@ -62,12 +68,13 @@ struct VOut {
 @vertex
 fn vs(i: VIn) -> VOut {
     var o: VOut;
-    let clip = cam.proj * (cam.view * vec4f(i.pos, 1.0));
+    let p = i.pos * mat.scale.xyz + mat.offset.xyz;
+    let clip = cam.proj * (cam.view * vec4f(p, 1.0));
     o.pos = clip;
     o.nrm = normalize(cam.nmat * i.nrm);
-    o.world = cam.box_min.xyz + i.pos * cam.box_size.xyz;
+    o.world = cam.box_min.xyz + (p * 0.5 + 0.5) * cam.box_size.xyz;
     o.col = i.col;
-    o.boxp = i.pos;
+    o.boxp = p;
     return o;
 }
 
@@ -192,6 +199,22 @@ class SurfaceSpec:
     opacity: float = 1.0
     mesh: bool = False
     step: tuple[float, float, float] = (1.0, 1.0, 1.0)
+    # The shader draws ``pos * scale + offset``: from the box the
+    # positions were computed for to the current one.  The arrays must
+    # never be modified in place: their identity decides the upload.
+    offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    scale: tuple[float, float, float] = (1.0, 1.0, 1.0)
+
+    def material(self) -> np.ndarray:
+        """The ``Mat`` uniform block: 16 float32."""
+        mat = np.zeros(16, np.float32)
+        mat[0:3] = self.color
+        mat[3] = self.opacity
+        mat[4:7] = self.step
+        mat[7] = 1.0 if self.mesh else 0.0
+        mat[8:11] = self.offset
+        mat[12:15] = self.scale
+        return mat
 
     def packed_vertices(self) -> np.ndarray:
         """Interleaved ``(n, 12)`` float32: pos, nrm, col, pad."""
@@ -214,6 +237,8 @@ class _Slot:
         self.i_cap = max(i_cap, 192)
         self.vbuf = self._make_v()
         self.ibuf = self._make_i()
+        # The arrays now in the buffers, compared by identity.
+        self._loaded: tuple[np.ndarray, ...] | None = None
         # One bind group per sample count: an auto layout belongs to the
         # pipeline that created it (MSAA pass and offscreen pass differ).
         self.bind_groups: dict[int, wgpu.GPUBindGroup] = {}
@@ -242,6 +267,21 @@ class _Slot:
             grew = True
         if grew:
             self.bind_groups.clear()
+            self._loaded = None
+
+    def upload(self, spec: SurfaceSpec) -> None:
+        """Write the uniform, and the geometry only if it is new."""
+        queue = self.device.queue
+        queue.write_buffer(self.mat_buf, 0, spec.material())
+        arrays = (spec.pos, spec.nrm, spec.col, spec.idx)
+        if self._loaded is not None and all(
+            a is b for a, b in zip(self._loaded, arrays)
+        ):
+            return
+        self._loaded = None
+        queue.write_buffer(self.vbuf, 0, spec.packed_vertices().reshape(-1))
+        queue.write_buffer(self.ibuf, 0, spec.idx.astype(np.uint32).reshape(-1))
+        self._loaded = arrays
 
 
 class SurfaceRenderer:
@@ -324,16 +364,7 @@ class SurfaceRenderer:
         if n_idx == 0:
             return
         slot = self._next_slot(spec)
-        verts = spec.packed_vertices().reshape(-1)
-        mat = np.zeros(16, np.float32)
-        mat[0:3] = spec.color
-        mat[3] = spec.opacity
-        mat[4:7] = spec.step
-        mat[7] = 1.0 if spec.mesh else 0.0
-        queue = self._device.queue
-        queue.write_buffer(slot.mat_buf, 0, mat)
-        queue.write_buffer(slot.vbuf, 0, verts)
-        queue.write_buffer(slot.ibuf, 0, spec.idx.astype(np.uint32).reshape(-1))
+        slot.upload(spec)
         pipe = self._pipeline()
         bg = slot.bind_groups.get(self._samples)
         if bg is None:

@@ -103,6 +103,8 @@ class Controller3D(QtCore.QObject):
         self._geoms: dict[int, object] = {}
         self._seq: dict[int, int] = {}
         self._surfaces: dict[int, list[SurfaceSpec]] = {}
+        # Center and half extents of the box the surface positions refer to.
+        self._spec_box: dict[int, tuple[np.ndarray, np.ndarray]] = {}
         self._curves: dict[int, Line3DSpec] = {}
         self._points: dict[int, Point3DSpec] = {}
         self._section_curve: Line3DSpec | None = None
@@ -180,6 +182,7 @@ class Controller3D(QtCore.QObject):
         self._seq.pop(id, None)
         self._coarse_pending.discard(id)
         self._surfaces.pop(id, None)
+        self._spec_box.pop(id, None)
         self._curves.pop(id, None)
         self._points.pop(id, None)
         if had_geometry:
@@ -308,6 +311,7 @@ class Controller3D(QtCore.QObject):
             self._surfaces[id] = [
                 self._surface_spec(mesh, item, view, rgb, opacity) for mesh in meshes
             ]
+            self._spec_box[id] = (view.center(), view.half_extents())
         elif isinstance(payload, Curve3DPayload):
             if payload.segs.size:
                 box = view.world_to_box(payload.segs).astype(np.float32)
@@ -322,18 +326,22 @@ class Controller3D(QtCore.QObject):
                 )
 
     def _remap_specs(self) -> None:
-        """Map the stored world geometry into the current box.  Only the
-        positions and the mesh-line step change: colors do not depend on
-        the box, and neither do the normals, because panning and zooming
-        keep its proportions."""
+        """Map the known geometry into the current box.  Surfaces only
+        get a new offset and scale (computed in float64, applied by the
+        GPU): their arrays stay the same, so nothing is uploaded again.
+        Normals stay valid because panning and zooming preserve the
+        proportions of the box.  Curves and points are small: remapped here."""
         view = self.canvas.view
         step = self._mesh_step(view)
+        center, half = view.center(), view.half_extents()
         for id, payload in self._geoms.items():
             if id in self._surfaces:
+                center0, half0 = self._spec_box[id]
+                offset = tuple(((center0 - center) / half).tolist())
+                scale = tuple((half0 / half).tolist())
                 self._surfaces[id] = [
-                    replace(spec, pos=view.world_to_box(mesh.verts).astype(np.float32),
-                            step=step)
-                    for spec, mesh in zip(self._surfaces[id], _drawn_meshes(payload))
+                    replace(spec, offset=offset, scale=scale, step=step)
+                    for spec in self._surfaces[id]
                 ]
             elif id in self._curves and isinstance(payload, Curve3DPayload):
                 self._curves[id] = replace(

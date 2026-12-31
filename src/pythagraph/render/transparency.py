@@ -49,7 +49,8 @@ struct Mat {
     color: vec4f,
     step: vec3f,
     mesh_on: f32,
-    pad: vec3f,
+    offset: vec4f,
+    scale: vec4f,
 };
 @group(0) @binding(0) var<uniform> cam: Cam;
 @group(0) @binding(1) var<uniform> mat: Mat;
@@ -79,15 +80,16 @@ fn line_alpha(coord: vec3f, st: vec3f) -> f32 {
 @vertex
 fn vs(i: VIn) -> VOut {
     var o: VOut;
-    let clip = cam.proj * (cam.view * vec4f(i.pos, 1.0));
+    let p = i.pos * mat.scale.xyz + mat.offset.xyz;
+    let clip = cam.proj * (cam.view * vec4f(p, 1.0));
     o.pos = clip;
     let nmat = mat3x3<f32>(cam.nmat[0].xyz, cam.nmat[1].xyz, cam.nmat[2].xyz);
     o.nrm = normalize(nmat * i.nrm);
-    o.world = cam.box_min.xyz + i.pos * cam.box_size.xyz;
+    o.world = cam.box_min.xyz + (p * 0.5 + 0.5) * cam.box_size.xyz;
     o.col = i.col;
-    o.boxp = i.pos;
+    o.boxp = p;
     // Eye direction in view space: the eye sits at the view-space origin.
-    o.eyev = normalize(-(cam.view * vec4f(i.pos, 1.0)).xyz);
+    o.eyev = normalize(-(cam.view * vec4f(p, 1.0)).xyz);
     return o;
 }
 
@@ -328,16 +330,7 @@ class TransparentRenderer:
         return pipe
 
     def _prepare(self, slot: _Slot, spec: SurfaceSpec, entry: str) -> None:
-        verts = spec.packed_vertices().reshape(-1)
-        mat = np.zeros(16, np.float32)
-        mat[0:3] = spec.color
-        mat[3] = spec.opacity
-        mat[4:7] = spec.step
-        mat[7] = 1.0 if spec.mesh else 0.0
-        queue = self._device.queue
-        queue.write_buffer(slot.mat_buf, 0, mat)
-        queue.write_buffer(slot.vbuf, 0, verts)
-        queue.write_buffer(slot.ibuf, 0, spec.idx.astype(np.uint32).reshape(-1))
+        slot.upload(spec)
         key = (entry, self._samples)
         bg = slot.bind_groups.get(key)
         if bg is None:

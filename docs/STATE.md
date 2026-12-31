@@ -117,10 +117,14 @@
 - Piano di sezione: posizione `t ∈ [0,1]` sulla scatola, persistita non
   (solo asse in `QSettings`); trascinamento con Ctrl proiettando l'asse.
 
-- Zoom e pan 3D: la geometria mondo già calcolata viene rimappata subito
-  nella nuova scatola (`_remap_specs`); il ricampionamento segue, al più
-  uno ogni 40 ms e mai mentre un calcolo grossolano è in corso, altrimenti
-  ogni scatto di rotellina annullerebbe il precedente.
+- Zoom e pan 3D: `_remap_specs` cambia solo `SurfaceSpec.offset/scale`,
+  applicati dal vertex shader; i buffer si ricaricano solo se gli array
+  cambiano (`_Slot.upload`, per identità: mai modificarli sul posto).
+  Il ricampionamento (CPU) segue, al più uno ogni 40 ms e mai mentre un
+  calcolo grossolano è in corso, o ogni scatto annullerebbe il precedente.
+- Raffinamento 3D: si esaminano solo i figli delle celle scelte. I punti
+  mai valutati sono `NaN` e, letti come «non definiti», facevano
+  selezionare quasi tutta la griglia 192³.
 - Entrando in 3D si azzerano nel worker condiviso i numeri di sequenza del
   2D: con quelli vecchi i primi lavori 3D verrebbero scartati.
 - Export PNG 3D (1 campione): i pass scrivono con `store`, e senza
@@ -134,6 +138,8 @@
   sovrapposti risultano più chiari del dovuto.
 - Le equazioni implicite usano sempre opacità 0,55 e ignorano quella
   scelta nello stile della riga.
+- `sampling/implicit.py` (2D) tratta allo stesso modo i punti non ancora
+  valutati: probabile stesso spreco nel raffinamento, da correggere.
 - Coperchi delle disequazioni a griglia fissa: bordi un po' rugosi.
 - `z = f(x,y) {…}` con dominio molto irregolare può produrre mesh pesanti.
 - STL senza verifica di manifold: il file potrebbe non essere
