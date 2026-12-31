@@ -28,6 +28,10 @@ _TICK_LEN = 0.04
 _ARROW_BACK = 0.05
 _ARROW_SIDE = 0.022
 
+# Axis letters near the positive arrow tips (physical pixels of offset).
+_AXIS_TEXT = ("X", "Y", "Z")
+_AXIS_LABEL_PX = 14.0
+
 _CORNERS = np.array(
     [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
      [-1, -1, 1], [1, -1, 1], [1, 1, 1], [-1, 1, 1]],
@@ -63,6 +67,7 @@ def build_box3d(
     ticks, labels = (np.zeros((0, 2, 3), np.float32), [])
     if show_numbers:
         ticks, labels = _front_ticks(view, ratio)
+        labels.extend(_axis_labels(view, ratio))
     return Scene3D(edges=edges, axes=axes, grid=grid, ticks=ticks, labels=labels)
 
 
@@ -218,6 +223,36 @@ def _nearest_bottom_corner(view: View3D) -> tuple[float, float]:
             if d < best_d:
                 best, best_d = (sx, sy), d
     return best
+
+
+def _axis_labels(view: View3D, ratio: float) -> list[Label]:
+    """``X``/``Y``/``Z`` letters just outside the positive arrow tips.
+
+    Same deterministic rule as the tick labels: the letter sits a fixed
+    physical distance away from the projected box centre, through the
+    projected tip, so it stays rigid with the axis while orbiting (an
+    axis whose line is not drawn gets no letter)."""
+    labels: list[Label] = []
+    lo = np.array([view.xmin, view.ymin, view.zmin], dtype=np.float64)
+    hi = np.array([view.xmax, view.ymax, view.zmax], dtype=np.float64)
+    center_px, _vis = view.project_box(np.zeros((1, 3)))
+    for axis, text in enumerate(_AXIS_TEXT):
+        others = [k for k in range(3) if k != axis]
+        if not (lo[others[0]] <= 0.0 <= hi[others[0]]
+                and lo[others[1]] <= 0.0 <= hi[others[1]]):
+            continue
+        tip = np.zeros(3)
+        tip[axis] = hi[axis]
+        px, visible = view.project_box(np.asarray([_to_box(view, tip)],
+                                                  dtype=np.float64))
+        if not visible[0]:
+            continue
+        d = px[0] - center_px[0]
+        norm = float(np.linalg.norm(d))
+        n = d / norm * _AXIS_LABEL_PX if norm > 1e-9 else np.array([0.0, -_AXIS_LABEL_PX])
+        labels.append(Label(float(px[0, 0] + n[0]) / ratio,
+                            float(px[0, 1] + n[1]) / ratio, text, CENTER, MIDDLE))
+    return labels
 
 
 def _tick_label(view: View3D, ratio: float, box_point: list[float], text: str) -> Label:

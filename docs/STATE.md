@@ -45,8 +45,8 @@
 
 ### render/box3d.py (puro NumPy)
 - `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
-  con `edges/axes/grid/ticks` (pezzi in coordinate del cubo) e `labels`
-  (`Label(x,y,text,halign,valign)` in pixel logici); `plane_steps(view,
+  con `edges/axes/grid/ticks` (coordinate del cubo) e `labels` (logici:
+  tacche + lettere X/Y/Z alle punte degli assi); `plane_steps(view,
   ratio) -> (step_x, step_y)`: passi della griglia sul piano z=0.
 
 ### sampling/surfaces.py (puro, senza Qt)
