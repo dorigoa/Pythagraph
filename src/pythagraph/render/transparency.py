@@ -164,7 +164,7 @@ fn fs(i: VOut) -> @location(0) vec4f {
     var rgb = acc.rgb + scene.rgb * trans;
     var alpha = clamp(acc.a + scene.a * trans, 0.0, 1.0);
     if (alpha > 1e-4) { rgb = rgb / alpha; }
-    return vec4f(clamp(rgb, 0.0, 1.0), alpha);
+    return vec4f(clamp(rgb, vec3f(0.0), vec3f(1.0)), alpha);
 }
 """
 
