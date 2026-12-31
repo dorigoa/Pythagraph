@@ -51,6 +51,9 @@ STAT_PLOT_NAMES: frozenset[str] = frozenset(_STAT_FUNCTIONS)
 
 _POINT_FUNCTIONS = tuple("distance midpoint segment vector rgb hsv".split())
 
+# Phase 11: solid primitives (3D only).
+_SOLID_NAMES = tuple("sphere triangle".split())
+
 SPECIAL_FORMS: frozenset[str] = frozenset({"sum", "prod", "int"})
 
 FUNCTIONS: frozenset[str] = (
@@ -59,6 +62,7 @@ FUNCTIONS: frozenset[str] = (
         + _OTHER_FUNCTIONS
         + _LIST_FUNCTIONS
         + _POINT_FUNCTIONS
+        + _SOLID_NAMES
         + _STAT_FUNCTIONS
         + _DISTRIBUTIONS
     )

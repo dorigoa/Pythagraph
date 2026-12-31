@@ -505,6 +505,30 @@ def _segment(args: list[Value], ctx: BuiltinCtx) -> Value:
     return point(tuple(np.atleast_2d(c) for c in coords), True)
 
 
+def _sphere(args: list[Value], ctx: BuiltinCtx) -> Value:
+    """``sphere(center, radius)``: the 3D sampler builds the mesh from
+    the two arguments (phase 11); as a value the row keeps its center
+    point, so the line never fails for lack of a builtin."""
+    _arity(args, 2)
+    expect_point(args[0], "sphere")
+    expect_number(args[1], "il raggio")
+    return args[0]
+
+
+def _triangle(args: list[Value], ctx: BuiltinCtx) -> Value:
+    """``triangle(p, q, r)``: a list of the three corners; the 3D
+    sampler draws the single triangle between them (phase 11)."""
+    _arity(args, 3)
+    pts = [expect_point(a, "triangle") for a in args]
+    if len({len(p.data) for p in pts}) != 1:
+        raise MathError("i punti devono avere lo stesso numero di coordinate")
+    coords = tuple(
+        np.stack([p.data[k] for p in pts], axis=0)
+        for k in range(len(pts[0].data))
+    )
+    return point(tuple(np.atleast_2d(c) for c in coords), True)
+
+
 def _channel(x: np.ndarray, name: str) -> float:
     arr = _arr(x)
     if arr.ndim >= 2:
@@ -536,5 +560,7 @@ BUILTINS["distance"] = _distance
 BUILTINS["midpoint"] = _midpoint
 BUILTINS["segment"] = _segment
 BUILTINS["vector"] = _segment
+BUILTINS["sphere"] = _sphere
+BUILTINS["triangle"] = _triangle
 BUILTINS["rgb"] = _rgb
 BUILTINS["hsv"] = _hsv

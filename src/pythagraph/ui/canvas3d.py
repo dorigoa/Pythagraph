@@ -9,14 +9,11 @@ and the frame is redrawn from the new matrix; panning and zooming
 change the box limits and emit ``view_changed`` so the controller
 resamples.
 
-Drawing goes through one render pass with 4x multisampling: the pass
-writes into an internal sample_count=4 texture and resolves into the
-current canvas texture (``rendercanvas`` configures the context without
-MSAA, so the extra textures are ours to manage).  A depth32float
-texture with the same sample count is recreated on every resize.
-
-When the widget is hidden (the stacked window shows the 2D canvas)
-``draw`` returns without touching the GPU.
+The GPU work lives in :mod:`.canvas3d_gpu` (opaque multisample pass,
+order-independent transparency, composition); this widget keeps the
+camera, the input, the spec lists and the section plane.  With a section
+plane active (menu Vista), Ctrl+drag slides it along its normal and the
+controller highlights the intersection curves (``section_moved``).
 """
 
 from __future__ import annotations
@@ -36,22 +33,19 @@ from rendercanvas.qt import QRenderWidget
 
 from ..render.box3d import build_box3d
 from ..render.gpu import get_adapter, get_device
-from ..render.lines3d import Line3DRenderer, Line3DSpec, Point3DRenderer, Point3DSpec
-from ..render.mesh3d import SurfaceRenderer, SurfaceSpec
+from ..render.lines3d import Line3DSpec, Point3DSpec
+from ..render.mesh3d import SurfaceSpec
 from ..render.view3d import ZOOM_RATE, View3D
 from .canvas2d import _LabelOverlay
-
-EDGE_W_PX = 1.3
-GRID_W_PX = 1.0
-AXIS_W_PX = 1.8
-TICK_W_PX = 1.4
-CURVE_W_PX = 2.4
+from .canvas3d_gpu import MSAA_SAMPLES, Frame3D, Scene3DGpu
 
 INERTIA_MS = 16
 INERTIA_DECAY = 0.93
 INERTIA_MIN_PX = 3.0  # release faster than this (px per move) to keep spinning
 
-MSAA_SAMPLES = 4  # on-screen sample count; the offscreen PNG renders at 1
+PLANE_COLOR = (0.90, 0.55, 0.15)  # section plane tint (phase 11)
+PLANE_OPACITY = 0.12
+PLANE_WIDTH_PX = 1.6
 
 _LIGHT = {
     "clear": (0.973, 0.973, 0.98, 1.0),
@@ -81,6 +75,8 @@ class Canvas3D(QRenderWidget):
     #: A camera interaction started/ended: the controller samples coarse
     #: while dragging and refines after it stops.
     interaction = QtCore.Signal(bool)
+    #: The section plane changed (``axis`` in "none"/"x"/"y"/"z``).
+    section_moved = QtCore.Signal(str, float)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent, update_mode="ondemand")
@@ -90,15 +86,14 @@ class Canvas3D(QRenderWidget):
         self.ctx = self.get_wgpu_context()
         self._fmt = self.ctx.get_preferred_format(adapter).removesuffix("-srgb")
         self.ctx.configure(device=self._device, format=self._fmt)
-        self._surfaces = SurfaceRenderer(self._device, self._fmt)
-        self._lines = Line3DRenderer(self._device, self._fmt)
-        self._points = Point3DRenderer(self._device, self._fmt)
+        self._gpu = Scene3DGpu(self._device, self._fmt)
 
         width_px, height_px = self.get_physical_size()
         self.view = View3D(width_px, height_px)
         self._overlay = _LabelOverlay(self)
 
         self._surface_specs: list[SurfaceSpec] = []
+        self._transparent_specs: list[SurfaceSpec] = []
         self._curve_specs: list[Line3DSpec] = []
         self._point_specs: list[Point3DSpec] = []
         self._dark = False
@@ -107,9 +102,9 @@ class Canvas3D(QRenderWidget):
         self._show_grid = True
         self._show_numbers = True
 
-        self._msaa: wgpu.GPUTexture | None = None
-        self._depth: wgpu.GPUTexture | None = None
-        self._tex_size: tuple[int, int] = (0, 0)
+        self._section_axis = "none"
+        self._section_t = 0.5
+        self._section_drag = False
 
         self._drag_last: tuple[float, float] | None = None
         self._shift_drag = False
@@ -168,6 +163,10 @@ class Canvas3D(QRenderWidget):
         self._surface_specs = specs
         self.request_draw()
 
+    def set_transparent(self, specs: list[SurfaceSpec]) -> None:
+        self._transparent_specs = specs
+        self.request_draw()
+
     def set_curves(self, specs: list[Line3DSpec]) -> None:
         self._curve_specs = specs
         self.request_draw()
@@ -175,6 +174,73 @@ class Canvas3D(QRenderWidget):
     def set_points(self, specs: list[Point3DSpec]) -> None:
         self._point_specs = specs
         self.request_draw()
+
+    # -- section plane ----------------------------------------------------------------
+
+    @property
+    def section_axis(self) -> str:
+        return self._section_axis
+
+    @property
+    def section_t(self) -> float:
+        return self._section_t
+
+    def set_section(self, axis: str, t: float | None = None) -> None:
+        """Activate (``x``/``y``/``z``) or deactivate (``none``) the
+        section plane; ``t`` in [0, 1] along the axis (kept when None)."""
+        self._section_axis = axis if axis in ("x", "y", "z") else "none"
+        if t is not None:
+            self._section_t = float(min(max(t, 0.0), 1.0))
+        self.request_draw()
+        self.section_moved.emit(self._section_axis, self._section_t)
+
+    def _plane_specs(self) -> tuple[SurfaceSpec | None, Line3DSpec | None]:
+        """The translucent quad and the outline of the section plane, in
+        cube coordinates."""
+        if self._section_axis == "none":
+            return None, None
+        k = {"x": 0, "y": 1, "z": 2}[self._section_axis]
+        c = 2.0 * self._section_t - 1.0
+        free = [i for i in range(3) if i != k]
+        corners = np.zeros((4, 3), dtype=np.float32)
+        for n, (a, b) in enumerate(((0, 0), (0, 1), (1, 1), (1, 0))):
+            corners[n, k] = c
+            corners[n, free[0]] = -1.0 + 2.0 * a
+            corners[n, free[1]] = -1.0 + 2.0 * b
+        nrm = np.zeros((4, 3), dtype=np.float32)
+        nrm[:, k] = 1.0
+        idx = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
+        col = np.tile(np.asarray(PLANE_COLOR, np.float32), (4, 1))
+        fill = SurfaceSpec(
+            pos=corners, nrm=nrm, col=col, idx=idx, color=PLANE_COLOR,
+            opacity=PLANE_OPACITY,
+        )
+        segs = np.stack([corners, np.roll(corners, -1, axis=0)], axis=1)
+        outline = Line3DSpec(segs, (*PLANE_COLOR, 0.9), PLANE_WIDTH_PX)
+        return fill, outline
+
+    def _move_section(self, dx: float, dy: float) -> None:
+        """Ctrl+drag: slide the plane along its normal, projected on screen."""
+        k = {"x": 0, "y": 1, "z": 2}[self._section_axis]
+        axis_vec = np.zeros(3)
+        axis_vec[k] = 1.0
+        center = self.view.center()
+        reach = self.view.half_extents()[k]
+        p0 = center - axis_vec * reach
+        p1 = center + axis_vec * reach
+        px0, _, v0 = self.view.project(p0[None, :])
+        px1, _, v1 = self.view.project(p1[None, :])
+        if not (bool(v0[0]) and bool(v1[0])):
+            return
+        d = px1[0] - px0[0]
+        den = float(d @ d)
+        if den < 1e-9:
+            return  # the axis points at the camera: nothing to grab
+        self._section_t = float(
+            min(max(self._section_t + (dx * d[0] + dy * d[1]) / den, 0.0), 1.0)
+        )
+        self.request_draw()
+        self.section_moved.emit(self._section_axis, self._section_t)
 
     def reset_view(self) -> None:
         self.view.reset()
@@ -219,7 +285,11 @@ class Canvas3D(QRenderWidget):
 
     def _on_pointer_down(self, event: dict) -> None:
         self._drag_last = (float(event["x"]), float(event["y"]))
-        self._shift_drag = "Shift" in event.get("modifiers", ())
+        modifiers = event.get("modifiers", ())
+        self._shift_drag = "Shift" in modifiers
+        self._section_drag = (
+            self._section_axis != "none" and "Control" in modifiers
+        )
         self._spin = (0.0, 0.0)
         self._spin_timer.stop()
         self.setFocus(QtCore.Qt.FocusReason.MouseFocusReason)
@@ -232,6 +302,9 @@ class Canvas3D(QRenderWidget):
         ratio = self.get_pixel_ratio()
         dx, dy = (x - self._drag_last[0]) * ratio, (y - self._drag_last[1]) * ratio
         self._drag_last = (x, y)
+        if self._section_drag:
+            self._move_section(dx, dy)
+            return
         shift = "Shift" in event.get("modifiers", ()) or self._shift_drag
         if shift:
             self.view.pan(dx, dy)
@@ -242,10 +315,12 @@ class Canvas3D(QRenderWidget):
         self.request_draw()
 
     def _on_pointer_up(self, event: dict) -> None:
+        was_section_drag = self._section_drag
         self._drag_last = None
         self._shift_drag = False
+        self._section_drag = False
         self.interaction.emit(False)
-        if self._inertia and math.hypot(*self._spin) > INERTIA_MIN_PX:
+        if not was_section_drag and self._inertia and math.hypot(*self._spin) > INERTIA_MIN_PX:
             self._spin_timer.start()
 
     def _spin_tick(self) -> None:
@@ -286,97 +361,35 @@ class Canvas3D(QRenderWidget):
         self._overlay.raise_()
         return ratio
 
-    def _set_samples(self, count: int) -> None:
-        """Match the pipelines to the sample count of the pass."""
-        for renderer in (self._surfaces, self._lines, self._points):
-            renderer.set_sample_count(count)
-
-    def _ensure_textures(self, w_px: int, h_px: int) -> None:
-        if self._tex_size == (w_px, h_px) and self._msaa is not None:
-            return
-        self._msaa = self._device.create_texture(
-            label="msaa3d",
-            size=(w_px, h_px, 1),
-            sample_count=MSAA_SAMPLES,
-            dimension="2d",
-            format=self._fmt,
-            usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
+    def _frame(self, scene) -> Frame3D:
+        fill, outline = self._plane_specs()
+        transparent = ([fill] if fill is not None else []) + self._transparent_specs
+        curves = list(self._curve_specs)
+        if outline is not None:
+            curves.append(outline)
+        return Frame3D(
+            colors=self._colors(), scene=scene, surfaces=self._surface_specs,
+            transparent=transparent, curves=curves, points=self._point_specs,
         )
-        self._depth = self._device.create_texture(
-            label="depth3d",
-            size=(w_px, h_px, 1),
-            sample_count=MSAA_SAMPLES,
-            dimension="2d",
-            format=wgpu.TextureFormat.depth32float,
-            usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
-        )
-        self._tex_size = (w_px, h_px)
 
     def draw(self) -> None:
         if not self.isVisible():
             return
         ratio = self._sync_size()
         w_px, h_px = int(self.view.width_px), int(self.view.height_px)
-        self._ensure_textures(w_px, h_px)
-        self._set_samples(MSAA_SAMPLES)
-        colors = self._colors()
         scene = build_box3d(self.view, ratio, self._show_grid, self._show_numbers)
+        frame = self._frame(scene)
         texture = self.ctx.get_current_texture()
         enc = self._device.create_command_encoder()
-        assert self._msaa is not None and self._depth is not None
-        rp = enc.begin_render_pass(
-            color_attachments=[
-                {
-                    "view": self._msaa.create_view(),
-                    "resolve_target": texture.create_view(),
-                    "load_op": "clear",
-                    "store_op": "discard",
-                    "clear_value": colors["clear"],
-                }
-            ],
-            depth_stencil_attachment={
-                "view": self._depth.create_view(),
-                "depth_load_op": "clear",
-                "depth_store_op": "discard",
-                "depth_clear_value": 1.0,
-            },
-        )
-        self._draw_into(rp, w_px, h_px, ratio, colors, scene)
-        rp.end()
+        self._gpu.set_sample_count(MSAA_SAMPLES)
+        self._gpu.render(enc, texture, w_px, h_px, ratio, self.view, frame)
         self._device.queue.submit([enc.finish()])
+        colors = self._colors()
         overlay = [
             (lb.x, lb.y, lb.text, lb.halign, lb.valign, colors["tick"])
             for lb in scene.labels
         ]
         self._overlay.set_labels(overlay, self._text_scale)
-
-    def _draw_into(self, rp, w_px: int, h_px: int, ratio: float, colors: dict,
-                   scene) -> None:
-        cam = self.view.camera_uniform()
-        for renderer in (self._surfaces, self._lines, self._points):
-            renderer.begin_frame()
-        self._lines.set_size(w_px, h_px)
-        self._points.set_size(w_px, h_px)
-        self._surfaces.set_camera(cam)
-        self._lines.set_camera(cam)
-        self._points.set_camera(cam)
-        for spec in self._surface_specs:
-            self._surfaces.draw(rp, spec)
-        ws = self._width_scale * ratio
-        self._lines.draw(rp, Line3DSpec(scene.grid, colors["grid"], GRID_W_PX * ws))
-        self._lines.draw(rp, Line3DSpec(scene.axes, colors["edge"], AXIS_W_PX * ws))
-        self._lines.draw(rp, Line3DSpec(scene.edges, colors["edge"], EDGE_W_PX * ws))
-        self._lines.draw(rp, Line3DSpec(scene.ticks, colors["edge"], TICK_W_PX * ws))
-        for spec in self._curve_specs:
-            self._lines.draw(
-                rp,
-                Line3DSpec(spec.segs, spec.color, max(spec.width_px, CURVE_W_PX) * ws),
-            )
-        for spec in self._point_specs:
-            self._points.draw(
-                rp,
-                Point3DSpec(spec.pts, spec.color, max(spec.radius_px, 3.0) * ratio),
-            )
 
     # -- PNG export -----------------------------------------------------------------------
 
@@ -390,68 +403,15 @@ class Canvas3D(QRenderWidget):
         saved = self.view
         self.view = view
         try:
-            self._set_samples(1)
-            colors = self._colors()
+            self._gpu.set_sample_count(1)
             scene = build_box3d(view, ratio, self._show_grid, self._show_numbers)
-            texture = self._device.create_texture(
-                label="export3d",
-                size=(width_px, height_px, 1),
-                sample_count=1,
-                dimension="2d",
-                format="rgba8unorm",
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
+            frame = self._frame(scene)
+            pixels = self._gpu.render_texture(
+                width_px, height_px, ratio, view, frame, transparent
             )
-            depth = self._device.create_texture(
-                label="export3d_depth",
-                size=(width_px, height_px, 1),
-                sample_count=1,
-                dimension="2d",
-                format=wgpu.TextureFormat.depth32float,
-                usage=wgpu.TextureUsage.RENDER_ATTACHMENT,
-            )
-            enc = self._device.create_command_encoder()
-            rp = enc.begin_render_pass(
-                color_attachments=[
-                    {
-                        "view": texture.create_view(),
-                        "load_op": "clear",
-                        "store_op": "store",
-                        "clear_value": (0.0, 0.0, 0.0, 0.0) if transparent
-                        else colors["clear"],
-                    }
-                ],
-                depth_stencil_attachment={
-                    "view": depth.create_view(),
-                    "depth_load_op": "clear",
-                    "depth_store_op": "discard",
-                    "depth_clear_value": 1.0,
-                },
-            )
-            self._draw_into(rp, width_px, height_px, ratio, colors, scene)
-            rp.end()
-            bytes_per_row = ((width_px * 4) + 255) // 256 * 256
-            buffer = self._device.create_buffer(
-                size=bytes_per_row * height_px,
-                usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
-            )
-            enc.copy_texture_to_buffer(
-                {"texture": texture, "mip_level": 0, "origin": (0, 0, 0)},
-                {"buffer": buffer, "bytes_per_row": bytes_per_row,
-                 "rows_per_image": height_px},
-                (width_px, height_px, 1),
-            )
-            self._device.queue.submit([enc.finish()])
-            buffer.map_sync("READ")
-            try:
-                raw = bytes(buffer.read_mapped())
-            finally:
-                buffer.unmap()
         finally:
             self.view = saved
-        pixels = np.frombuffer(raw, dtype=np.uint8).reshape(height_px, bytes_per_row)
-        pixels = np.ascontiguousarray(
-            pixels[:, : width_px * 4].reshape(height_px, width_px, 4)
-        )
+            self._gpu.set_sample_count(MSAA_SAMPLES)
         image = QtGui.QImage(pixels.tobytes(), width_px, height_px,
                              QtGui.QImage.Format.Format_RGBA8888).copy()
         painter = QtGui.QPainter(image)
@@ -459,7 +419,7 @@ class Canvas3D(QRenderWidget):
         font.setPixelSize(max(6, round(12 * self._text_scale * ratio)))
         painter.setFont(font)
         metrics = QtGui.QFontMetrics(font)
-        painter.setPen(colors["tick"])
+        painter.setPen(self._colors()["tick"])
         for label in scene.labels:
             tw = metrics.horizontalAdvance(label.text)
             th = metrics.height()

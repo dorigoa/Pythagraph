@@ -228,6 +228,26 @@ class MainWindow(QtWidgets.QMainWindow):
         self._inertia_action.setChecked(inertia == "true")
         self._inertia_action.triggered.connect(self._set_inertia)
         self.canvas3d.set_inertia(self._inertia_action.isChecked())
+        view_menu.addSeparator()
+        section_menu = view_menu.addMenu(strings.MENU_SECTION)
+        section_menu.setToolTip(strings.SECTION_HINT)
+        self._section_actions: dict[str, QtGui.QAction] = {}
+        section_group = QtGui.QActionGroup(self)
+        for key, label in (("none", strings.SECTION_NONE),
+                           ("x", strings.SECTION_X),
+                           ("y", strings.SECTION_Y),
+                           ("z", strings.SECTION_Z)):
+            action = section_menu.addAction(label)
+            action.setCheckable(True)
+            action.triggered.connect(lambda _checked, k=key: self._set_section(k))
+            section_group.addAction(action)
+            self._section_actions[key] = action
+        section_saved = str(self._settings.value("view3d/section", "none"))
+        if section_saved not in self._section_actions:
+            section_saved = "none"
+        self._section_actions[section_saved].setChecked(True)
+        if section_saved != "none":
+            self.canvas3d.set_section(section_saved)
 
         export_menu = menu_bar.addMenu(strings.MENU_EXPORT)
         png_action = export_menu.addAction(strings.EXPORT_PNG)
@@ -237,6 +257,8 @@ class MainWindow(QtWidgets.QMainWindow):
         svg_action.triggered.connect(self._export_svg)
         csv_export_action = export_menu.addAction(strings.EXPORT_CSV)
         csv_export_action.triggered.connect(self._export_csv)
+        stl_action = export_menu.addAction(strings.EXPORT_STL)
+        stl_action.triggered.connect(self._export_stl)
         export_menu.addSeparator()
         clipboard_action = export_menu.addAction(strings.EXPORT_CLIPBOARD)
         clipboard_action.setShortcut("Ctrl+Shift+C")
@@ -278,6 +300,10 @@ class MainWindow(QtWidgets.QMainWindow):
     def _set_inertia(self, checked: bool) -> None:
         self.canvas3d.set_inertia(checked)
         self._settings.setValue("view3d/inertia", "true" if checked else "false")
+
+    def _set_section(self, axis: str) -> None:
+        self.canvas3d.set_section(axis)
+        self._settings.setValue("view3d/section", axis)
 
     # -- title and dirty flag ---------------------------------------------------------
 
@@ -512,6 +538,15 @@ class MainWindow(QtWidgets.QMainWindow):
             else "pythagraph"
         )
         export.export_csv(self.controller, self, base)
+
+    def _export_stl(self) -> None:
+        c3d = self.controller.controller3d
+        if self.document.mode != "3d" or c3d is None:
+            QtWidgets.QMessageBox.information(
+                self, strings.APP_TITLE, strings.STL_NOT_3D
+            )
+            return
+        export.export_stl(c3d, self)
 
     def _copy_image(self) -> None:
         export.copy_image(self._active_canvas())

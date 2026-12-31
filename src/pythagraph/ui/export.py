@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from .canvas2d import Canvas2D
     from .canvas3d import Canvas3D
     from .controller import Controller
+    from .controller3d import Controller3D
 
 MULTIPLIERS = (1, 2, 3, 4)
 
@@ -318,5 +319,51 @@ def export_csv(controller: Controller, parent: QtWidgets.QWidget,
     try:
         with open(path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
+    except OSError as error:
+        QtWidgets.QMessageBox.warning(parent, strings.EXPORT_FAILED_TITLE, str(error))
+
+
+# -- STL ------------------------------------------------------------------------
+
+_STL_HEADER = b"binary STL written by pythagraph"
+
+
+def export_stl(c3d: Controller3D, parent: QtWidgets.QWidget) -> None:
+    """Write the current 3D scene as a binary STL, in world coordinates."""
+    meshes = c3d.stl_meshes()
+    corners: list[np.ndarray] = []
+    for verts, idx in meshes:
+        if len(idx) == 0 or len(verts) < 3:
+            continue
+        corners.append(np.asarray(verts, dtype=np.float64)[idx])
+    if not corners:
+        QtWidgets.QMessageBox.information(parent, strings.EXPORT_STL_TITLE,
+                                          strings.STL_EMPTY)
+        return
+    tris = np.concatenate(corners).astype(np.float32).reshape(-1, 3, 3)
+    count = tris.shape[0]
+
+    path, _ = QtWidgets.QFileDialog.getSaveFileName(
+        parent, strings.EXPORT_STL_TITLE, "pythagraph.stl", strings.STL_FILTER
+    )
+    if not path:
+        return
+    if not path.lower().endswith(".stl"):
+        path += ".stl"
+    try:
+        with open(path, "wb") as handle:
+            handle.write(_STL_HEADER.ljust(80, b"\0"))
+            handle.write(np.uint32(count).tobytes())
+            e1 = tris[:, 1] - tris[:, 0]
+            e2 = tris[:, 2] - tris[:, 0]
+            normals = np.cross(e1, e2)
+            lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+            normals = np.divide(normals, np.where(lengths > 0, lengths, 1.0))
+            record = np.zeros(count, dtype=[("normal", "<f4", 3),
+                                             ("verts", "<f4", 9),
+                                             ("attr", "<u2")])
+            record["normal"] = normals.astype(np.float32)
+            record["verts"] = tris.reshape(count, 9)
+            handle.write(record.tobytes())
     except OSError as error:
         QtWidgets.QMessageBox.warning(parent, strings.EXPORT_FAILED_TITLE, str(error))

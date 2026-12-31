@@ -18,133 +18,105 @@
   PNG/SVG/CSV/appunti, impostazioni, tema.
 - Fase 9: derivate simboliche con ripiego numerico, integrali Gauss-Kronrod
   7-15, punti notevoli con etichette fissabili.
-- Fase 10: spazio 3D: telecamera orbitale, scatole con spigoli/assi/griglia,
-  superfici `z=…`/`x=…`/`y=…`, parametriche `u,v`, curve 3D adattive,
-  punti 3D, segmenti, maglia e scala di colori OKLab, inerzia, esportazione
-  PNG, modalità 2D/3D nel menu Vista.
+- Fase 10: spazio 3D: telecamera orbitale, scatole, superfici `z=…`/`x=…`/
+  `y=…`, parametriche `u,v`, curve 3D, punti 3D, segmenti, maglia OKLab,
+  inerzia, PNG, modalità 2D/3D nel menu Vista.
+- Fase 11: superfici implicite 3D (marching tetrahedra), disequazioni 3D
+  con coperchi, trasparenza WBOIT con MSAA, `sphere`/`triangle`, coordinate
+  cilindriche/sferiche, restrizioni `{...}` con taglio delle triangoli,
+  piano di sezione trascinabile, export STL binario.
 
-## Interfacce pubbliche (principali; fase 10 in cima)
+## Interfacce pubbliche (principali; fase 11 in cima)
 
-### render/view3d.py (puro NumPy)
-- `View3D(width_px, height_px)`: campi `azimuth/elevation/distance/fov`,
-  limiti `xmin..zmax` (mondo). `state() -> dict`, `apply_state(dict)`,
-  `reset()`, `resize`, `clone_size(w,h,ratio)`, `center`, `half_extents`,
-  `world_to_box(arr)` / `box_to_world(arr)` (scatola = cubo [-1,1]³),
-  `camera_basis()`, `mvp()`, `units_per_px()`, `project(world) ->
-  (px, depth, vis)`, `project_box`, `orbit(dx,dy)`, `set_view(az,el)`,
-  `pan(dx,dy)`, `zoom(factor)`, `camera_uniform() -> float32[52]`
-  (view+proj trasposte, matrice normale 3×3, box_min, box_size).
-- **WGSL, wgpu 0.33/naga**: il prodotto matrice×vettore usa `*`, non `@`
-  (questo build rifiuta `@` come operatore); il tipo è `mat4x4<f32>`/
-  `mat3x3<f32>`, non gli alias `mat4x4f`/`mat3x3f`; la matrice normale è
-  `mat3x3<f32>` (stride uniform 16/colonna = 12 float, compatibile con
-  `camera_uniform`). Nell'attacco di profondità del render pass la chiave
-  è `depth_clear_value` (`clear_value` vale solo negli attacchi colore).
-  In `lines3d` i pixel di `to_px` hanno origine in alto: la inversione y
-  va fatta UNA volta sola (il doppio flip specchiava la scena GPU).
+### sampling/implicit3d.py (puro, senza Qt)
+- `sample_implicit3d(F, bounds, coarse, grad, cancel) -> Implicit3DMesh`:
+  marching tetrahedra (6 tetra/cubo, tabella 16 casi), griglia due livelli
+  48³→192³, vertici unici con chiavi int64 sugli spigoli, regula falsi,
+  `bounds = (xmin,xmax,ymin,ymax,zmin,zmax)` come `View3D.box_limits()`.
+- `Implicit3DMesh(verts, norms, idx, status)` (mondo, float64).
+- `sample_caps(cond, bounds, grid, cancel)`: coperchi 2D sulle facce della
+  scatola (`CAP_GRID = 160`).
+- `clip_triangles(verts, idx, normal, offset)`: mezzotono per il piano di
+  sezione (curve evidenziata).
 
-### render/box3d.py (puro NumPy)
-- `build_box3d(view, ratio, show_grid=True, show_numbers=True) -> Scene3D`
-  con `edges/axes/grid/ticks` (coordinate del cubo) e `labels` (logici:
-  tacche + lettere X/Y/Z alle punte degli assi); `plane_steps(view,
-  ratio) -> (step_x, step_y)`: passi della griglia sul piano z=0.
+### sampling/surfaces.py
+- `surface_mesh(..., clip: Callable[[pts], bool] | None = None)`: il
+  parametro `clip` taglia la griglia per triangolo con 12 bisezioni per
+  spigolo (niente triangoli buttati); max 20 000 tagli "speciali" per mesh.
 
-### sampling/surfaces.py (puro, senza Qt)
-- `surface_mesh(position(u,v)->(3,n), u_lo,u_hi,v_lo,v_hi, nu,nv, center,
-  half, cancel) -> (verts, norms, params, idx)`; `norms` da differenze
-  centrali in coordinate normalizzate; quad con salti scartate, bordi del
-  dominio riempiti con 10 bisezioni; `SurfaceCancelled(SamplingCancelled)`.
-- `sample_curve3d(position(t)->(3,n), project->(px,vis), t_lo,t_hi, cancel)
-  -> (segs (m,2,3), groups int32)`: suddivisione adattiva sulla proiezione
-  (soglia 2 px, 6 livelli).
+### render/transparency.py (wgpu/WGSL)
+- `TransparentRenderer`: WBOIT. Pass opaco con depth-write; pass
+  trasparente depth-test senza write verso accumulation `rgba16float`
+  (blend one/one) + trasmissività `rgba8unorm` (zero/one-minus-src-alpha);
+  compose a schermo intero `accum + scene*transmittance`. 4x MSAA con
+  resolve prima del compose; se `rgba16float` multisample non è creato si
+  ripiega su alpha blending semplice (`draw_blended`). Entrambe le facce
+  disegnate, effetto raggio (alpha cresce quando la normale ⟂ vista),
+  linee di maglia più opache. `draw_oit(rp, spec)` / `draw_blended(rp,
+  spec)` / `compose(rp, scene, accum, trans)`.
 
-### render/lines3d.py, render/mesh3d.py (wgpu/WGSL)
-- `Line3DSpec(segs (n,2,3) cubo f32, color rgba, width_px)` con
-  `Line3DRenderer`: larghezza costante in pixel (offset in spazio schermo),
-  depth test senza scrittura; `Point3DSpec/Point3DRenderer`: quads rivolti
-  alla camera, profondità corretta nel frammento.
-- `SurfaceSpec(pos,nrm,col,idx,color,opacity,mesh,step)` con
-  `SurfaceRenderer`: luce doppia fissa sulla camera + ambiente, facce
-  bidirezionali, linee di maglia dai passi del mondo (`fwidth`), `discard`
-  fuori scatola; multisample 4, `depth32float`. `colormap_z(z, lo, hi)`:
-  OKLab su 5 fermi percettivi.
-
-### ui/compute3d.py
-- payload `SurfacePayload(verts,norms,idx)`, `Curve3DPayload(segs,groups)`,
-  `Point3DPayload(pts)` (mondo, float64); `build_job3d(ws, item, info, seq,
-  view, coarse) -> Job|None` (griglia 128² in interazione, 384² a riposo).
+### ui/canvas3d_gpu.py
+- `Scene3DGpu`: renderer 3D + renderer trasparenza; texture MSAA e
+  resolve; `render(enc, target, w, h, ratio, view, frame)`,
+  `render_texture(w_px, h_px, ratio, view, frame, transparent_bg) ->
+  ndarray RGBA (1-sample, per l'export PNG)`. `Frame3D(colors, scene,
+  surfaces, transparent, curves, points)`.
 
 ### ui/canvas3d.py
-- `Canvas3D(QRenderWidget)`: segnali `view_changed`, `interaction(bool)`;
-  `set_surfaces/set_curves/set_points`, `set_dark`, `set_display_options
-  (text_scale, width_scale)`, `set_grid_visible`, `set_numbers_visible`,
-  `set_inertia`, `reset_view`, `apply_view(dict)`, `set_preset(front|side|
-  top)`, `render_offscreen(...) -> QImage`. Trascina = orbita, Shift = pan,
-  rotella = zoom, doppio clic = reset, tasti F/L/A. `draw()` non fa nulla
-  se il widget è nascosto.
+- Aggiunti: segnale `section_moved(str, float)`; `set_section(axis, t)`
+  con `section_axis`/`section_t`; Ctrl+trascina sposta il piano;
+  `set_transparent(specs)`. Piano di sezione: quad traslucido + contorno.
 
-### ui/controller3d.py
-- `DRAWABLE3D` (insieme di `LineKind`); `Controller3D(doc, ws, panel,
-  canvas, worker)`: `set_active`, `resample_row/resample_all`, `rebuild(id)`,
-  `forget/forget_all/clear_scene`, `set_uv_range`, `set_surface_options`,
-  `sync_options`, `set_dark`. Il worker è lo stesso del 2D: "l'ultimo job
-  per riga vince" vale su entrambe le modalità; i payload si distinguono
-  dal tipo.
+### ui/compute3d.py
+- Payload `Implicit3DPayload(surfaces: list[SurfacePayload], caps, status)`.
+- `build_job3d(ws, item, info, seq, view, coarse, angle_scale=1.0)`:
+  gestisce `IMPLICIT_3D`, `INEQUALITY_3D` (un mesh per confronto atomico,
+  filtrato dagli altri + coperchi), `SPHERE_3D`/`TRIANGLE_3D`,
+  `CYL_R`/`CYL_Z`/`SPH_RHO` (mappati nel job, `angle_scale` da
+  `builtins.angle_scale()`); le restrizioni `{...}` delle superfici
+  diventano `clip` per `surface_mesh`. Normale delle implicite: derivata
+  simbolica (`core/differentiate`), ripiego numerico.
 
-### ui/controller.py, ui/main_window.py (modalità)
-- `Controller(doc, ws, panel, canvas, canvas3d, parent)`, segnale
-  `mode_changed(str)`; `set_mode("2d"|"3d")`, `capture_view()` salva anche
-  la camera 3D; `_resample/_resample_all/_is_drawable/_kind_text` delegano
-  al companions 3D quando `doc.mode == "3d"`. `MainWindow`: `QStackedWidget`
-  dei due canvas, menu Vista (modalità, frontale/laterale/alto, inerzia in
-  `QSettings`), PNG/appunti dal canvas attivo, SVG bloccato in 3D.
+### ui/controller3d.py, ui/export.py, ui/main_window.py
+- `Controller3D.stl_meshes() -> [(verts_mondo, idx)]`; curve di sezione
+  ricalcolate con `clip_triangles` a ogni movimento del piano; spec
+  trasparenti separate da `set_transparent` (opacità < 1).
+- `export.export_stl(c3d, parent)`: STL binario, coordinate del mondo,
+  80 byte header + uint32 + record (normale, 3 vertici, attr uint16).
+- `Controller.controller3d` (property). Menu Vista → «Piano di sezione»
+  (nessuno/x/y/z, `QSettings "view3d/section"`); menu Esporta → «Mesh STL…».
+- `builtins`: nomi riservati `sphere(p, r)`, `triangle(p, q, r)`.
 
-### core (aggiunte fase 10)
-- `LineKind.SURFACE_X/Y/Z`, `PARAMETRIC_SURFACE`, `PARAMETRIC_CURVE_3D`,
-  `POINT_3D`, `SEGMENT_3D`, `IMPLICIT_3D`; `segment(a,b)`/`vector(a,b)`
-  nomi riservati; `ExpressionItem.v_min/v_max`; `LineStyle.mesh/colormap`;
-  `View3DState` e `Document.mode/view3d` (serializzati).
+### core (aggiunte fase 11)
+- `LineKind`: `INEQUALITY_3D`, `CYL_R`, `CYL_Z`, `SPH_RHO`, `SPHERE_3D`,
+  `TRIANGLE_3D`; `SOLID_NAMES = {"sphere", "triangle"}`.
 
 ## Decisioni
 
-- `main` contiene le fasi 1-9; la fase 10 è sul branch `fase-10`.
-- La camera 3D non è uno step di history: salvata nel documento (`capture_view`).
-- `y = f(x)` in 3D diventa un cilindro lungo z; i `POINT` 2D si disegnano
-  su z=0; `IMPLICIT_3D` e le disequazioni non sono disegnabili (la riga
-  dice «non viene disegnata»).
-- Quad con salti: deviazione del centro sui vertici; ≤0.15 triangoli
-  semplici, ≤0.5 ventaglio attraverso il centro, altrimenti quad scartata.
-  I bordi del dominio (es. `sqrt(4-x²-y²)`) si riempiono con punti
-  bisezionati sul bordo, max 20 000 ventagli per mesh.
-- Valutazione dei centri quad vettorizzata: a 384² un ciclo Python costa ~15 s.
-- `SurfaceCancelled` deriva da `SamplingCancelled`: niente traceback nel worker.
-- MSAA: texture proprie 4x con `resolve_target` sul canvas, offscreen a 1
-  campione. Pipeline e bind group per conteggio: il layout `auto` è
-  esclusivo della pipeline che lo crea. Tacche e numeri all'altezza del
-  piano z=0 sul bordo vicino; offset etichetta = lontano dal centro
-  proiettato della scatola (regole perpendicolari al bordo tremano).
-- Buffer di archiviazione: `array<vec3f>` ha stride 16 in WGSL, `lines3d`
-  carica vec4. In wgpu-py `draw_indexed(n, instance_count, ...)`: 0 = nulla.
-- Telecamera: righe view (destra, su, direzione) destrorse (`det = +1`,
-  `right = forward x z_up`, altrimenti la scena è speculare): guarda
-  `-z_view`, quindi `w = -z_view > 0`. La proiezione CPU (`project`,
-  `project_box`) usa la forma a riga `p @ mvp[:, :3].T + mvp[:, 3]` (i
-  tagli giusti sono le COLONNE di mvp); gli 8 vertici hanno `w > 0`.
-  Trascina = "afferra la scatola": trascinando giù la faccia vicina
-  scende (eye sale); il salto di scala allo spigolo equidistante è voluto.
-- La maglia della superficie è calcolata dagli shader dalle coordinate del
-  mondo (`fract(world/step)` / `fwidth`): nessuna geometria extra per le
-  linee.
-- Switch di modalità: `canvas3d.apply_view(doc.view3d)` (fermo) poi
-  `set_active(True)` (un solo ricampionamento completo); `load/undo/new`
-  mettono 3D in pausa (`_hold_3d`) e riallineano con `_apply_mode`.
+- `main` contiene le fasi 1-9; fase 10 su `fase-10`, fase 11 su `fase-11`.
+- Trasmissività in `rgba8unorm` invece di `r8unorm` del piano: un target a
+  un canale non porta l'alpha usato dal blend `one-minus-src-alpha`; si
+  scrivono/campiona solo il rosso.
+- WBOIT con fallback: se la texture `rgba16float` 4x non viene creata si
+  passa all'alpha blending classico (`supports_msaa` è un probe reale).
+- Curve di sezione calcolate su CPU (`clip_triangles` sui mesh mondo) e
+  disegnate come `Line3DSpec`: niente geometria GPU dedicata.
+- Taglio delle restrizioni `{...}` per triangolo con bisezione sugli
+  spigoli (12 passi): il bordo resta continuo invece di scaletto.
+- Normali delle implicite in spazio cubo: derivate del mondo moltiplicate
+  per `half` e normalizzate (la mappa del box scala gli assi).
+- Cilindriche/sferiche convertite in superficie parametrica a tempo di
+  job: il campionatore non conosce gli angoli.
+- Piano di sezione: posizione `t ∈ [0,1]` sulla scatola, persistita non
+  (solo asse in `QSettings`); trascinamento con Ctrl proiettando l'asse.
 
 ## Problemi noti
 
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
-- Le def a più righe usano la prima riga anche in 3D.
-- Segmenti con un estremo non definito sono scartati interi.
-- SVG non disponibile in 3D; l'export CSV non dipende dalla modalità.
+- WBOIT non ha sorting esatto: sovrapposizioni dense possono sbagliare.
+- Coperchi delle disequazioni a griglia fissa: bordi un po' rugosi.
+- `z = f(x,y) {…}` con dominio molto irregolare può produrre mesh pesanti.
+- STL senza verifica di manifold: il file potrebbe non essere
+  "pronto per la stampa".
 - Funzioni con `z` in liste o più variabili restano `IMPLICIT_3D`.
-- Inerzia della rotazione attiva di default (menu Vista, `QSettings`).
 - `controller.py` ~1900 righe: da dividere in una fase successiva.

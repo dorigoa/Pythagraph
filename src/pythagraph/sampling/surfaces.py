@@ -63,6 +63,7 @@ def surface_mesh(
     center: np.ndarray,
     half: np.ndarray,
     cancel: Callable[[], bool] | None = None,
+    clip: Callable[[np.ndarray], np.ndarray] | None = None,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Mesh of ``position`` over ``[u_lo,u_hi] x [v_lo,v_hi]``.
 
@@ -70,6 +71,12 @@ def surface_mesh(
     ``(verts, norms, params, idx)``: world vertices ``(n, 3)``, unit
     normals ``(n, 3)``, parameters ``(n, 2)`` (used by the shader for
     the mesh-line step) and ``int32`` triangle indices ``(m, 3)``.
+
+    ``clip(pts)`` returns the boolean mask of the world points that
+    belong to the region: every triangle is cut against it with
+    bisections along its edges (phase 11), so ``z = f(x, y) {x^2 + y^2
+    < 4}`` ends exactly on the border instead of dropping whole
+    triangles.
     """
     us = np.linspace(u_lo, u_hi, nu, dtype=np.float64)
     vs = np.linspace(v_lo, v_hi, nv, dtype=np.float64)
@@ -99,10 +106,129 @@ def surface_mesh(
     grid_params = params.reshape(-1, 2)
     if extra:
         ex = np.asarray(extra)
-        return (np.concatenate([grid_verts, ex[:, 0]]),
-                np.concatenate([grid_norms, ex[:, 1]]),
-                np.concatenate([grid_params, ex[:, 2]]), idx)
+        grid_verts = np.concatenate([grid_verts, ex[:, 0]])
+        grid_norms = np.concatenate([grid_norms, ex[:, 1]])
+        grid_params = np.concatenate([grid_params, ex[:, 2]])
+    if clip is not None:
+        return _clip_mesh(grid_verts, grid_norms, grid_params, idx, clip, cancel)
     return grid_verts, grid_norms, grid_params, idx
+
+
+# -- restriction clipping (phase 11) ---------------------------------------------
+
+CLIP_BISECTIONS = 12  # bisection steps along a cut edge
+CLIP_CHUNK = 1_000_000
+
+
+def _clip_mask(clip: F, pts: np.ndarray, cancel: Callable[[], bool] | None) -> np.ndarray:
+    out = np.ones(pts.shape[0], dtype=bool)
+    for start in range(0, pts.shape[0], CLIP_CHUNK):
+        if cancel is not None and cancel():
+            raise SurfaceCancelled()
+        sl = slice(start, min(start + CLIP_CHUNK, pts.shape[0]))
+        with np.errstate(all="ignore"):
+            out[sl] = np.asarray(clip(pts[sl]), dtype=bool).reshape(-1)
+    return out
+
+
+def _clip_mesh(
+    verts: np.ndarray,
+    norms: np.ndarray,
+    params: np.ndarray,
+    idx: np.ndarray,
+    clip: F,
+    cancel: Callable[[], bool] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Cut every triangle against ``clip`` with bisections along its
+    edges: one true corner keeps a triangle ``(a, P0, P1)``, two true
+    corners keep the quad ``(t0, t1, P1, P0)`` split in two triangles.
+    New vertices interpolate the normals and parameters of their edge."""
+    if idx.size == 0:
+        return verts, norms, params, idx
+    kv = _clip_mask(clip, verts, cancel)
+    b = kv[idx]  # (m, 3)
+    ntrue = b.sum(axis=1)
+    parts = [idx[ntrue == 3]]
+    sel = np.flatnonzero((ntrue == 1) | (ntrue == 2))
+    if sel.size > MAX_SPECIAL_QUADS:
+        sel = sel[:MAX_SPECIAL_QUADS]
+    if sel.size == 0:
+        return verts, norms, params, np.concatenate(parts).astype(np.int32)
+    tri = idx[sel]  # (K, 3) corner indices
+    bt = b[sel]
+    one = bt.sum(axis=1) == 1
+    rows = np.arange(sel.size)
+    # Cut edges: from the true corner towards the two false ones (one
+    # true corner), or from the two true corners towards the false one.
+    a = np.argmax(bt, axis=1)
+    f = np.argmin(bt, axis=1)
+    src0 = np.where(one, a, (f + 1) % 3)
+    dst0 = np.where(one, (a + 1) % 3, f)
+    src1 = np.where(one, a, (f + 2) % 3)
+    dst1 = np.where(one, (a + 2) % 3, f)
+    p0, n0, q0 = _bisect_edge(clip, verts, norms, params, tri, src0, dst0, cancel)
+    p1, n1, q1 = _bisect_edge(clip, verts, norms, params, tri, src1, dst1, cancel)
+    base = verts.shape[0]
+    new_v = np.empty((2 * sel.size, 3))
+    new_n = np.empty((2 * sel.size, 3))
+    new_q = np.empty((2 * sel.size, 2))
+    new_v[0::2], new_v[1::2] = p0, p1
+    new_n[0::2], new_n[1::2] = n0, n1
+    new_q[0::2], new_q[1::2] = q0, q1
+    i0 = base + 2 * rows
+    i1 = i0 + 1
+    # One true corner: (a, P0, P1); two: quad (t0, t1, P1, P0).
+    parts.append(np.stack([tri[rows, a], i0, i1], axis=1)[one])
+    t0 = tri[rows, (f + 1) % 3]
+    t1 = tri[rows, (f + 2) % 3]
+    parts.append(np.stack([t0, t1, i1], axis=1)[~one])
+    parts.append(np.stack([t0, i1, i0], axis=1)[~one])
+    return (
+        np.concatenate([verts, new_v]),
+        np.concatenate([norms, new_n]),
+        np.concatenate([params, new_q]),
+        np.concatenate(parts).astype(np.int32),
+    )
+
+
+def _bisect_edge(
+    clip: F,
+    verts: np.ndarray,
+    norms: np.ndarray,
+    params: np.ndarray,
+    tri: np.ndarray,
+    src: np.ndarray,
+    dst: np.ndarray,
+    cancel: Callable[[], bool] | None,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Bisect the edge ``src -> dst`` of every selected triangle (the
+    source corner is inside the region).  Returns the boundary points
+    and the interpolated normals/parameters."""
+    rows = np.arange(tri.shape[0])
+    va = verts[tri[rows, src]]
+    vb = verts[tri[rows, dst]]
+    na = norms[tri[rows, src]]
+    nb = norms[tri[rows, dst]]
+    qa = params[tri[rows, src]]
+    qb = params[tri[rows, dst]]
+    lo = np.zeros(va.shape[0])
+    hi = np.ones(va.shape[0])
+    for it in range(CLIP_BISECTIONS):
+        if cancel is not None and (it & 3) == 0 and cancel():
+            raise SurfaceCancelled()
+        mid = 0.5 * (lo + hi)
+        p = va + (vb - va) * mid[:, None]
+        with np.errstate(all="ignore"):
+            ok = np.asarray(clip(p), dtype=bool).reshape(-1)
+        lo = np.where(ok, mid, lo)
+        hi = np.where(ok, mid, hi)
+    t = 0.5 * (lo + hi)
+    p = va + (vb - va) * t[:, None]
+    n = na + (nb - na) * t[:, None]
+    nn = np.linalg.norm(n, axis=1, keepdims=True)
+    n = np.where(nn > 1e-300, n / np.where(nn > 1e-300, nn, 1.0), 0.0)
+    q = qa + (qb - qa) * t[:, None]
+    return p, n, q
 
 
 def _normals(

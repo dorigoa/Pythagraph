@@ -19,6 +19,7 @@ from PySide6 import QtCore
 
 import numpy as np
 
+from ..core import builtins
 from ..core.classify import LineKind
 from ..core.document import Document, ExpressionItem
 from ..core.errors import MathError
@@ -28,9 +29,11 @@ from ..render.box3d import plane_steps
 from ..render.lines3d import Line3DSpec, Point3DSpec
 from ..render.mesh3d import SurfaceSpec, colormap_z
 from ..render.view3d import View3D
+from ..sampling.implicit3d import clip_triangles
 from .compute import ComputeWorker
 from .compute3d import (
     Curve3DPayload,
+    Implicit3DPayload,
     Point3DPayload,
     SurfacePayload,
     build_job3d,
@@ -52,9 +55,20 @@ DRAWABLE3D = {
     LineKind.POINT_3D,
     LineKind.POINT,
     LineKind.SEGMENT_3D,
+    LineKind.IMPLICIT_3D,
+    LineKind.INEQUALITY_3D,
+    LineKind.CYL_R,
+    LineKind.CYL_Z,
+    LineKind.SPH_RHO,
+    LineKind.SPHERE_3D,
+    LineKind.TRIANGLE_3D,
 }
 POINT_RADIUS_PX = 5.0
 FINE_DELAY_MS = 220  # quiet time after an interaction before the 384 grid
+# Boundary surfaces and caps of an inequality: semi-transparent (phase 11).
+IMPLIED_OPACITY = 0.55
+SECTION_COLOR = (0.95, 0.55, 0.10)
+SECTION_WIDTH_PX = 3.0
 
 
 class Controller3D(QtCore.QObject):
@@ -81,9 +95,10 @@ class Controller3D(QtCore.QObject):
 
         self._geoms: dict[int, object] = {}
         self._seq: dict[int, int] = {}
-        self._surfaces: dict[int, SurfaceSpec] = {}
+        self._surfaces: dict[int, list[SurfaceSpec]] = {}
         self._curves: dict[int, Line3DSpec] = {}
         self._points: dict[int, Point3DSpec] = {}
+        self._section_curve: Line3DSpec | None = None
 
         self._fine_timer = QtCore.QTimer(self)
         self._fine_timer.setSingleShot(True)
@@ -92,6 +107,7 @@ class Controller3D(QtCore.QObject):
 
         canvas.view_changed.connect(self._on_view_changed)
         canvas.interaction.connect(self._on_interaction)
+        canvas.section_moved.connect(self._on_section)
         worker.result_ready.connect(self._on_result)
 
     # -- mode ---------------------------------------------------------------------
@@ -155,7 +171,7 @@ class Controller3D(QtCore.QObject):
             assert info is not None and item is not None
             try:
                 job = build_job3d(self.ws, item, info, seq, self.canvas.view,
-                                  self._coarse)
+                                  self._coarse, builtins.angle_scale())
             except MathError:
                 job = None
             if job is None:
@@ -197,7 +213,8 @@ class Controller3D(QtCore.QObject):
             if self.is_drawable3d(self.ws.info(id)):
                 self.forget(id)
             return
-        if not isinstance(payload, (SurfacePayload, Curve3DPayload, Point3DPayload)):
+        if not isinstance(payload, (SurfacePayload, Curve3DPayload, Point3DPayload,
+                                    Implicit3DPayload)):
             return
         self._geoms[id] = payload
         self._rebuild_spec(id)
@@ -217,12 +234,23 @@ class Controller3D(QtCore.QObject):
             return
         view = self.canvas.view
         rgb = self._color(item.style.color)
-        if isinstance(payload, SurfacePayload):
-            spec = self._surface_spec(payload, item, view, rgb)
+        if isinstance(payload, Implicit3DPayload):
+            specs = [
+                self._surface_spec(s, item, view, rgb, IMPLIED_OPACITY)
+                for s in [*payload.surfaces, payload.caps]
+                if s is not None
+            ]
+            specs = [s for s in specs if s is not None]
+            if specs:
+                self._surfaces[id] = specs
+            else:
+                self._surfaces.pop(id, None)
+        elif isinstance(payload, SurfacePayload):
+            spec = self._surface_spec(payload, item, view, rgb, item.style.opacity)
             if spec is None:
                 self._surfaces.pop(id, None)
             else:
-                self._surfaces[id] = spec
+                self._surfaces[id] = [spec]
         elif isinstance(payload, Curve3DPayload):
             if payload.segs.size == 0:
                 self._curves.pop(id, None)
@@ -242,7 +270,7 @@ class Controller3D(QtCore.QObject):
 
     def _surface_spec(
         self, payload: SurfacePayload, item: ExpressionItem, view: View3D,
-        rgb: tuple[float, float, float],
+        rgb: tuple[float, float, float], opacity: float,
     ) -> SurfaceSpec | None:
         if payload.verts.size == 0 or payload.idx.size == 0:
             return None
@@ -263,7 +291,7 @@ class Controller3D(QtCore.QObject):
         step = (step_x, step_y, step_z)
         return SurfaceSpec(
             pos=pos, nrm=nrm, col=col, idx=payload.idx, color=rgb,
-            opacity=item.style.opacity, mesh=item.style.mesh, step=step,
+            opacity=opacity, mesh=item.style.mesh, step=step,
         )
 
     def _color(self, color: str) -> tuple[float, float, float]:
@@ -307,17 +335,87 @@ class Controller3D(QtCore.QObject):
 
     def _emit(self) -> None:
         order = [item.id for item in self.doc.items if not _is_table(item)]
-        surfaces = [self._surfaces[i] for i in order if i in self._surfaces]
+        opaque: list[SurfaceSpec] = []
+        transparent: list[SurfaceSpec] = []
+        for i in order:
+            for spec in self._surfaces.get(i, ()):
+                if spec.opacity < 1.0:
+                    transparent.append(spec)
+                else:
+                    opaque.append(spec)
         curves = [self._curves[i] for i in order if i in self._curves]
+        if self._section_curve is not None:
+            curves = [*curves, self._section_curve]
         points = [self._points[i] for i in order if i in self._points]
-        self.canvas.set_surfaces(surfaces)
+        self.canvas.set_surfaces(opaque)
+        self.canvas.set_transparent(transparent)
         self.canvas.set_curves(curves)
         self.canvas.set_points(points)
+
+    # -- section plane ------------------------------------------------------------------
+
+    def _on_section(self, axis: str, t: float) -> None:
+        """The section plane moved: recompute the highlighted curve of
+        intersection with every surface mesh (phase 11)."""
+        del t
+        self._rebuild_section(axis)
+        if self.active:
+            self._emit()
+
+    def _rebuild_section(self, axis: str | None = None) -> None:
+        if axis is None:
+            axis = self.canvas.section_axis
+        self._section_curve = None
+        if axis == "none":
+            return
+        view = self.canvas.view
+        k = {"x": 0, "y": 1, "z": 2}[axis]
+        lo = (view.xmin, view.ymin, view.zmin)[k]
+        hi = (view.xmax, view.ymax, view.zmax)[k]
+        normal = np.zeros(3)
+        normal[k] = 1.0
+        offset = lo + self.canvas.section_t * (hi - lo)
+        parts: list[np.ndarray] = []
+        for payload in self._geoms.values():
+            meshes: list[tuple[np.ndarray, np.ndarray]] = []
+            if isinstance(payload, SurfacePayload):
+                meshes = [(payload.verts, payload.idx)]
+            elif isinstance(payload, Implicit3DPayload):
+                meshes = [(s.verts, s.idx) for s in payload.surfaces]
+                if payload.caps is not None:
+                    meshes.append((payload.caps.verts, payload.caps.idx))
+            for verts, idx in meshes:
+                segs = clip_triangles(verts, idx, normal, offset)
+                if segs.shape[0]:
+                    parts.append(segs)
+        if parts:
+            segs = np.concatenate(parts)
+            box = view.world_to_box(segs).astype(np.float32)
+            self._section_curve = Line3DSpec(
+                box, (*SECTION_COLOR, 1.0), SECTION_WIDTH_PX
+            )
+
+    # -- STL export ---------------------------------------------------------------------
+
+    def stl_meshes(self) -> list[tuple[np.ndarray, np.ndarray]]:
+        """World-space meshes (verts, idx) of every surface row, for the
+        binary STL export (phase 11)."""
+        out: list[tuple[np.ndarray, np.ndarray]] = []
+        for payload in self._geoms.values():
+            if isinstance(payload, SurfacePayload):
+                out.append((payload.verts, payload.idx))
+            elif isinstance(payload, Implicit3DPayload):
+                out.extend((s.verts, s.idx) for s in payload.surfaces)
+                if payload.caps is not None:
+                    out.append((payload.caps.verts, payload.caps.idx))
+        return out
 
     def clear_scene(self) -> None:
         self.forget_all()
         self._geoms.clear()
+        self._section_curve = None
         self.canvas.set_surfaces([])
+        self.canvas.set_transparent([])
         self.canvas.set_curves([])
         self.canvas.set_points([])
 

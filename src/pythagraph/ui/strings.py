@@ -93,6 +93,19 @@ ROW_V_RANGE = "intervallo di v"
 SURFACE_MESH = "maglia"
 SURFACE_COLORMAP = "scala di colori"
 
+# -- 3D mode (phase 11) ---------------------------------------------------------
+MENU_SECTION = "Piano di sezione"
+SECTION_NONE = "Nessuno"
+SECTION_X = "Asse x"
+SECTION_Y = "Asse y"
+SECTION_Z = "Asse z"
+SECTION_HINT = "Trascina con Ctrl+trascinamento per spostare il piano"
+EXPORT_STL = "Mesh &STL…"
+EXPORT_STL_TITLE = "Esporta mesh STL"
+STL_NOT_3D = "L’esportazione STL è disponibile solo nella vista 3D."
+STL_EMPTY = "Nessuna superficie 3D da esportare."
+STL_FILTER = "File STL (*.stl)"
+
 POINT_JOIN = "unisci con linee"
 POINT_FILL = "riempi poligono"
 POINT_SHAPES: tuple[tuple[str, str], ...] = (

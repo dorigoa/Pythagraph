@@ -257,6 +257,11 @@ class Controller(QtCore.QObject):
     def _touch(self) -> None:
         self.document_modified.emit()
 
+    @property
+    def controller3d(self) -> Controller3D | None:
+        """The 3D companion controller, or None when there is no 3D canvas."""
+        return self._c3d
+
     def set_dark(self, dark: bool) -> None:
         """Rebuild curve colors for the new theme (file colors unchanged)."""
         self._dark = dark

@@ -35,7 +35,7 @@ from .ast import (
 )
 from .names import DIST_NAMES, FUNCTIONS, STAT_PLOT_NAMES, is_function_name
 
-LINE_SAMPLED = frozenset({"x", "y", "z", "t", "u", "v", "r", "theta"})
+LINE_SAMPLED = frozenset({"x", "y", "z", "t", "u", "v", "r", "theta", "rho", "phi"})
 _LINE_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
 
 
@@ -64,10 +64,19 @@ class LineKind(str, Enum):
     PARAMETRIC_SURFACE = "parametric_surface"
     IMPLICIT_3D = "implicit_3d"
     POINT_3D = "point_3d"
+    # Phase 11.
+    INEQUALITY_3D = "inequality_3d"  # a comparison involving z
+    CYL_R = "cyl_r"  # r = f(theta, z)
+    CYL_Z = "cyl_z"  # z = f(r, theta)
+    SPH_RHO = "sph_rho"  # rho = f(theta, phi)
+    SPHERE_3D = "sphere_3d"  # sphere(center, radius)
+    TRIANGLE_3D = "triangle_3d"  # triangle(p, q, r)
     ERROR = "error"
 
 # Top-level reserved calls that draw a segment or a vector in space.
 SEGMENT_NAMES = frozenset({"segment", "vector"})
+# Phase 11: solid primitives (3D only).
+SOLID_NAMES = frozenset({"sphere", "triangle"})
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -182,6 +191,10 @@ def classify(node: Node, defined: Mapping[str, str] | None = None) -> ClassResul
         return ClassResult(LineKind.STAT_PLOT)
     if head in SEGMENT_NAMES:
         return ClassResult(LineKind.SEGMENT_3D)
+    if head == "sphere":
+        return ClassResult(LineKind.SPHERE_3D)
+    if head == "triangle":
+        return ClassResult(LineKind.TRIANGLE_3D)
     if _bare_function_name(node, defined or {}) is not None:
         params = tuple(a.name for a in node.args if isinstance(a, Name))
         plot = LineKind.EXPLICIT_Y if params == ("x",) else None
@@ -210,6 +223,10 @@ def _bare_function_name(
 
 def _classify_compare(node: Compare) -> ClassResult:
     free = free_names(node)
+    if "z" in (LINE_SAMPLED & free):
+        # A comparison involving z is a 3D region: boundary surfaces and
+        # caps on the box faces (phase 11), never a 2D fill.
+        return ClassResult(LineKind.INEQUALITY_3D)
     if LINE_SAMPLED & {"x", "y"} & free:
         return ClassResult(LineKind.INEQUALITY, inequality=_inequality(node))
     return ClassResult(LineKind.INEQUALITY)
@@ -272,9 +289,24 @@ def _classify_named(name: str, rhs: Node) -> ClassResult:
     if name == "r":
         if "r" in free:
             return ClassResult(LineKind.IMPLICIT)
+        if "z" in free:
+            # r = f(theta, z): a surface of revolution around z (phase 11).
+            if free <= {"theta", "z"}:
+                return ClassResult(LineKind.CYL_R)
         return ClassResult(LineKind.POLAR)
+    if name == "rho":
+        if "rho" in free:
+            return ClassResult(LineKind.IMPLICIT)
+        if free <= {"theta", "phi"}:
+            return ClassResult(LineKind.SPH_RHO)
+        return ClassResult(LineKind.VALUE)
     if name == "z":
         if "z" in free:
+            return ClassResult(LineKind.IMPLICIT_3D)
+        if "r" in free:
+            # z = f(r, theta): cylindrical height surface (phase 11).
+            if free <= {"r", "theta"}:
+                return ClassResult(LineKind.CYL_Z)
             return ClassResult(LineKind.IMPLICIT_3D)
         return ClassResult(LineKind.SURFACE_Z)
     if _is_literal(rhs):
