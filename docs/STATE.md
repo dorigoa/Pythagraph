@@ -95,7 +95,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-9; fase 10 su `fase-10`, fase 11 su `fase-11`.
+- `main` contiene le fasi 1-11.
 - Trasmissività in `rgba8unorm` invece di `r8unorm` del piano: un target a
   un canale non porta l'alpha usato dal blend `one-minus-src-alpha`; si
   scrivono/campiona solo il rosso.
