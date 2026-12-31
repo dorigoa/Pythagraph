@@ -142,8 +142,7 @@
   valutati: probabile stesso spreco nel raffinamento, da correggere.
 - Coperchi delle disequazioni a griglia fissa: bordi un po' rugosi.
 - `z = f(x,y) {…}` con dominio molto irregolare può produrre mesh pesanti.
-- STL senza verifica di manifold: il file potrebbe non essere
-  "pronto per la stampa".
+- STL senza verifica di manifold (stampa 3D non garantita).
 - Funzioni con `z` in liste o più variabili restano `IMPLICIT_3D`.
 - `controller.py` ~1900 righe: da dividere in una fase successiva.
 - Se l'adapter rifiuta la pipeline OIT (il probe la crea subito) o il
