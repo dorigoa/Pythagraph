@@ -28,9 +28,11 @@ _TICK_LEN = 0.04
 _ARROW_BACK = 0.05
 _ARROW_SIDE = 0.022
 
-# Axis letters near the positive arrow tips (physical pixels of offset).
+# Axis letters near the positive arrow tips: physical-pixel offset from
+# the tip.  X and Y sit further out because the tick numbers of the near
+# edges run close to their arrowheads.
 _AXIS_TEXT = ("X", "Y", "Z")
-_AXIS_LABEL_PX = 14.0
+_AXIS_LABEL_PX = (24.0, 24.0, 14.0)
 
 _CORNERS = np.array(
     [[-1, -1, -1], [1, -1, -1], [1, 1, -1], [-1, 1, -1],
@@ -249,7 +251,8 @@ def _axis_labels(view: View3D, ratio: float) -> list[Label]:
             continue
         d = px[0] - center_px[0]
         norm = float(np.linalg.norm(d))
-        n = d / norm * _AXIS_LABEL_PX if norm > 1e-9 else np.array([0.0, -_AXIS_LABEL_PX])
+        off = _AXIS_LABEL_PX[axis]
+        n = d / norm * off if norm > 1e-9 else np.array([0.0, -off])
         labels.append(Label(float(px[0, 0] + n[0]) / ratio,
                             float(px[0, 1] + n[1]) / ratio, text, CENTER, MIDDLE))
     return labels
