@@ -54,7 +54,7 @@ _VIEW_KEYS = frozenset(f.name for f in dataclasses.fields(View2DState))
 _VIEW3D_KEYS = frozenset(f.name for f in dataclasses.fields(View3DState))
 _EXPRESSION_KEYS = frozenset(
     {"type", "id", "text", "style", "slider", "t_min", "t_max", "v_min", "v_max",
-     "label"}
+     "label", "latex"}
 )
 _TABLE_KEYS = frozenset({"type", "id", "columns", "rows"})
 
@@ -107,6 +107,8 @@ def _expression_to_dict(item: ExpressionItem, extras: dict[str, Any]) -> dict[st
         "v_max": item.v_max,
         "label": item.label,
     }
+    if item.latex is not None:  # phase 13b: unfinished formula, written
+        data["latex"] = item.latex  # only when it exists
     data.update(extras)
     return data
 
@@ -215,6 +217,7 @@ def _expression_from_dict(
         v_min=_num_or_none_text(data.get("v_min")),
         v_max=_num_or_none_text(data.get("v_max")),
         label=_num_or_none_text(data.get("label")),
+        latex=_num_or_none_text(data.get("latex")),
     )
 
 

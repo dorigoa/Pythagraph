@@ -102,6 +102,9 @@ class Workspace:
     def __init__(self) -> None:
         self._texts: dict[int, str] = {}
         self._overrides: dict[int, Node] = {}
+        # Phase 13b: lines forced into error without parsing (an unfinished
+        # LaTeX formula in the visual editor); set_line clears them.
+        self._forced_errors: dict[int, MathError] = {}
         self._order: list[int] = []
         self._info: dict[int, LineInfo] = {}
         self._fingerprint: dict[int, tuple] = {}
@@ -149,10 +152,20 @@ class Workspace:
             self._order.append(id)
         self._texts[id] = text
         self._overrides.pop(id, None)
+        self._forced_errors.pop(id, None)
+
+    def set_line_error(self, id: int, error: MathError) -> None:
+        """Force a line into error without parsing it (phase 13b): the
+        text stays as it is, but ``update`` reports ``error`` for the line.
+        :meth:`set_line` clears the forced error."""
+        if id not in self._texts:
+            self._order.append(id)
+        self._forced_errors[id] = error
 
     def remove_line(self, id: int) -> None:
         self._texts.pop(id, None)
         self._overrides.pop(id, None)
+        self._forced_errors.pop(id, None)
         self._tables.pop(id, None)
         if id in self._order:
             self._order.remove(id)
@@ -205,6 +218,10 @@ class Workspace:
                     self.symbols[name] = column.id
 
         for id in self._order:
+            forced = self._forced_errors.get(id)
+            if forced is not None:  # phase 13b: unfinished formula
+                nodes[id], errors[id] = None, forced
+                continue
             node, error = self._parse(id)
             nodes[id], errors[id] = node, error
             if error is None:

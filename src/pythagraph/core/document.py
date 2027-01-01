@@ -45,6 +45,11 @@ class ExpressionItem:
     text: str = ""
     style: LineStyle = field(default_factory=LineStyle)
     slider: SliderSpec | None = None
+    #: LaTeX of a formula that does not parse yet (phase 13b, visual
+    #: editor).  Set only while ``parse_latex`` fails: ``text`` keeps the
+    #: last valid formula, and both are saved and undone together.  When
+    #: the formula becomes valid again it goes back to ``None``.
+    latex: str | None = None
     # Parameter interval of parametric/polar rows, as expression texts
     # ("2pi" is fine); None means the default (0..1, or 0..period/12pi).
     t_min: str | None = None

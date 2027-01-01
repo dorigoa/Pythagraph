@@ -80,6 +80,17 @@ ROW_ALWAYS_TRUE = "sempre vera"
 ROW_UNDEFINED = "non definita"
 ROW_CREATE_SLIDER = "crea slider"
 ROW_CREATE_SLIDER_ALL = "tutti"
+# -- visual editor (phase 13b) ------------------------------------------------
+ROW_INCOMPLETE = "Completa la formula"
+WEB_TABLE_ROW = "Tabella: usa l’editor di testo"
+WEB_FAILED_TITLE = "Editor visuale"
+WEB_FAILED_TEXT = (
+    "L’editor visuale non ha risposto: si torna all’editor di testo.\n"
+    "Nessun dato è andato perso."
+)
+MENU_EDITOR = "&Editor"
+EDITOR_TEXT = "&Testo"
+EDITOR_VISUAL = "&Visuale (in prova)"
 ROW_T_RANGE = "intervallo di t"
 ROW_LABEL = "etichetta"
 

@@ -272,6 +272,9 @@ class Controller(QtCore.QObject):
         p.table_changed.connect(self._on_table_changed)
         p.regression_residuals.connect(self._on_residuals)
         p.slider_drag.connect(self._on_slider_drag)
+        # Phase 13b: only the visual panel emits it, one second after a
+        # LaTeX formula stopped parsing.
+        p.latex_invalid.connect(self._on_latex_invalid)
         self.canvas.view_changed.connect(self._on_view_changed)
         self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
         self.canvas.handle_moved.connect(self._on_handle_moved)
@@ -630,22 +633,50 @@ class Controller(QtCore.QObject):
 
     def _on_text(self, id: int, text: str) -> None:
         item = self.doc.item(id)
-        if item is not None and item.text == text:
+        if item is None:
+            return
+        if item.text == text:
+            # The text did not change, but a leftover unfinished LaTeX
+            # formula must go (phase 13b): the row is valid again.
+            if isinstance(item, ExpressionItem) and item.latex is not None:
+                self._before(("text", id))
+                item.latex = None
+                self._touch()
+                self._sync_timer.start(DEBOUNCE_MS)
             return
         self._before(("text", id))
-        if item is not None:
+        if isinstance(item, ExpressionItem):
             item.text = text
+            item.latex = None  # a valid formula replaces the unfinished one
+        self._touch()
+        self._sync_timer.start(DEBOUNCE_MS)
+
+    def _on_latex_invalid(self, id: int, latex: str, _message: str) -> None:
+        """Phase 13b: the visual editor left an unfinished LaTeX formula.
+        ``text`` keeps the last valid formula; the row goes into error one
+        second later (the panel delays the signal so the curve stays)."""
+        item = self.doc.item(id)
+        if item is None or not isinstance(item, ExpressionItem):
+            return
+        self._before(("text", id))
+        item.latex = latex
         self._touch()
         self._sync_timer.start(DEBOUNCE_MS)
 
     def _push_all(self) -> None:
         """Copy every document row (expressions and tables) into the
-        workspace, without recomputing."""
+        workspace, without recomputing.  A row with an unfinished LaTeX
+        formula (phase 13b) goes in as a forced error, keeping its last
+        valid text."""
         for item in self.doc.items:
             if isinstance(item, TableItem):
                 self.ws.set_table(item.id, item)
             else:
                 self.ws.set_line(item.id, item.text)
+                if isinstance(item, ExpressionItem) and item.latex is not None:
+                    self.ws.set_line_error(
+                        item.id, MathError(strings.ROW_INCOMPLETE, 0, 0)
+                    )
 
     def _on_table_changed(self, id: int) -> None:
         self._before(("table", id))
@@ -804,7 +835,7 @@ class Controller(QtCore.QObject):
             item = self.doc.items[0] if self.doc.items else None
             if isinstance(item, TableItem):
                 return
-            if item is None or item.text != "":
+            if item is None or not _is_blank(item):
                 self._before()
                 self._clear_line(id)
                 self._touch()
@@ -831,14 +862,15 @@ class Controller(QtCore.QObject):
 
     def _clear_line(self, id: int) -> None:
         item = self.doc.item(id)
-        if item is not None and not isinstance(item, TableItem) and item.text != "":
+        if item is not None and not isinstance(item, TableItem) and not _is_blank(item):
             item.text = ""
+            item.latex = None
             self._sync_workspace()
             self.panel.set_text(id, "")
 
     def _ensure_trailing_blank(self) -> None:
         last = self.doc.items[-1] if self.doc.items else None
-        blank = isinstance(last, ExpressionItem) and last.text == ""
+        blank = isinstance(last, ExpressionItem) and _is_blank(last)
         if not blank:
             self._new_item()
 
@@ -2479,6 +2511,14 @@ def _header_is_expression(header: str) -> bool:
     """True when a table header defines a computed (read-only) column."""
     kind = split_header(header)[0]
     return kind is not None and kind[0] == "expr"
+
+
+def _is_blank(item: object) -> bool:
+    """A row is empty when it has neither text nor an unfinished LaTeX
+    formula (phase 13b)."""
+    if not isinstance(item, ExpressionItem):
+        return False
+    return item.text == "" and item.latex is None
 
 
 def _number_text(value: float) -> str:
