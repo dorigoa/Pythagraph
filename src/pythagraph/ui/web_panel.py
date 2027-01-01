@@ -7,12 +7,13 @@ data.  The page talks to a single ``QWebChannel`` object (``bridge``)
 with JSON messages:
 
 JS → Python: ``ready()``, ``changed(id, rev, latex)``,
-``changed_text(id, rev, text)``, ``enter(id)``, ``backspace_empty(id)``,
-``remove(id)``, ``move(id, dir)``, ``focused(id)``, ``toggle(id)``,
-``command(name)``, ``paste(id, text)``.
+``changed_text(id, rev, text)``, ``blur_text(id)``, ``enter(id)``,
+``backspace_empty(id)``, ``remove(id)``, ``move(id, dir)``,
+``focused(id)``, ``toggle(id)``, ``command(name)``, ``paste(id, text)``.
 
 Python → JS: ``config(obj)``, ``load(items)``, ``patch(id, fields)``,
-``insert(index, item)``, ``remove(id)``, ``focus(id)``, ``theme(name)``.
+``focus(id)``, ``theme(name)``.  A patch touches only the fields it
+carries.
 
 Rules (phase 13b):
 
@@ -20,13 +21,15 @@ Rules (phase 13b):
 - this panel receives LaTeX, calls ``parse_latex``/``to_text`` and emits
   ``text_changed`` (valid) or ``latex_invalid`` (still unfinished, one
   second later so the previous curve stays); the controller never sees
-  LaTeX;
-- Python never rewrites the focused field except for undo, redo and
-  sliders: every content patch carries a revision, and the page ignores
-  the ones older than its last local edit;
-- a row whose text is not LaTeX becomes a plain ``<input>`` reporting
-  ``changed_text``; when the text parses again and the field loses
-  focus, it turns back into a MathLive field.
+  valid LaTeX;
+- Python rewrites a field only when the document row differs from what
+  that field last produced (``_synced``): undo, redo, sliders, files;
+- every rewrite raises the row's revision.  The page ignores revisions
+  not newer than its last local edit, and Python ignores edits older than
+  its last rewrite, so both sides always end up with the same content;
+- a row whose text does not parse becomes a plain ``<input>`` reporting
+  ``changed_text``; when the text parses again and the field loses focus,
+  it turns back into a MathLive field.
 
 Tables, sliders, intervals, labels, options, regressions, the style
 popup and dragging come with phase 13c: the methods below exist (the
@@ -37,8 +40,9 @@ from __future__ import annotations
 
 import json
 
-from PySide6 import QtCore, QtWidgets
+from PySide6 import QtCore, QtWebChannel, QtWebEngineCore, QtWebEngineWidgets, QtWidgets
 
+from ..core import names
 from ..core.document import (
     ExpressionItem,
     Item,
@@ -63,83 +67,98 @@ INVALID_DELAY_MS = 1000
 
 def inline_shortcuts() -> dict[str, str]:
     """The ``inlineShortcuts`` of every MathLive field, generated from
-    :mod:`core.names` so no MathLive shortcut ever clashes with a name
-    of the application: functions, constants, Greek letters, ``for``,
-    ``with``, plus sqrt, cbrt, sum, prod, int, abs, ``<=``, ``>=``,
-    ``->``.  ``\\placeholder{}`` is MathLive's own scaffolding: it never
-    leaves the page (the value is read without placeholders)."""
-    from ..core import names
+    :mod:`core.names` so no MathLive shortcut ever clashes with a name of
+    the application.  ``#?`` is MathLive's mark for an empty slot.
 
+    Functions are inserted without parentheses: the user types them, and
+    ``smartFence`` closes them."""
     out: dict[str, str] = {}
     for name in sorted(names.FUNCTIONS):
-        if name in names.SPECIAL_FORMS or name in names.DIST_MEMBERS:
-            continue
-        if name == "sqrt":
-            out[name] = "\\sqrt{\\placeholder{}}"
-        elif name == "cbrt":
-            out[name] = "\\sqrt[3]{\\placeholder{}}"
-        elif name == "nthroot":
-            out[name] = "\\sqrt[\\placeholder{}]{\\placeholder{}}"
-        elif name == "abs":
-            out[name] = "\\left|\\placeholder{}\\right|"
-        elif name in _FUNC_COMMANDS:  # \sin, \ln, \min, ... (latex_out)
-            out[name] = "\\" + name + "(\\placeholder{})"
-        else:
-            out[name] = name + "(\\placeholder{})"
-    out["sum"] = "\\sum"
-    out["prod"] = "\\prod"
-    out["int"] = "\\int"
-    # Constants: "e" is skipped, a single letter would fire everywhere.
-    out["pi"] = "\\pi"
-    out["tau"] = "\\tau"
+        out[name] = _FUNC_COMMANDS.get(name, f"\\operatorname{{{name}}}")
+    out["sqrt"] = "\\sqrt{#?}"
+    out["cbrt"] = "\\sqrt[3]{#?}"
+    out["nthroot"] = "\\sqrt[#?]{#?}"
+    out["abs"] = "\\left|#?\\right|"
+    for name in ("sum", "prod", "int"):
+        out[name] = f"\\{name}_{{#?}}^{{#?}}"
+    # Constants: "e" is skipped, a single letter needs no shortcut.
     out["infinity"] = "\\infty"
-    for greek in sorted(set(names.GREEK_LOWER.values())):
-        out[greek] = "\\" + greek
-    out["for"] = "for"
-    out["with"] = "with"
-    out["<="] = "\\leq"
-    out[">="] = "\\geq"
+    for greek in sorted(names.GREEK_WORDS):  # pi and tau included
+        out[greek] = f"\\{greek}"
+    for word in sorted(names.CONTROL_WORDS):
+        out[word] = f"\\operatorname{{{word}}}"
+    out["<="] = "\\le"
+    out[">="] = "\\ge"
     out["->"] = "\\to"
+    out["*"] = "\\cdot"
+    out["~"] = "\\sim"
     return out
 
 
+class _Page(QtWebEngineCore.QWebEnginePage):
+    """A page that never leaves the local scheme."""
+
+    def acceptNavigationRequest(  # noqa: N802 - Qt method
+        self, url: QtCore.QUrl, _type: object, _is_main_frame: bool
+    ) -> bool:
+        return url.scheme() == web_scheme.SCHEME
+
+
 class _Bridge(QtCore.QObject):
-    """The single QWebChannel object: every JS message is a slot here."""
+    """The single QWebChannel object: every JS message is a slot here.
+
+    ``@Slot`` is required: QWebChannel shows the page only the methods
+    registered with Qt, a plain Python method would not exist in JS."""
 
     def __init__(self, panel: "WebPanel") -> None:
         super().__init__(panel)
         self._panel = panel
 
+    @QtCore.Slot()
     def ready(self) -> None:
         self._panel._on_page_ready()
 
+    @QtCore.Slot(int, int, str)
     def changed(self, id: int, rev: int, latex: str) -> None:
         self._panel._on_changed(int(id), int(rev), latex)
 
+    @QtCore.Slot(int, int, str)
     def changed_text(self, id: int, rev: int, text: str) -> None:
         self._panel._on_changed_text(int(id), int(rev), text)
 
+    @QtCore.Slot(int)
     def enter(self, id: int) -> None:
         self._panel._on_enter(int(id))
 
+    @QtCore.Slot(int)
     def backspace_empty(self, id: int) -> None:
         self._panel._on_backspace_empty(int(id))
 
+    @QtCore.Slot(int)
     def remove(self, id: int) -> None:
         self._panel._on_remove(int(id))
 
+    @QtCore.Slot(int, str)
     def move(self, id: int, direction: str) -> None:
         self._panel._on_move(int(id), str(direction))
 
+    @QtCore.Slot(int)
     def focused(self, id: int) -> None:
         self._panel._on_focused(int(id))
 
+    @QtCore.Slot(int)
     def toggle(self, id: int) -> None:
         self._panel._on_toggle(int(id))
 
-    def command(self, name: str) -> None:
-        self._panel.command.emit(str(name))
+    @QtCore.Slot(int)
+    def blur_text(self, id: int) -> None:
+        self._panel._on_blur_text(int(id))
 
+    @QtCore.Slot(str)
+    def command(self, name: str) -> None:
+        self._panel._on_command(str(name))
+
+    @QtCore.Slot(int, str)
     def paste(self, id: int, text: str) -> None:
         self._panel._on_paste(int(id), str(text))
 
@@ -159,7 +178,7 @@ class WebPanel(QtWidgets.QWidget):
     create_slider = QtCore.Signal(int, object)
     order_changed = QtCore.Signal(list)
     slider_value = QtCore.Signal(int, float)
-    slider_limits = QtCore.Signal(int, float)
+    slider_limits = QtCore.Signal(int)
     slider_play = QtCore.Signal(int, bool)
     slider_mode = QtCore.Signal(int, str)
     slider_speed = QtCore.Signal(int, float)
@@ -173,6 +192,8 @@ class WebPanel(QtWidgets.QWidget):
     regression_residuals = QtCore.Signal(int)
     latex_invalid = QtCore.Signal(int, str, str)  # (id, latex, message)
 
+    edits_latex = True  # unfinished formulas stay in the field
+
     # -- extras used by the main window only ----------------------------------
 
     #: "undo" / "redo" typed inside a field: the application history.
@@ -184,10 +205,13 @@ class WebPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self._ready = False
         self._pending: list[str] = []
-        self._items: list[Item] | None = None
         self._order: list[int] = []
+        self._tables: set[int] = set()
         self._rev: dict[int, int] = {}
-        self._from_js: dict[int, str] = {}  # last text received per row
+        #: Per row, the document state ``(text, latex)`` its field shows.
+        self._synced: dict[int, tuple[str, str | None]] = {}
+        #: Per row, the content of the field and whether it is plain text.
+        self._content: dict[int, str] = {}
         self._plain: dict[int, bool] = {}
         self._info: dict[int, tuple[str, bool]] = {}
         self._invalid: dict[int, tuple[str, str]] = {}
@@ -200,46 +224,59 @@ class WebPanel(QtWidgets.QWidget):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
 
+        # Children are deleted in creation order and the page belongs to
+        # the view: this way it goes before its profile, as Qt requires.
+        self._view = QtWebEngineWidgets.QWebEngineView(self)
         # An off-the-record profile: nothing is ever written to disk.
-        from PySide6 import QtWebEngineCore, QtWebEngineWidgets
-
-        self._profile = QtWebEngineCore.QWebEngineProfile(self)
+        profile_type = QtWebEngineCore.QWebEngineProfile
+        self._profile = profile_type(self)
         self._profile.setPersistentCookiesPolicy(
-            QtWebEngineCore.QWebEngineProfile.PersistentCookiesPolicy.NoPersistentCookies
+            profile_type.PersistentCookiesPolicy.NoPersistentCookies
         )
-        self._profile.setHttpCacheType(
-            QtWebEngineCore.QWebEngineProfile.HttpCacheType.MemoryHttpCache
-        )
+        self._profile.setHttpCacheType(profile_type.HttpCacheType.MemoryHttpCache)
         # Keep the handler and the interceptor alive: the profile does
-        # not take ownership of them.
+        # not take ownership of them.  Downloads need nothing: Qt cancels
+        # the ones nobody accepts.
         self._scheme_handler = web_scheme.make_scheme_handler()
         self._network_blocker = web_scheme.make_network_blocker()
-        self._profile.setUrlSchemeHandler(self._scheme_handler)
+        self._profile.installUrlSchemeHandler(
+            web_scheme.SCHEME.encode("ascii"), self._scheme_handler
+        )
         self._profile.setUrlRequestInterceptor(self._network_blocker)
-        self._profile.downloadRequested.connect(lambda _request: None)
 
-        self._page = QtWebEngineCore.QWebEnginePage(self._profile, self)
+        self._page = _Page(self._profile, self._view)
         self._page.renderProcessTerminated.connect(self._on_process_terminated)
-        self._view = QtWebEngineWidgets.QWebEngineView(self)
+        self._page.loadFinished.connect(self._on_load_finished)
         self._view.setPage(self._page)
-        # No browser context menu, no navigation bar behaviour.
+        # No browser context menu.
         self._view.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.NoContextMenu)
         layout.addWidget(self._view)
 
-        from PySide6 import QtWebChannel
-
+        self._bridge = _Bridge(self)
         self._channel = QtWebChannel.QWebChannel(self)
-        self._channel.registerObject("bridge", _Bridge(self))
+        self._channel.registerObject("bridge", self._bridge)
         self._page.setWebChannel(self._channel)
 
         self._ready_timer = QtCore.QTimer(self)
         self._ready_timer.setSingleShot(True)
         self._ready_timer.setInterval(READY_TIMEOUT_MS)
-        self._ready_timer.timeout.connect(
-            lambda: self.web_failed.emit(strings.WEB_FAILED_TEXT)
-        )
+        self._ready_timer.timeout.connect(self._fail)
         self._ready_timer.start()
-        self._view.load(f"{web_scheme.SCHEME}://app/index.html")
+        app = QtCore.QCoreApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._dispose)
+        self._page.load(
+            QtCore.QUrl(f"{web_scheme.SCHEME}://{web_scheme.HOST}/index.html")
+        )
+
+    def _fail(self) -> None:
+        self._ready_timer.stop()
+        self.web_failed.emit(strings.WEB_FAILED_TEXT)
+
+    def _dispose(self) -> None:
+        """Application closing: the page must go before its profile."""
+        self._ready = False
+        self._page.deleteLater()
 
     # -- Python → JS -----------------------------------------------------------
 
@@ -256,7 +293,15 @@ class WebPanel(QtWidgets.QWidget):
             return
         self._ready = True
         self._ready_timer.stop()
-        self._send("config", {"shortcuts": inline_shortcuts(), "theme": self._theme})
+        self._send("config", {
+            "shortcuts": inline_shortcuts(),
+            "theme": self._theme,
+            "labels": {
+                "show": strings.ROW_PILL_SHOW,
+                "hide": strings.ROW_PILL_HIDE,
+                "remove": strings.ROW_DELETE,
+            },
+        })
         for script in self._pending:
             self._page.runJavaScript(script)
         self._pending.clear()
@@ -264,7 +309,11 @@ class WebPanel(QtWidgets.QWidget):
     def _on_process_terminated(self, status: object, _code: int) -> None:
         if getattr(status, "name", "") == "NormalTerminationStatus":
             return  # the page is being destroyed: not a failure
-        self.web_failed.emit(strings.WEB_FAILED_TEXT)
+        self._fail()
+
+    def _on_load_finished(self, ok: bool) -> None:
+        if not ok and not self._ready:
+            self._fail()
 
     def theme(self, name: str) -> None:
         """Light / dark theme (from ``ui/theme.py`` colors)."""
@@ -275,24 +324,22 @@ class WebPanel(QtWidgets.QWidget):
     # -- PanelApi: structure -----------------------------------------------------
 
     def sync_rows(self, items: list[Item]) -> None:
-        self._items = list(items)
         self._order = [item.id for item in items]
+        self._tables = {item.id for item in items if isinstance(item, TableItem)}
         alive = set(self._order)
         for gone in [i for i in self._rev if i not in alive]:
-            self._rev.pop(gone, None)
-            self._from_js.pop(gone, None)
-            self._plain.pop(gone, None)
-            self._info.pop(gone, None)
-            self._invalid.pop(gone, None)
-            timer = self._invalid_timers.pop(gone, None)
-            if timer is not None:
-                timer.stop()
-        if self._last_focus not in (None, *self._order):
+            self._cancel_invalid(gone)
+            for store in (self._rev, self._synced, self._content,
+                          self._plain, self._info):
+                store.pop(gone, None)
+        if self._last_focus not in alive:
             self._last_focus = None
+        if self._focused_id not in alive:
             self._focused_id = None
         self._send("load", [self._item_payload(item) for item in items])
 
     def focus_row(self, id: int) -> None:
+        self._view.setFocus(QtCore.Qt.FocusReason.OtherFocusReason)
         self._send("focus", id)
 
     def last_focus(self) -> int | None:
@@ -303,49 +350,47 @@ class WebPanel(QtWidgets.QWidget):
 
     # -- payload building ----------------------------------------------------------
 
-    def _content_for(self, item: Item) -> tuple[str, bool]:
-        """``(content, plain)`` of a row: the LaTeX of the field, or the
-        raw text when it is not LaTeX (plain input).
-
-        When the last text received from the field still produces the
-        document text, that very text is kept: rewriting the field with
-        a normalized LaTeX would move the cursor while typing.
-        """
-        assert isinstance(item, TableItem) is False
-        last = self._from_js.get(item.id)
-        if last is not None:
-            try:
-                if to_text(parse_latex(last)) == item.text:
-                    return last, False
-            except MathError:
-                pass
-        if item.latex is not None:
-            return item.latex, False
-        if item.text == "":
-            return "", False
+    @staticmethod
+    def _content_for(text: str, latex: str | None) -> tuple[str, bool]:
+        """``(content, plain)`` of a document row: LaTeX for the MathLive
+        field, or the raw text when it does not parse (plain input)."""
+        if latex is not None:
+            return latex, False
         try:
-            node = parse_latex(item.text)
+            return to_latex(parse(text)), False
         except MathError:
-            return item.text, True
-        return to_latex(node), False
+            return text, True
+
+    def _rewrite(self, id: int, text: str, latex: str | None) -> None:
+        """The document row changed from outside the field: new content
+        and a newer revision, so the page accepts it."""
+        self._cancel_invalid(id)
+        self._synced[id] = (text, latex)
+        self._set_content(id, *self._content_for(text, latex))
+
+    def _set_content(self, id: int, content: str, plain: bool) -> None:
+        self._content[id] = content
+        self._plain[id] = plain
+        self._rev[id] = self._rev.get(id, 0) + 1
+
+    def _content_fields(self, id: int) -> dict[str, object]:
+        return {
+            "rev": self._rev[id],
+            "content": self._content[id],
+            "plain": self._plain[id],
+        }
 
     def _item_payload(self, item: Item) -> dict[str, object]:
         if isinstance(item, TableItem):
             return {"id": item.id, "kind": "table", "label": strings.WEB_TABLE_ROW}
-        content, plain = self._content_for(item)
-        self._plain[item.id] = plain
-        if content != self._from_js.get(item.id):
-            # The document changed from outside (undo, slider, file):
-            # a newer revision makes the page rewrite the field.
-            self._rev[item.id] = self._rev.get(item.id, 0) + 1
-            self._from_js[item.id] = content
+        assert isinstance(item, ExpressionItem)
+        if self._synced.get(item.id) != (item.text, item.latex):
+            self._rewrite(item.id, item.text, item.latex)
         info, is_error = self._info.get(item.id, ("", False))
         return {
             "id": item.id,
             "kind": "expr",
-            "rev": self._rev.get(item.id, 0),
-            "content": content,
-            "plain": plain,
+            **self._content_fields(item.id),
             "visible": item.style.visible,
             "color": item.style.color,
             "info": info,
@@ -355,11 +400,10 @@ class WebPanel(QtWidgets.QWidget):
     # -- PanelApi: per-row updates ---------------------------------------------------
 
     def set_text(self, id: int, text: str) -> None:
-        """The controller wrote the row from outside (undo, slider,
-        clear): re-derive the content and push it."""
-        self._from_js.pop(id, None)
-        if self._items is not None:
-            self._send("load", [self._item_payload(item) for item in self._items])
+        """The controller wrote the row from outside (slider, dragged
+        point, cleared row): push the new content."""
+        self._rewrite(id, text, None)
+        self._send("patch", id, self._content_fields(id))
 
     def set_info(self, id: int, text: str, is_error: bool,
                  missing: tuple[str, ...]) -> None:
@@ -411,17 +455,20 @@ class WebPanel(QtWidgets.QWidget):
     # -- JS → Python ------------------------------------------------------------------
 
     def _on_changed(self, id: int, rev: int, latex: str) -> None:
-        self._rev[id] = max(self._rev.get(id, 0), rev)
-        self._from_js[id] = latex
+        if rev < self._rev.get(id, 0):
+            return  # typed before a rewrite that the page is about to show
+        self._rev[id] = rev
+        self._content[id] = latex
         self._cancel_invalid(id)
         try:
-            node = parse_latex(latex)
+            text = to_text(parse_latex(latex))
         except MathError as error:
             # Unfinished formula: the previous curve stays for one second,
             # then the row goes into error (phase 13b).
             self._schedule_invalid(id, latex, error.message)
             return
-        self.text_changed.emit(id, to_text(node))
+        self._synced[id] = (text, None)
+        self.text_changed.emit(id, text)
 
     def _schedule_invalid(self, id: int, latex: str, message: str) -> None:
         self._invalid[id] = (latex, message)
@@ -434,9 +481,18 @@ class WebPanel(QtWidgets.QWidget):
         timer.start(INVALID_DELAY_MS)
 
     def _fire_invalid(self, id: int) -> None:
-        pending = self._invalid.pop(id, None)
+        pending = self._invalid.get(id)
+        self._cancel_invalid(id)
         if pending is not None:
-            self.latex_invalid.emit(id, pending[0], pending[1])
+            latex, message = pending
+            self._synced[id] = (self._synced.get(id, ("", None))[0], latex)
+            self.latex_invalid.emit(id, latex, message)
+
+    def flush(self) -> None:
+        """Hand over the unfinished formulas now, without the one-second
+        wait: before saving, undoing or leaving the row."""
+        for id in list(self._invalid):
+            self._fire_invalid(id)
 
     def _cancel_invalid(self, id: int) -> None:
         self._invalid.pop(id, None)
@@ -445,60 +501,60 @@ class WebPanel(QtWidgets.QWidget):
             timer.stop()
 
     def _on_changed_text(self, id: int, rev: int, text: str) -> None:
-        """A plain ``<input>`` row (its text is not LaTeX) was typed in."""
-        self._rev[id] = max(self._rev.get(id, 0), rev)
-        self._from_js[id] = text
+        """A plain ``<input>`` row (its text does not parse) was typed in."""
+        if rev < self._rev.get(id, 0):
+            return
+        self._rev[id] = rev
+        self._content[id] = text
+        self._synced[id] = (text, None)
         self.text_changed.emit(id, text)
+
+    def _on_blur_text(self, id: int) -> None:
+        """A plain ``<input>`` lost the focus: if its text parses now, the
+        row turns back into a MathLive field."""
         if not self._plain.get(id):
             return
-        try:
-            node = parse_latex(text)
-        except MathError:
-            return  # still not LaTeX: the input stays
-        # Valid again: the row turns back into a MathLive field.
-        latex = to_latex(node)
-        self._plain[id] = False
-        self._from_js[id] = latex
-        self._rev[id] += 1
-        self._send("patch", id, {"kind": "expr", "plain": False,
-                                 "content": latex, "rev": self._rev[id]})
+        content, plain = self._content_for(self._content.get(id, ""), None)
+        if plain:
+            return
+        self._set_content(id, content, False)
+        self._send("patch", id, self._content_fields(id))
 
     def _on_paste(self, id: int, text: str) -> None:
-        """Plain text pasted into a field: the text parser decides.
-
-        When ``parse`` reads it, the field receives the normalized LaTeX
-        and the document the canonical text.  When it does not, the text
-        is handed back to MathLive, which inserts it as it is."""
+        """Plain text pasted into a field: when the text parser reads it,
+        the page inserts its LaTeX at the cursor; when it does not, MathLive
+        inserts the text as it is.  The field then reports the change."""
         try:
-            node = parse(text)
+            fields = {"insert": to_latex(parse(text)), "format": "latex"}
         except MathError:
-            self._send("patch", id, {"insert_raw": text})
-            return
-        canonical = to_text(node)
-        latex = to_latex(node)
-        self._from_js[id] = latex
-        self._rev[id] = self._rev.get(id, 0) + 1
-        self._send("patch", id, {"kind": "expr", "plain": False,
-                                 "content": latex, "rev": self._rev[id]})
-        self.text_changed.emit(id, canonical)
+            fields = {"insert": text, "format": "auto"}
+        self._send("patch", id, fields)
 
     def _on_enter(self, id: int) -> None:
+        self.flush()
         self.line_enter.emit(id)
 
     def _on_backspace_empty(self, id: int) -> None:
         self.line_backspace_empty.emit(id)
 
     def _on_remove(self, id: int) -> None:
-        self._cancel_invalid(id)
+        self.flush()
         self.line_delete.emit(id)
+
+    def _on_command(self, name: str) -> None:
+        self.flush()
+        self.command.emit(name)
 
     def _on_move(self, id: int, direction: str) -> None:
         if id not in self._order:
             return
         delta = -1 if direction == "up" else 1
         index = self._order.index(id) + delta
-        if 0 <= index < len(self._order):
-            self.focus_row(self._order[index])
+        while 0 <= index < len(self._order):
+            if self._order[index] not in self._tables:  # tables are locked
+                self.focus_row(self._order[index])
+                return
+            index += delta
 
     def _on_focused(self, id: int) -> None:
         if id >= 0:
@@ -506,6 +562,7 @@ class WebPanel(QtWidgets.QWidget):
             self._focused_id = id
         else:
             self._focused_id = None
+            self.flush()
 
     def _on_toggle(self, id: int) -> None:
         self.visibility_toggled.emit(id)

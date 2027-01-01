@@ -49,17 +49,19 @@
 
 ### ui/panel_api.py, ui/web_panel.py, ui/web_scheme.py
 - `PanelApi` (Protocol): tutti i segnali e i metodi che `Controller` e
-  `Controller3D` usano del pannello; `slider_limits` ora porta
-  `(id, value)` (il valore della maniglia, mai letto dal widget).
+  `Controller3D` usano del pannello. `edits_latex`: se è falso il
+  controller scarta le formule incomplete e vale l'ultimo testo valido.
 - `WebPanel(parent)`: sostituisce `ExpressionPanel` (contratto
   `PanelApi`). Segnali extra: `command(str)` («undo»/«redo» digitati in
-  un campo) e `web_failed(str)`. Metodi: `theme(nome)`. Metodi di
+  un campo) e `web_failed(str)`. Metodi: `theme(nome)`, `flush()`
+  (consegna subito le formule incomplete: salvataggio, annulla). Metodi di
   slider, tabelle, intervalli, etichette, opzioni, regressioni, stile e
   trascinamento: esistono ma non fanno nulla (13c).
 - `web_scheme`: `register_scheme()` (prima della QApplication),
   `webengine_available()`, `make_scheme_handler()`,
   `make_network_blocker()`; blocca ogni schema tranne `pythagraph`,
-  `data`, `blob`. `qwebchannel.js` da `qrc:/qtwebchannel/…`.
+  `data`, `blob`. `qwebchannel.js` è servito dallo stesso schema, letto
+  dalla risorsa Qt.
 
 ### core/document.py, core/serialize.py, core/workspace.py
 - `ExpressionItem.latex: str | None`: LaTeX presente solo quando
@@ -70,12 +72,12 @@
   `set_line` lo cancella.
 
 ### ui/controller.py, ui/expression_panel.py
-- `Controller.switch_panel(panel)`: sposta i collegamenti del pannello
-  (lista `_panel_links`), risincronizza le righe, senza toccare
+- `Controller.switch_panel(panel)`: scollega il vecchio pannello, collega
+  il nuovo (`_connect_panel`) e gli rimanda ogni riga, senza toccare
   documento e cronologia.
 - `Controller._on_latex_invalid(id, latex, messaggio)`: `item.latex =
-  latex`; `_push_all` sceglie tra `set_line` e `set_line_error`
-  («Completa la formula», `strings.ROW_INCOMPLETE`).
+  latex`; `_push_all` sceglie tra `set_line` e `set_line_error`, con il
+  messaggio di `parse_latex`.
 - «Riga vuota» = `text == ""` e `latex is None` (`_is_blank`).
 - `ExpressionPanel`: `focused_id`, `open_style`, `format_slider`,
   `set_slider_playing`, `refresh_table`; tabelle seguite da
@@ -94,23 +96,22 @@
   `PanelApi` in `ui/panel_api.py`; i widget restano dentro i pannelli.
 - (13b) Le formule incomplete vivono in `ExpressionItem.latex` (salvata
   e annullata con il documento). Il pannello web emette
-  `latex_invalid` **dopo 1 secondo**, così la curva precedente resta;
-  il messaggio «Completa la formula» è un errore forzato del workspace.
-- (13b) Ponte: un solo oggetto QWebChannel (`bridge`); JS→Python con
-  slot tipizzati, Python→JS con `runJavaScript` e
-  `window.pygraphDispatch(JSON)`; ciò che precede `ready()` va in coda.
-- (13b) Revisioni per campo: `changed` porta `rev`; Python lo rimanda
-  nelle `patch` e le aumenta solo quando il contenuto differisce da
-  quello **ricevuto** dalla riga; JS ignora le `patch` più vecchie
-  dell'ultima modifica locale, così il cursore non salta.
-- (13b) Le scritture da Python usano `setValue(…, {silenceNotifications:
-  true})`; `inlineShortcuts` generati da `core/names.py` (funzioni,
-  costanti, greche, `for`, `with`, più sqrt/cbrt/sum/prod/int/abs,
-  `<=`, `>=`, `->`) con `\placeholder{}`, riletto senza placeholder.
-- (13b) Incollato: `parse` in Python; se fallisce il testo torna a
-  MathLive (`insert_raw`). Testo non valido da editor testuale: riga
-  come `<input>` (`changed_text`), che torna campo MathLive quando il
-  testo riscrive valido e perde il fuoco.
+  `latex_invalid` **dopo 1 secondo**, così la curva precedente resta.
+- (13b) Ponte: un solo oggetto QWebChannel (`bridge`). I suoi metodi
+  devono avere `@Slot`, o la pagina non li vede. Python→JS con
+  `runJavaScript`; ciò che precede `ready()` va in coda. Una `patch`
+  tocca solo i campi che contiene.
+- (13b) `_synced[id]` = `(text, latex)` del documento che il campo già
+  mostra: Python riscrive il campo solo se il documento ne differisce.
+  Ogni riscrittura alza `rev`; JS ignora quelle non più nuove dell'ultima
+  modifica locale, Python ignora le modifiche precedenti la riscrittura.
+- (13b) MathLive: script in fondo a `<body>` (i font usano
+  `document.body`); `menuItems` e `inlineShortcuts` solo **dopo** aver
+  inserito il campo nella pagina; l'evento delle modifiche è `input`
+  (`change` scatta solo con Invio o perdendo il fuoco).
+- (13b) Incollato: se `parse` lo legge, il suo LaTeX entra al cursore;
+  altrimenti lo inserisce MathLive. Testo non valido: riga `<input>`, che
+  torna MathLive se è valida quando perde il fuoco (`blur_text`).
 - (13b) Undo/redo dei campi: intercettati in JS in fase di cattura e
   inviati come `command`, mai la cronologia interna di MathLive.
 - (13b) Schema `pythagraph://` registrato prima della QApplication;

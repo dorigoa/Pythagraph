@@ -160,6 +160,7 @@ class Workspace:
         :meth:`set_line` clears the forced error."""
         if id not in self._texts:
             self._order.append(id)
+            self._texts[id] = ""
         self._forced_errors[id] = error
 
     def remove_line(self, id: int) -> None:

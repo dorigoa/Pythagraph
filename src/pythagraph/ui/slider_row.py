@@ -22,9 +22,8 @@ class SliderRow(QtWidgets.QWidget):
     """Controls of one slider; the value itself lives in the line text."""
 
     value_dragged = QtCore.Signal(float)
-    #: The limits were edited; carries the value left on the handle, so
-    #: the controller never reads it back from the widget (phase 13b).
-    limits_edited = QtCore.Signal(float)
+    #: The limits were edited: they are already in the ``SliderSpec``.
+    limits_edited = QtCore.Signal()
     play_toggled = QtCore.Signal(bool)
     mode_changed = QtCore.Signal(str)
     speed_changed = QtCore.Signal(float)
@@ -192,7 +191,7 @@ class SliderRow(QtWidgets.QWidget):
         else:
             edit.setText(_fmt(self._spec.max if edit is self._max_edit else self._spec.min, self._decimals))
         self._decimals = suggest_decimals(self._travel(), self._spec.step)
-        self.limits_edited.emit(self._pos_to_value(self._slider.value()))
+        self.limits_edited.emit()
 
 
 def _fmt(value: float, decimals: int) -> str:

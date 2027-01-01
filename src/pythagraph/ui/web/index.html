@@ -1,21 +1,19 @@
 <!doctype html>
 <!-- Pythagraph visual editor (phase 13b): one MathLive page for the
-     whole panel.  Served from pythagraph://app/; the only scripts are
-     the vendored MathLive and the Qt WebChannel bridge. -->
+     whole panel, served from pythagraph://app/ (ui/web_scheme.py). -->
 <html lang="it" data-theme="light">
 <head>
   <meta charset="utf-8">
-  <!-- No CSP header on purpose: qwebchannel.js comes from the Qt
-       resource scheme and MathLive needs its own inline styles; the
+  <!-- No CSP on purpose: MathLive needs its own inline styles; the
        network is blocked by the Python interceptor instead. -->
   <link rel="stylesheet" href="panel.css">
-  <script src="vendor/mathlive/mathlive.min.js"></script>
-  <!-- The Qt resource scheme never goes through the network stack, so
-       the Python interceptor does not see it (phase 13b). -->
-  <script src="qrc:/qtwebchannel/qwebchannel.js"></script>
-  <script src="panel.js"></script>
 </head>
 <body>
   <div id="rows"></div>
+  <!-- At the end of the body, not in the head: setting fontsDirectory
+       starts the font loading, which uses document.body. -->
+  <script src="vendor/mathlive/mathlive.min.js"></script>
+  <script src="qwebchannel.js"></script>
+  <script src="panel.js"></script>
 </body>
 </html>

@@ -55,6 +55,7 @@ from ..core.document import (
     TableItem,
 )
 from ..core.errors import MathError
+from ..core.latex_in import parse_latex
 from ..core.printer import to_text
 from ..core.regression import strip_restrictions
 from ..core.tables import split_header
@@ -249,9 +250,24 @@ class Controller(QtCore.QObject):
     # -- wiring -----------------------------------------------------------------
 
     def _wire(self) -> None:
-        # Every panel connection lives in one list: switch_panel (phase
-        # 13b, Impostazioni → «Editor») moves them to the new panel.
-        p = self.panel
+        self._connect_panel(self.panel)
+        self.canvas.view_changed.connect(self._on_view_changed)
+        self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
+        self.canvas.handle_moved.connect(self._on_handle_moved)
+        self.canvas.handle_released.connect(self._on_handle_released)
+        self.canvas.press_fn = self._on_press
+        self.canvas.click_fn = self._on_click
+        self.canvas.trace_fn = self._on_trace_move
+        self.canvas.trace_end_fn = self._on_trace_end
+        # Phase 12b: a refused fill shader means resample, so the CPU
+        # mask takes over without waiting for the next edit.
+        self.canvas.region_fill_failed = self._on_region_fill_failed
+        # The 3D camera, like the 2D view, is not a history step: it is
+        # stored with the document when saving or switching mode.
+
+    def _connect_panel(self, p: PanelApi) -> None:
+        """Connect every signal of a panel.  The pairs are kept, so that
+        switch_panel (phase 13b) can disconnect them again."""
         self._panel_links: list[tuple[object, Callable]] = [
             (p.text_changed, self._on_text),
             (p.line_enter, self._on_enter),
@@ -263,7 +279,7 @@ class Controller(QtCore.QObject):
             (p.create_slider, self._on_create_slider),
             (p.order_changed, self._on_order_changed),
             (p.slider_value, self._on_slider_value),
-            (p.slider_limits, self._on_slider_limits),  # (id, value)
+            (p.slider_limits, self._on_slider_limits),
             (p.slider_play, self._on_slider_play),
             (p.slider_mode, self._on_slider_mode),
             (p.slider_speed, self._on_slider_speed),
@@ -281,38 +297,32 @@ class Controller(QtCore.QObject):
         ]
         for signal, slot in self._panel_links:
             signal.connect(slot)  # type: ignore[union-attr]
-        self.canvas.view_changed.connect(self._on_view_changed)
-        self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
-        self.canvas.handle_moved.connect(self._on_handle_moved)
-        self.canvas.handle_released.connect(self._on_handle_released)
-        self.canvas.press_fn = self._on_press
-        self.canvas.click_fn = self._on_click
-        self.canvas.trace_fn = self._on_trace_move
-        self.canvas.trace_end_fn = self._on_trace_end
-        # Phase 12b: a refused fill shader means resample, so the CPU
-        # mask takes over without waiting for the next edit.
-        self.canvas.region_fill_failed = self._on_region_fill_failed
-        # The 3D camera, like the 2D view, is not a history step: it is
-        # stored with the document when saving or switching mode.
 
     def switch_panel(self, panel: PanelApi) -> None:
         """Impostazioni → «Editor» (phase 13b): replace the panel widget.
 
-        The document and the history are untouched; the new panel is fed
-        the rows and the workspace is refreshed, so a row left with an
-        unfinished LaTeX formula shows its last valid text again."""
+        The document and the history are untouched.  The workspace did not
+        change, so ``_after_update`` alone would leave the new panel without
+        values, errors, sliders and options: every row is pushed again."""
         for signal, slot in self._panel_links:
             try:
                 signal.disconnect(slot)  # type: ignore[union-attr]
             except (RuntimeError, TypeError):
                 pass  # never connected: nothing to move
         self.panel = panel
-        for signal, slot in self._panel_links:
-            signal.connect(slot)  # type: ignore[union-attr]
+        self._connect_panel(panel)
         if self._c3d is not None:
             self._c3d.panel = panel
         panel.sync_rows(self.doc.items)
-        self._sync_timer.start(DEBOUNCE_MS)
+        self._sync_workspace()
+        for item in self.doc.items:
+            if isinstance(item, TableItem):
+                continue
+            self._refresh_row(item.id)
+            self._sync_options(item.id)
+            payload = self._geoms.get(item.id)
+            if isinstance(payload, RegressionResult):
+                self._apply_regression(item.id, payload)
 
     def start(self) -> None:
         """Push the initial document into the workspace and draw."""
@@ -683,6 +693,8 @@ class Controller(QtCore.QObject):
         item = self.doc.item(id)
         if item is None or not isinstance(item, ExpressionItem):
             return
+        if item.latex == latex:
+            return
         self._before(("text", id))
         item.latex = latex
         self._touch()
@@ -692,16 +704,19 @@ class Controller(QtCore.QObject):
         """Copy every document row (expressions and tables) into the
         workspace, without recomputing.  A row with an unfinished LaTeX
         formula (phase 13b) goes in as a forced error, keeping its last
-        valid text."""
+        valid text; the text panel cannot show it, so there the formula is
+        dropped and the last valid text counts."""
         for item in self.doc.items:
             if isinstance(item, TableItem):
                 self.ws.set_table(item.id, item)
             else:
                 self.ws.set_line(item.id, item.text)
-                if isinstance(item, ExpressionItem) and item.latex is not None:
-                    self.ws.set_line_error(
-                        item.id, MathError(strings.ROW_INCOMPLETE, 0, 0)
-                    )
+                if item.latex is None:
+                    continue
+                if self.panel.edits_latex:
+                    self.ws.set_line_error(item.id, _latex_error(item.latex))
+                else:
+                    item.latex = None
 
     def _on_table_changed(self, id: int) -> None:
         self._before(("table", id))
@@ -1074,12 +1089,13 @@ class Controller(QtCore.QObject):
         if changed:
             self.panel.set_slider(id, spec, value)
 
-    def _on_slider_limits(self, id: int, value: float) -> None:
-        """The limit fields were edited; ``value`` is the one the user left
-        on the handle (the panel sends it, the controller never reads the
-        widget)."""
+    def _on_slider_limits(self, id: int) -> None:
+        """The limits were edited: a value left outside is pulled in."""
         item = self.doc.item(id)
         if item is None or item.slider is None:
+            return
+        value = self._slider_value(id)
+        if value is None:
             return
         spec = item.slider
         if value < spec.min or value > spec.max:
@@ -2536,6 +2552,15 @@ def _header_is_expression(header: str) -> bool:
     """True when a table header defines a computed (read-only) column."""
     kind = split_header(header)[0]
     return kind is not None and kind[0] == "expr"
+
+
+def _latex_error(latex: str) -> MathError:
+    """Why an unfinished LaTeX formula (phase 13b) does not parse."""
+    try:
+        parse_latex(latex)
+    except MathError as error:
+        return error
+    return MathError(strings.ROW_INCOMPLETE, 0, 0)
 
 
 def _is_blank(item: object) -> bool:

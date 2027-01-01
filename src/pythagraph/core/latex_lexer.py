@@ -71,6 +71,7 @@ for _word in sorted(set(GREEK_LOWER.values())):
 _OP_COMMANDS: dict[str, str] = {
     "cdot": "*",
     "times": "*",
+    "ast": "*",
     "div": "/",
     "le": "<=",
     "leq": "<=",
@@ -82,6 +83,7 @@ _OP_COMMANDS: dict[str, str] = {
     "rightarrow": "->",
     "longrightarrow": "->",
     "sim": "~",
+    "colon": ":",
     "ldots": "...",
     "dots": "...",
     "cdots": "...",

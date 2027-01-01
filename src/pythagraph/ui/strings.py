@@ -88,6 +88,7 @@ WEB_FAILED_TEXT = (
     "L’editor visuale non ha risposto: si torna all’editor di testo.\n"
     "Nessun dato è andato perso."
 )
+WEB_CANNOT_START = "L’editor visuale non si avvia: resta l’editor di testo."
 MENU_EDITOR = "&Editor"
 EDITOR_TEXT = "&Testo"
 EDITOR_VISUAL = "&Visuale (in prova)"

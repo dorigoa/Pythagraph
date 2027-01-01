@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import json
 import os
+import traceback
 
 # PySide6 must be imported before rendercanvas.qt (imported via canvas2d).
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core import serialize
-from ..core.document import Document, ExpressionItem
+from ..core.document import Document
 from ..core.workspace import Workspace
 from . import export, strings, theme, web_scheme
 from .canvas2d import Canvas2D
@@ -63,7 +64,11 @@ class MainWindow(QtWidgets.QMainWindow):
         # Phase 13b: Impostazioni → «Editor»: the text panel is the
         # default; the visual one needs Qt WebEngine.
         self._editor = self._editor_mode()
-        self.panel = self._make_panel(self._editor)
+        panel = self._make_panel(self._editor)
+        if panel is None:  # the saved choice must never stop the start
+            self._editor = "text"
+            panel = ExpressionPanel(document=self.document)
+        self.panel = panel
         self._panels: dict[str, QtWidgets.QWidget] = {self._editor: self.panel}
 
         self._panel_container = QtWidgets.QWidget()
@@ -341,11 +346,17 @@ class MainWindow(QtWidgets.QMainWindow):
             return "text"
         return mode if mode in ("text", "visual") else "text"
 
-    def _make_panel(self, mode: str) -> QtWidgets.QWidget:
+    def _make_panel(self, mode: str) -> QtWidgets.QWidget | None:
+        """A new panel; ``None`` when the visual one cannot be created (the
+        reason goes to the terminal), so the text editor stays usable."""
         if mode == "visual":
-            from .web_panel import WebPanel
+            try:
+                from .web_panel import WebPanel
 
-            panel = WebPanel()
+                panel = WebPanel()
+            except Exception:  # noqa: BLE001 - optional component
+                traceback.print_exc()
+                return None
             panel.command.connect(self._on_web_command)
             panel.web_failed.connect(self._on_web_failed)
             panel.theme("dark" if self._dark else "light")
@@ -358,20 +369,23 @@ class MainWindow(QtWidgets.QMainWindow):
             return
         if mode == "visual" and not web_scheme.webengine_available():
             return
+        new = self._panels.get(mode) or self._make_panel(mode)
+        if new is None:
+            for key, action in self._editor_actions.items():
+                action.setChecked(key == self._editor)
+            QtWidgets.QMessageBox.warning(
+                self, strings.WEB_FAILED_TITLE, strings.WEB_CANNOT_START
+            )
+            return
+        self._flush_editor()
+        self._panels[mode] = new
         self._editor = mode
         if persist:
             self._settings.setValue("ui/editor", mode)
         for key, action in self._editor_actions.items():
             action.setChecked(key == mode)
-        new = self._panels.get(mode)
-        if new is None:
-            new = self._make_panel(mode)
-            self._panels[mode] = new
-        if mode == "text":
-            # Unfinished LaTeX zeroed: the last valid text shows again.
-            for item in self.document.items:
-                if isinstance(item, ExpressionItem) and item.latex is not None:
-                    item.latex = None
+        # Going back to the text, the controller drops the unfinished
+        # LaTeX formulas: the last valid text shows again.
         old = self.panel
         self.panel = new
         self._panel_layout.replaceWidget(old, new)
@@ -388,11 +402,24 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_web_failed(self, text: str) -> None:
         """The page never answered or the web process died: back to the
-        text panel, no data lost, the setting stays as it was."""
-        if self._editor != "visual":
-            return  # a panel the user already left: nothing to report
-        QtWidgets.QMessageBox.warning(self, strings.WEB_FAILED_TITLE, text)
-        self._set_editor("text", persist=False)
+        text panel, no data lost, the setting stays as it was.  The dead
+        panel is thrown away, so choosing «Visuale» again makes a new one."""
+        dead = self._panels.get("visual")
+        if dead is None:
+            return
+        in_use = self._editor == "visual"
+        if in_use:
+            self._set_editor("text", persist=False)
+        del self._panels["visual"]
+        dead.deleteLater()
+        if in_use:
+            QtWidgets.QMessageBox.warning(self, strings.WEB_FAILED_TITLE, text)
+
+    def _flush_editor(self) -> None:
+        """Let the visual panel hand over formulas typed in the last second."""
+        flush = getattr(self.panel, "flush", None)
+        if flush is not None:
+            flush()
 
     # -- formula / LaTeX conversion (phase 13a) ---------------------------------
 
@@ -440,6 +467,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setWindowTitle(template.format(name=name))
 
     def _confirm_discard(self) -> bool:
+        self._flush_editor()  # a formula typed just now counts too
         if not self._dirty:
             return True
         answer = QtWidgets.QMessageBox.question(
@@ -508,6 +536,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._write_to(path)
 
     def _write_to(self, path: str) -> None:
+        self._flush_editor()
         self.controller.capture_view()
         try:
             serialize.save(self.document, path)
@@ -577,6 +606,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def _autosave(self) -> None:
         if not self._dirty:
             return
+        self._flush_editor()
         self.controller.capture_view()
         try:
             text = serialize.dump_text(self.document, self._path)

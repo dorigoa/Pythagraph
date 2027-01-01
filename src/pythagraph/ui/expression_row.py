@@ -195,7 +195,7 @@ class ExpressionRow(QtWidgets.QWidget):
     create_slider_clicked = QtCore.Signal(object)  # name or None for all
     drop_requested = QtCore.Signal(int, int, bool)  # source, target, before
     slider_value = QtCore.Signal(float)
-    slider_limits = QtCore.Signal(float)  # value left on the handle
+    slider_limits = QtCore.Signal()
     slider_play = QtCore.Signal(bool)
     slider_mode = QtCore.Signal(str)
     slider_speed = QtCore.Signal(float)

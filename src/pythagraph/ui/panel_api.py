@@ -35,9 +35,9 @@ class PanelApi(Protocol):
     create_slider: QtCore.SignalInstance  # (id, name or None)
     order_changed: QtCore.SignalInstance  # (list[int])
     slider_value: QtCore.SignalInstance  # (id, float)
-    #: The slider limits were edited; carries the value the user left on
-    #: the handle, so the controller never reads it from the widget.
-    slider_limits: QtCore.SignalInstance  # (id, float)
+    #: The slider limits were edited; they are already in the row's
+    #: ``SliderSpec``, so the controller never reads the widget.
+    slider_limits: QtCore.SignalInstance  # (id)
     slider_play: QtCore.SignalInstance  # (id, bool)
     slider_mode: QtCore.SignalInstance  # (id, str)
     slider_speed: QtCore.SignalInstance  # (id, float)
@@ -52,6 +52,10 @@ class PanelApi(Protocol):
     #: An unfinished LaTeX formula (phase 13b): emitted only by the web
     #: panel, one second after the formula stopped parsing.
     latex_invalid: QtCore.SignalInstance  # (id, latex, message)
+
+    #: True when the panel can show ``ExpressionItem.latex``; with False
+    #: the controller drops unfinished formulas and keeps the valid text.
+    edits_latex: bool
 
     # -- structure -------------------------------------------------------------
 

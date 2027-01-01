@@ -11,8 +11,9 @@ served from a custom scheme, ``pythagraph://``:
 - :func:`make_network_blocker` aborts any request whose scheme is not
   one of the local ones, so the page can never reach the network.
 
-``qwebchannel.js`` is read from the Qt resource ``:/qtwebchannel/...``,
-which does not go through the network stack.
+``qwebchannel.js`` is not a file of ours: the handler reads it from the Qt
+resource ``:/qtwebchannel/qwebchannel.js`` and serves it under the same
+scheme, so the page never needs ``qrc:``.
 
 The WebEngine classes only exist when the optional module is installed,
 so the handler and interceptor subclasses are built lazily.
@@ -26,14 +27,19 @@ from typing import Any
 from PySide6 import QtCore
 
 SCHEME = "pythagraph"
+#: The one host of the scheme.
+HOST = "app"
 #: Every URL of the panel starts with ``pythagraph://app/``; the path is
 #: relative to this folder.
 WEB_ROOT = Path(__file__).resolve().parent / "web"
 
+_CHANNEL_JS = "/qwebchannel.js"
+_CHANNEL_RESOURCE = ":/qtwebchannel/qwebchannel.js"
+
 _MIME = {
-    ".html": "text/html; charset=utf-8",
-    ".js": "text/javascript; charset=utf-8",
-    ".css": "text/css; charset=utf-8",
+    ".html": "text/html",
+    ".js": "text/javascript",
+    ".css": "text/css",
     ".woff2": "font/woff2",
 }
 
@@ -53,12 +59,13 @@ def register_scheme() -> None:
     from PySide6.QtWebEngineCore import QWebEngineUrlScheme
 
     scheme = QWebEngineUrlScheme(SCHEME.encode("ascii"))
-    flags = (
+    # With a host in the syntax the page has a real origin: relative
+    # addresses resolve and the fonts (always requested with CORS) load.
+    scheme.setSyntax(QWebEngineUrlScheme.Syntax.Host)
+    scheme.setFlags(
         QWebEngineUrlScheme.Flag.SecureScheme
-        | QWebEngineUrlScheme.Flag.LocalScheme
-        | QWebEngineUrlScheme.Flag.LocalAccessAllowed
+        | QWebEngineUrlScheme.Flag.CorsEnabled
     )
-    scheme.setFlags(flags)
     QWebEngineUrlScheme.registerScheme(scheme)
     _registered = True
 
@@ -85,6 +92,27 @@ def _safe_path(url_path: str) -> Path | None:
     return resolved
 
 
+def _read(url: QtCore.QUrl) -> tuple[bytes, str] | None:
+    """``(data, MIME type)`` of a panel URL, ``None`` when not served."""
+    if url.host() != HOST:
+        return None
+    if url.path() == _CHANNEL_JS:
+        resource = QtCore.QFile(_CHANNEL_RESOURCE)
+        if not resource.open(QtCore.QIODevice.OpenModeFlag.ReadOnly):
+            return None
+        data = bytes(resource.readAll().data())
+        resource.close()
+        return data, _MIME[".js"]
+    path = _safe_path(url.path())
+    if path is None:
+        return None
+    try:
+        data = path.read_bytes()
+    except OSError:  # missing file, or a folder
+        return None
+    return data, _MIME.get(path.suffix.lower(), "application/octet-stream")
+
+
 def make_scheme_handler() -> Any:
     """A ``QWebEngineUrlSchemeHandler`` serving :data:`WEB_ROOT`."""
     from PySide6.QtWebEngineCore import (
@@ -94,16 +122,16 @@ def make_scheme_handler() -> Any:
 
     class _Handler(QWebEngineUrlSchemeHandler):
         def requestStarted(self, job: QWebEngineUrlRequestJob) -> None:
-            url_path = job.requestUrl().path()
-            path = _safe_path(url_path)
-            if path is None or not path.is_file():
+            found = _read(job.requestUrl())
+            if found is None:
                 job.fail(QWebEngineUrlRequestJob.Error.UrlNotFound)
                 return
-            data = path.read_bytes()
-            buffer = QtCore.QBuffer()
+            data, mime = found
+            # The answer is read after this method returns: the buffer
+            # belongs to the job, or Python would free it too early.
+            buffer = QtCore.QBuffer(job)
             buffer.setData(data)
             buffer.open(QtCore.QIODevice.OpenModeFlag.ReadOnly)
-            mime = _MIME.get(path.suffix.lower(), "application/octet-stream")
             job.reply(mime.encode("ascii"), buffer)
 
     return _Handler()
@@ -123,12 +151,7 @@ def make_network_blocker() -> Any:
 
     class _Blocker(QWebEngineUrlRequestInterceptor):
         def interceptRequest(self, info: Any) -> None:
-            scheme = (
-                bytes(info.requestUrl().scheme())
-                .decode("ascii", "replace")
-                .lower()
-            )
-            if scheme not in allowed:
+            if info.requestUrl().scheme().lower() not in allowed:
                 info.block(True)  # never reach the network
 
     return _Blocker()
