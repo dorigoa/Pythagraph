@@ -36,6 +36,12 @@ fn _slider(i: u32) -> f32 {
 
 // Arrotondamento con meta lontano dallo zero (WGSL arrotonda al pari).
 fn _round(v: f32) -> f32 {
-    return select(ceil(v - 0.5f), floor(v + 0.5f), v < 0.0f);
+    return select(floor(v + 0.5f), ceil(v - 0.5f), v < 0.0f);
+}
+
+// Potenza con base positiva. L'esponente in base 2 e limitato: il risultato
+// resta finito, e oltre 1e30 lo scarta _ok. Base zero: la gestisce chi chiama.
+fn _pow(base: f32, e: f32) -> f32 {
+    return exp2(clamp(e * log2(max(base, 1.0e-37f)), -120.0f, 120.0f));
 }
 """

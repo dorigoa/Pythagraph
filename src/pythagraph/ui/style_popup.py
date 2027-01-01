@@ -7,6 +7,8 @@ the colors in order.
 
 from __future__ import annotations
 
+import dataclasses
+
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.document import LineStyle
@@ -106,6 +108,16 @@ class StylePopup(QtWidgets.QWidget):
         self._dash.currentIndexChanged.connect(self._emit)
         grid.addWidget(self._dash, row, 1)
 
+    def show_at(self, pos: QtCore.QPoint) -> None:
+        """Open with the top left corner at ``pos``, kept inside the screen."""
+        self.adjustSize()
+        screen = QtGui.QGuiApplication.screenAt(pos) or self.screen()
+        area = screen.availableGeometry()
+        x = max(area.left(), min(pos.x(), area.right() - self.width()))
+        y = max(area.top(), min(pos.y(), area.bottom() - self.height()))
+        self.move(x, y)
+        self.show()
+
     def _pick_color(self, hexcolor: str) -> None:
         self._style.color = hexcolor
         for button, candidate in zip(self._swatches, PALETTE):
@@ -118,4 +130,5 @@ class StylePopup(QtWidgets.QWidget):
         dash = self._dash.currentData()
         if dash:
             self._style.dash = str(dash)
-        self.applied.emit(self._style)
+        # A copy: the document keeps it, and undo needs the old one intact.
+        self.applied.emit(dataclasses.replace(self._style))

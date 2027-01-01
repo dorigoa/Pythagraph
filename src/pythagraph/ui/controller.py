@@ -1917,21 +1917,28 @@ class Controller(QtCore.QObject):
 
         Accepted: ``y = f(x)``, ``z = f(x, y)``, implicit 2D and 3D, 2D
         inequalities.  ``None`` means the row always stays on the CPU.
+        The node is the one the drawing jobs use: the computed side for the
+        explicit rows (``x^2`` and ``f(x) = x^2`` too), the whole relation
+        with its restrictions for the others.
         """
-        node, restrictions = _unwrap_restrict(info.node)
-        kind = info.kind
-        if kind is LineKind.EXPLICIT_Y:
-            if isinstance(node, Equation) and isinstance(node.left, Name) and node.left.name == "y":
-                return (_rebuild_restrict(node.right, restrictions), ("x",), False)
-        elif kind is LineKind.SURFACE_Z:
-            if isinstance(node, Equation) and isinstance(node.left, Name) and node.left.name == "z":
-                return (_rebuild_restrict(node.right, restrictions), ("x", "y"), False)
-        elif kind is LineKind.IMPLICIT:
-            return (_rebuild_restrict(node, restrictions), ("x", "y"), False)
-        elif kind is LineKind.IMPLICIT_3D:
-            return (_rebuild_restrict(node, restrictions), ("x", "y", "z"), False)
-        elif kind is LineKind.INEQUALITY:
-            return (node, ("x", "y"), True)
+        kind = info.result.plot_as or info.kind
+        if kind in (LineKind.EXPLICIT_Y, LineKind.SURFACE_Z):
+            node = self.ws.value_node(info.id)
+            if node is None:
+                return None
+            node, restrictions = _unwrap_restrict(node)
+            if isinstance(node, Equation):
+                node = node.right
+            variables = ("x",) if kind is LineKind.EXPLICIT_Y else ("x", "y")
+            return (_rebuild_restrict(node, restrictions), variables, False)
+        if info.node is None:
+            return None
+        if kind is LineKind.IMPLICIT:
+            return (info.node, ("x", "y"), False)
+        if kind is LineKind.IMPLICIT_3D:
+            return (info.node, ("x", "y", "z"), False)
+        if kind is LineKind.INEQUALITY:
+            return (info.node, ("x", "y"), True)
         return None
 
     def _show_shader_text(self, win: QtWidgets.QWidget | None, source: str) -> None:

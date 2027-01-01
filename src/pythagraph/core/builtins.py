@@ -209,7 +209,11 @@ def _gcd_like(fn: Callable[..., np.ndarray]) -> BuiltinFn:
     return call
 
 
-def _minmax(fn: Callable[..., np.ndarray]) -> BuiltinFn:
+def _minmax(
+    fn: Callable[..., np.ndarray], pair: Callable[..., np.ndarray]
+) -> BuiltinFn:
+    """``fn`` reduces a list, ``pair`` compares two values."""
+
     def call(args: list[Value], ctx: BuiltinCtx) -> Value:
         _arity_in(args, 1, 2)
         if len(args) == 1:
@@ -222,7 +226,7 @@ def _minmax(fn: Callable[..., np.ndarray]) -> BuiltinFn:
 
         a, b = align(_arr(args[0]), _arr(args[1]))
         with np.errstate(all="ignore"):
-            return numeric(_out(fn(a, b)))
+            return numeric(_out(pair(a, b)))
 
     return call
 
@@ -248,8 +252,8 @@ def _ncr_npr(perm: bool) -> BuiltinFn:
 BUILTINS["mod"] = _mod
 BUILTINS["gcd"] = _gcd_like(np.gcd)
 BUILTINS["lcm"] = _gcd_like(np.lcm)
-BUILTINS["min"] = _minmax(np.nanmin)
-BUILTINS["max"] = _minmax(np.nanmax)
+BUILTINS["min"] = _minmax(np.nanmin, np.minimum)
+BUILTINS["max"] = _minmax(np.nanmax, np.maximum)
 BUILTINS["nCr"] = _ncr_npr(perm=False)
 BUILTINS["nPr"] = _ncr_npr(perm=True)
 

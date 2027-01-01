@@ -26,7 +26,7 @@
   cilindriche/sferiche, restrizioni `{...}` con taglio delle triangoli,
   piano di sezione trascinabile, export STL binario.
 - Fase 12a: traduttore AST→WGSL in `codegen/` (SSA valore+validità, slider
-  dall'uniform, costi costanti in float64), controllo di compilazione in
+  dall'uniform, costanti in float64), controllo di compilazione in
   `render/shader_check.py`, menu Aiuto → «Calcolo della riga…». Nessun
   disegno cambia: il codice generato non viene ancora usato per calcolare.
 
@@ -47,11 +47,11 @@
 
 ### codegen/runtime.py
 - `RUNTIME`: WGSL di supporto (`_ok`, `_fin`, `_slider`, `_round`) + la
-  dichiarazione dell'uniform `params`; precede sempre il testo generato.
+  dichiarazione dell'uniform `params`, e `_pow` (base positiva); precede sempre il testo generato.
 
 ### render/shader_check.py
-- `check_shader(device, source) -> str | None`: aggiunge un entry point
-  frammento minimo, crea modulo e pipeline, restituisce l'errore o `None`.
+- `check_shader(device, source) -> str | None`: aggiunge vertex e
+  fragment minimi, crea modulo e pipeline, restituisce l'errore o `None`.
   Solo dal thread dell'interfaccia.
 
 ### ui/expression_panel.py
@@ -88,14 +88,13 @@
   (`max`, `select`, `clamp`) e la coppia `vN`/`kN`; risultati oltre 1e30
   diventano non validi con valore 0.0 (`_fin`/`_ok`), così un inf non viene
   mai consumato da un confronto o da una moltiplicazione per zero.
-- I sottoalberi di soli numeri (e `pi`/`e`/`tau`) si calcolano in Python in
-  float64 (`_const`): nel testo non compaiono divisioni costanti per zero;
-  oltre 1e30 o `infinity` → `Unsupported`.
-- La memoizzazione SSA tiene conto dello scope (`gen`): stessi nodi in
-  contesti con binding diversi vengono rigenerati, mai riusati per errore.
-- Slider: l'uniform contiene tutti gli slider del workspace in ordine di
-  riga (indici globali stabili); `uniform_values` legge i valori dal
-  workspace, non dal testo.
+- I sottoalberi di soli numeri li calcola `core/evaluator.evaluate` in
+  float64 (`_constant`): stesse regole della CPU e nessuna divisione costante
+  per zero nel testo (`1/0` = non valido); oltre 1e30 → `Unsupported`.
+- La memoizzazione SSA usa un numero di scope (`_scoped`), ripristinato
+  all'uscita da funzioni, sommatorie e `with`.
+- Slider: l'uniform contiene solo quelli usati dalla riga, in ordine di primo
+  uso (`CompiledShader.uniforms`); `uniform_values` legge dal workspace.
 - Derivate solo simboliche (`ws.deriver()`); il ripiego numerico resta su
   CPU (`Unsupported`). Righe con errore: «Calcolata su CPU: » + messaggio.
 - Trasmissività in `rgba8unorm`; WBOIT con fallback; curve di sezione su
@@ -111,9 +110,9 @@
 
 - Mancano la 12b (disequazioni calcolate su GPU) e la 12c (griglie su GPU):
   il codice generato della 12a non viene ancora usato per calcolare.
-- Piccole deviazioni CPU/GPU agli estremi: `acot(0)` e `nthroot` con base 0
-  e ordine negativo escono non validi su GPU (su CPU sono definiti); i
-  risultati oltre 1e30 sono non validi su GPU ma definiti su CPU.
+- I risultati oltre 1e30 sono non validi su GPU ma definiti su CPU.
+- `f'(x)` con `f` definita dall'utente: il codice CPU non lega l'apice
+  all'argomento (da verificare a mano); nel traduttore è `Unsupported`.
 - `check_shader` usa il formato `bgra8unorm` per la pipeline di controllo,
   non il formato reale della superficie.
 - Nessun test automatico (regola del progetto): tutto da provare a mano.

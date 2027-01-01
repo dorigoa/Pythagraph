@@ -573,7 +573,9 @@ class ExpressionRow(QtWidgets.QWidget):
             self._popup.deleteLater()
         self._popup = StylePopup(self, style)
         self._popup.applied.connect(self.style_applied)
-        self._popup.popup(self._pill.mapToGlobal(QtCore.QPoint(0, self._pill.height())))
+        self._popup.show_at(
+            self._pill.mapToGlobal(QtCore.QPoint(0, self._pill.height()))
+        )
 
 
 def _drag_source_id(mime: QtCore.QMimeData) -> int | None:

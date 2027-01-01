@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any
 
@@ -45,11 +47,13 @@ from ..core.ast import (
     Restrict,
     Unary,
     With,
+    walk,
 )
 from ..core.builtins import _ANGLE_INPUT, _ANGLE_OUTPUT
 from ..core.errors import MathError
-from ..core.evaluator import SAMPLED_SET, _odd_fraction
-from ..core.names import FUNCTIONS
+from ..core.evaluator import SAMPLED_SET, Env, _odd_fraction, evaluate
+from ..core.names import CONSTANTS, FUNCTIONS
+from ..core.values import expect_number
 from ..core.workspace import Workspace
 from .runtime import RUNTIME
 
@@ -58,9 +62,6 @@ MAX_NODES = 20_000  # inlined expansion budget
 MAX_REDUCE_TERMS = 256  # unrolled terms of one sum/product
 MAX_REDUCE_TOTAL = 1_024  # unrolled terms across nested sums
 MAX_INT_EXP = 16  # constant integer exponents expanded by multiplication
-
-# Constants with a float64 value; "infinity" is not translatable.
-_CONST_VALUES = {"pi": math.pi, "e": math.e, "tau": math.tau}
 
 _LOG_BASE_RE = re.compile(r"^(?:ln|log)_([A-Za-z0-9]+)$")
 
@@ -114,58 +115,36 @@ class _Val:
     k: str
 
 
+_INVALID = _Val("0.0f", "false")
+
+
 def _lit(value: float) -> str:
-    """A WGSL float literal with exponent and suffix, e.g. ``1.5e0f``."""
-    return f"{value:e}f"
+    """A WGSL float literal with exponent and suffix, e.g. ``1.5e+00f``.
 
-
-def _const(node: Any) -> tuple[bool, float]:
-    """``(is_constant, value)`` for subtrees of pure numbers and pi/e/tau.
-
-    Constant arithmetic runs here in float64 so the WGSL text never holds a
-    constant division by zero; an invalid constant raises ``_Nope``.
+    Nine decimals keep every digit a ``float32`` can hold; values below
+    the smallest normal ``float32`` are written as zero.
     """
-    if isinstance(node, Num):
-        value = float(node.value)
-        if not math.isfinite(value) or abs(value) > 1e30:
-            raise _Nope("valore costante troppo grande (oltre 1e30)")
-        return True, value
-    if isinstance(node, Name):
-        if node.name in _CONST_VALUES:
-            return True, _CONST_VALUES[node.name]
-        if node.name == "infinity":
-            raise _Nope("infinity non si traduce in shader")
-        return False, 0.0
-    if isinstance(node, Unary) and node.op == "-":
-        ok, value = _const(node.operand)
-        return ok, -value
-    if isinstance(node, Binary) and node.op in ("+", "-", "*", "/", "^"):
-        ok_l, left = _const(node.left)
-        ok_r, right = _const(node.right)
-        if not (ok_l and ok_r):
-            return False, 0.0
-        value: float
-        try:
-            if node.op == "+":
-                value = left + right
-            elif node.op == "-":
-                value = left - right
-            elif node.op == "*":
-                value = left * right
-            elif node.op == "/":
-                if right == 0.0:
-                    raise _Nope("divisione per zero")
-                value = left / right
-            else:
-                value = left ** right  # type: ignore[operator]
-        except (OverflowError, ZeroDivisionError, ValueError, TypeError):
-            raise _Nope("il valore costante non e definito") from None
-        if isinstance(value, complex):
-            raise _Nope("potenza non definita con base negativa")
-        if not math.isfinite(value) or abs(value) > 1e30:
-            raise _Nope("valore costante troppo grande (oltre 1e30)")
-        return True, value
-    return False, 0.0
+    return f"{0.0 if abs(value) < 1e-37 else value:.9e}f"
+
+
+def _constant(node: Any) -> float | None:
+    """Value of a subtree of pure numbers, ``None`` when it is not one.
+
+    The CPU evaluator itself computes it in float64, so the WGSL text never
+    holds a constant division by zero and the rules are the same by
+    construction.  ``NaN`` means "not defined".
+    """
+    for n in walk(node):
+        if isinstance(n, Name):
+            known = n.name in CONSTANTS or n.name in _TRANSLATABLE
+            if not known and _arc_alias(n.name) is None:
+                return None
+        elif not isinstance(n, (Num, Unary, Binary, Call)):
+            return None
+    value = float(expect_number(evaluate(node, Env())).reshape(-1)[0])
+    if abs(value) > 1e30:  # infinity included, NaN not
+        raise _Nope("valore costante troppo grande (oltre 1e30)")
+    return value
 
 
 class _Gen:
@@ -175,16 +154,15 @@ class _Gen:
         self.ws = ws
         self.variables = frozenset(variables)
         self.sliders = _collect_sliders(ws)
-        if len(self.sliders) > MAX_SLIDERS:
-            raise _Nope(f"troppe slider (massimo {MAX_SLIDERS})")
-        self.slider_index = {name: i for i, name in enumerate(self.sliders)}
+        self.used: list[str] = []  # sliders read by this line, in order
         self.defs = ws.function_defs()
         self.derive = ws.deriver()
         self.angle = core_builtins.angle_scale()
         self.lines: list[str] = []
         self.count = 0
         self.memo: dict[tuple[Any, int], _Val] = {}
-        self.gen = 0  # bumped whenever the local scope changes
+        self.scope = 0  # identifies ``locals`` in the memo; 0 = no locals
+        self.scopes = 0  # last scope number handed out
         self.locals: dict[str, _Val] = {}
         self.stack: list[str] = []  # user functions being expanded
         self.reduce_terms = 0
@@ -202,12 +180,31 @@ class _Gen:
 
     def _checked(self, raw: str, *ks: str) -> _Val:
         """Value with the 1e30 rule: beyond it the result is invalid, 0.0."""
-        return self._emit(
-            f"_fin({raw})", " && ".join((*ks, f"_ok({raw})"))
-        )
+        name = f"r{self.count + 1}"
+        self.lines.append(f"    let {name} = {raw};")
+        return self._emit(f"_fin({name})", " && ".join((*ks, f"_ok({name})")))
+
+    @contextmanager
+    def _scoped(self, local: dict[str, _Val]) -> Iterator[None]:
+        """Evaluate with other local names, then restore the previous ones.
+
+        Every scope has its own number in the memo key: the same node may
+        mean something else inside a function, a sum term or a ``with``.
+        """
+        saved = (self.locals, self.scope)
+        self.locals = local
+        if local:
+            self.scopes += 1
+            self.scope = self.scopes
+        else:
+            self.scope = 0
+        try:
+            yield
+        finally:
+            self.locals, self.scope = saved
 
     def expr(self, node: Any) -> _Val:
-        key = (node, self.gen)
+        key = (node, self.scope)
         hit = self.memo.get(key)
         if hit is not None:
             return hit
@@ -216,9 +213,9 @@ class _Gen:
         return val
 
     def _expr(self, node: Any) -> _Val:
-        const, value = _const(node)
-        if const:
-            return _Val(_lit(value), "true")
+        value = _constant(node)
+        if value is not None:
+            return _INVALID if math.isnan(value) else _Val(_lit(value), "true")
         if isinstance(node, Name):
             return self._name(node)
         if isinstance(node, Unary):
@@ -230,6 +227,8 @@ class _Gen:
         if isinstance(node, (Call, CallOrMul)):
             return self._call(node)
         if isinstance(node, Prime):
+            if isinstance(node.expr, Name) and self.defs.get(node.expr.name, ((),))[0]:
+                raise _Nope("la derivata con l'apice di una funzione non si traduce")
             return self._derive(node.expr, "x", node.order)
         if isinstance(node, Derivative):
             var = node.variable.name if isinstance(node.variable, Name) else ""
@@ -256,7 +255,7 @@ class _Gen:
         if isinstance(node, Regression):
             raise _Nope("la regressione si calcola su CPU")
         if isinstance(node, (Action, ActionList, Empty)):
-            raise _Nope("questa riga non e un valore da calcolare")
+            raise _Nope("questa riga non è un valore da calcolare")
         raise _Nope("espressione non supportata")
 
     # -- leaves -------------------------------------------------------------
@@ -268,36 +267,41 @@ class _Gen:
             return local
         if name in self.variables:
             return self._emit(name, "true")
-        index = self.slider_index.get(name)
-        if index is not None:
-            return self._emit(f"_slider({index}u)", "true")
+        if name in self.sliders:
+            return self._emit(f"_slider({self._slider_slot(name)}u)", "true")
         if name in self.defs:
             params, body = self.defs[name]
             if params:
-                raise _Nope(f"«{name}» e una funzione: serve una chiamata")
-            return self._expand(name, (), body)
+                raise _Nope(f"«{name}» è una funzione: serve una chiamata")
+            # A variable never sees the parameters of the caller.
+            with self._scoped({}):
+                return self.expr(body)
         if name in ("x", "y", "z") or name in SAMPLED_SET:
-            raise _Nope(f"la variabile {name} non e disponibile in questa riga")
+            raise _Nope(f"la variabile {name} non è disponibile in questa riga")
         raise _Nope(f"nome sconosciuto: {name}")
 
-    def _expand(self, name: str, args: tuple[Any, ...], body: Any) -> _Val:
-        """Inline a user function or variable; recursion is refused."""
+    def _slider_slot(self, name: str) -> int:
+        """Position in the uniform buffer, assigned at the first use."""
+        if name not in self.used:
+            if len(self.used) >= MAX_SLIDERS:
+                raise _Nope(f"troppi slider (massimo {MAX_SLIDERS})")
+            self.used.append(name)
+        return self.used.index(name)
+
+    def _expand(self, name: str, args: tuple[Any, ...]) -> _Val:
+        """Inline a user function; recursion is refused."""
         if name in self.stack:
-            raise _Nope(f"la funzione {name} e ricorsiva: non si traduce")
+            raise _Nope(f"la funzione {name} è ricorsiva: non si traduce")
         params, body = self.defs[name]
         if len(args) != len(params):
             raise _Nope(f"la funzione {name} accetta {len(params)} argomenti")
         arg_vals = [self.expr(a) for a in args]
-        saved = dict(self.locals)
-        self.gen += 1
         self.stack.append(name)
         try:
-            for param, val in zip(params, arg_vals):
-                self.locals[param] = val
-            return self.expr(body)
+            with self._scoped({**self.locals, **dict(zip(params, arg_vals))}):
+                return self.expr(body)
         finally:
             self.stack.pop()
-            self.locals = saved
 
     # -- operators ----------------------------------------------------------
 
@@ -305,10 +309,9 @@ class _Gen:
         a = self.expr(node.operand)
         if node.op == "-":
             return self._checked(f"(-({a.v}))", a.k)
-        if node.op == "sqrt":
-            # Safe argument: sqrt of max(v, 0); negative input is invalid.
-            return self._emit(f"sqrt(max({a.v}, 0.0f))", f"{a.k} && ({a.v} >= 0.0f)")
-        raise _Nope("operatore non supportato")
+        # The other operator is the root sign: sqrt of max(v, 0), negative
+        # input is invalid.
+        return self._emit(f"sqrt(max({a.v}, 0.0f))", f"{a.k} && ({a.v} >= 0.0f)")
 
     def _binary(self, node: Binary) -> _Val:
         a = self.expr(node.left)
@@ -329,53 +332,49 @@ class _Gen:
 
     def _power(self, a: _Val, right: Any) -> _Val:
         """``a^right`` with the rules of ``core/values.power``."""
-        const, value = _const(right)
-        if const and float(value).is_integer():
+        value = _constant(right)
+        if value is not None and math.isnan(value):
+            return _INVALID
+        if value is not None and value.is_integer():
             n = int(value)
             if 0 <= n <= MAX_INT_EXP:
                 return self._int_power(a, n)
             if -MAX_INT_EXP <= n < 0:
-                # Zero with a negative exponent is not valid: the safe
-                # division turns it invalid instead of an infinity.
-                pos = self._int_power(a, -n)
-                return self._checked(
-                    f"(1.0f / select(({pos.v}), 1.0f, {pos.v} == 0.0f))",
-                    a.k,
-                )
-            raise _Nope("esponente intero troppo grande")
-        frac = _odd_fraction(right)
-        if frac is not None:
-            return self._fraction_power(a, frac)
+                return self._recip(self._int_power(a, -n))
+            return self._signed_power(a, value, n % 2 != 0)
+        frac = _odd_fraction(right) if value is not None else None
+        if value is not None and frac is not None:
+            return self._signed_power(a, value, frac[0] % 2 != 0)
         b = self.expr(right)
-        # Generic pow: negative base only with an integer exponent.  The
-        # sign factor keeps every intermediate finite (abs base, +-1 sign).
+        # Generic power: negative base only with an integer exponent, whose
+        # parity gives the sign.  0^0 = 1, 0^negative is invalid.
         odd = f"(({b.v} - 2.0f * floor({b.v} * 0.5f)) != 0.0f)"
-        sgn = f"select(1.0f, select(-1.0f, 1.0f, {odd}), {a.v} < 0.0f)"
-        raw = f"(pow(abs({a.v}), {b.v}) * {sgn})"
-        integer = f"({b.v} == floor({b.v}))"
-        return self._checked(raw, a.k, b.k, f"(({a.v} >= 0.0f) || {integer})")
+        sign = f"select(1.0f, -1.0f, {a.v} < 0.0f && {odd})"
+        zero = f"select(0.0f, 1.0f, {b.v} == 0.0f)"
+        return self._checked(
+            f"select(_pow(abs({a.v}), {b.v}) * {sign}, {zero}, {a.v} == 0.0f)",
+            a.k,
+            b.k,
+            f"({a.v} >= 0.0f || {b.v} == floor({b.v}))",
+            f"({a.v} != 0.0f || {b.v} >= 0.0f)",
+        )
 
     def _int_power(self, a: _Val, n: int) -> _Val:
         """Constant integer exponent up to 16: repeated multiplications."""
         if n == 0:
-            return _Val("1.0f", "true")  # 0^0 = 1
+            return _Val("1.0f", "true")  # also for 0^0, like np.power
         result = a
         for _ in range(n - 1):
             result = self._checked(f"({result.v} * {a.v})", result.k, a.k)
         return result
 
-    def _fraction_power(self, a: _Val, frac: tuple[int, int]) -> _Val:
-        """Constant fraction with odd denominator: sign of the base."""
-        p, q = frac
-        exponent = p / q
-        base = f"abs({a.v})"
-        if exponent < 0.0:
-            # Keep the pow base away from zero: 0^negative would be inf.
-            base = f"select(abs({a.v}), 1.0f, {a.v} == 0.0f)"
-        magnitude = f"pow({base}, {_lit(exponent)})"
-        sign = f"sign({a.v})" if p % 2 != 0 else "1.0f"
-        raw = f"({magnitude} * {sign})"
-        ks = [a.k, f"_ok({raw})"]
+    def _signed_power(self, a: _Val, exponent: float, odd: bool) -> _Val:
+        """Constant exponent defined for a negative base too: a large
+        integer or a fraction with odd denominator.  ``odd`` numerators
+        keep the sign of the base."""
+        sign = f"sign({a.v})" if odd else "1.0f"
+        raw = f"select(_pow(abs({a.v}), {_lit(exponent)}) * {sign}, 0.0f, {a.v} == 0.0f)"
+        ks = [a.k]
         if exponent < 0.0:
             ks.append(f"({a.v} != 0.0f)")
         return self._checked(raw, *ks)
@@ -405,12 +404,13 @@ class _Gen:
                 return self._builtin(name, args)
             if name in FUNCTIONS:
                 raise _Nope(f"«{name}» non si traduce in shader")
-            if name in _CONST_VALUES or name == "infinity":
-                raise _Nope(f"«{name}» non e una funzione")
-            if name in self.defs:
-                return self._expand(name, tuple(args), self.defs[name][1])
-            raise _Nope(f"nome sconosciuto: {name}")
-        if isinstance(node, CallOrMul):
+            if name in CONSTANTS:
+                raise _Nope(f"«{name}» non è una funzione")
+            if name not in self.locals and self.defs.get(name, ((),))[0]:
+                return self._expand(name, tuple(args))
+        if isinstance(func, Prime):
+            raise _Nope("la derivata con l'apice di una funzione non si traduce")
+        if isinstance(node, CallOrMul) and args:
             # Not a function name: an explicit product, like _call_or_mul.
             acc = self.expr(func)
             for arg in args:
@@ -420,18 +420,22 @@ class _Gen:
         raise _Nope("chiamata non supportata")
 
     def _log_base_call(self, name: str, args: tuple[Any, ...]) -> _Val:
+        """``log_b(x)``: ``b`` is a number or the name of a variable."""
         if len(args) != 1:
             raise _Nope(f"{name} richiede 1 argomento")
+        match = _LOG_BASE_RE.match(name)
+        raw_base = match.group(1) if match is not None else ""
         try:
-            base = float(_LOG_BASE_RE.match(name).group(1))  # type: ignore[union-attr]
+            base = self.expr(Num(float(raw_base)))
         except ValueError:
-            raise _Nope("la base del log deve essere un numero") from None
-        if base <= 0.0 or base == 1.0:
-            raise _Nope("base del log non valida")
+            base = self.expr(Name(raw_base))
         a = self.expr(args[0])
-        factor = _lit(1.0 / math.log(base))
-        raw = f"(log(select({a.v}, 1.0f, {a.v} <= 0.0f)) * {factor})"
-        return self._checked(raw, a.k, f"({a.v} > 0.0f)")
+        bad = f"({base.v} <= 0.0f || {base.v} == 1.0f)"
+        raw = (
+            f"(log(select({a.v}, 1.0f, {a.v} <= 0.0f))"
+            f" / log(select({base.v}, 2.0f, {bad})))"
+        )
+        return self._checked(raw, a.k, base.k, f"({a.v} > 0.0f)", f"!{bad}")
 
     def _recip(self, a: _Val) -> _Val:
         raw = f"(1.0f / select({a.v}, 1.0f, {a.v} == 0.0f))"
@@ -474,25 +478,22 @@ class _Gen:
             raw = f"({c.v} / select({s.v}, 1.0f, {s.v} == 0.0f))"
             return self._checked(raw, c.k, s.k, f"({s.v} != 0.0f)")
         if canonical in ("sinh", "cosh", "tanh", "sech", "csch", "coth"):
+            # Reciprocals use a tighter clamp: past 60 they are 0 anyway,
+            # and sinh/cosh stay below the 1e30 limit.
             if canonical == "tanh":
                 return self._checked(f"tanh(clamp({v}, -20.0f, 20.0f))", a.k)
-            if canonical in ("sinh", "csch"):
-                sh = self._checked(
-                    f"sinh(clamp({v}, -80.0f, 80.0f))", a.k, f"({v} <= 80.0f)"
+            if canonical == "coth":
+                return self._recip(
+                    self._checked(f"tanh(clamp({v}, -20.0f, 20.0f))", a.k)
                 )
-                return self._recip(sh) if canonical == "csch" else sh
-            if canonical == "cosh":
-                return self._checked(
-                    f"cosh(clamp({v}, -80.0f, 80.0f))", a.k, f"({v} <= 80.0f)"
+            if canonical in ("sech", "csch"):
+                base = "cosh" if canonical == "sech" else "sinh"
+                return self._recip(
+                    self._checked(f"{base}(clamp({v}, -60.0f, 60.0f))", a.k)
                 )
-            if canonical == "sech":
-                return self._recip(self._checked(f"cosh({v})", a.k))
-            ch = self._checked(f"cosh({v})", a.k)
-            sh = self._checked(
-                f"sinh(clamp({v}, -80.0f, 80.0f))", a.k, f"({v} <= 80.0f)"
+            return self._checked(
+                f"{canonical}(clamp({v}, -80.0f, 80.0f))", a.k, f"(abs({v}) <= 80.0f)"
             )
-            raw = f"({ch.v} / select({sh.v}, 1.0f, {sh.v} == 0.0f))"
-            return self._checked(raw, ch.k, sh.k, f"({sh.v} != 0.0f)")
         if canonical == "exp":
             return self._checked(
                 f"exp(clamp({v}, -80.0f, 80.0f))", a.k, f"({v} <= 80.0f)"
@@ -504,7 +505,9 @@ class _Gen:
             return self._checked(raw, a.k, f"({v} > 0.0f)")
         if canonical == "sqrt":
             return self._emit(f"sqrt(max({v}, 0.0f))", f"{a.k} && ({v} >= 0.0f)")
-        if canonical in ("cbrt", "abs", "sign", "floor", "ceil"):
+        if canonical == "cbrt":  # not a WGSL function
+            return self._signed_power(a, 1.0 / 3.0, True)
+        if canonical in ("abs", "sign", "floor", "ceil"):
             return self._emit(f"{canonical}({v})", a.k)
         if canonical == "round":
             return self._emit(f"_round({v})", a.k)
@@ -527,15 +530,16 @@ class _Gen:
             elif name == "acsc":
                 out = f"asin(clamp(1.0f / {safe}, -1.0f, 1.0f))"
             elif name == "acot":
-                out = f"atan(1.0f / {safe})"
+                # atan(1/0) is a quarter turn on the CPU, not undefined.
+                out = f"select(atan(1.0f / {safe}), {_lit(math.pi / 2)}, {v} == 0.0f)"
             elif name == "asech":
                 out = f"acosh(max(1.0f / {safe}, 1.0f))"
             elif name == "acsch":
                 out = f"asinh(1.0f / {safe})"
             else:
-                out = f"atanh(clamp(1.0f / {safe}, -1.0f, 1.0f))"
+                out = f"atanh(clamp(1.0f / {safe}, -0.9999999f, 0.9999999f))"
             if name == "acot":
-                k = f"({v} != 0.0f)"
+                k = "true"
             elif name == "acsch":
                 k = f"({v} != 0.0f)"
             elif name == "asech":
@@ -549,7 +553,7 @@ class _Gen:
         elif name == "acosh":
             out, k = f"acosh(max({v}, 1.0f))", f"({v} >= 1.0f)"
         elif name == "atanh":
-            out, k = f"atanh(clamp({v}, -1.0f, 1.0f))", f"(abs({v}) < 1.0f)"
+            out, k = f"atanh(clamp({v}, -0.9999999f, 0.9999999f))", f"(abs({v}) < 1.0f)"
         else:
             raise _Nope(f"«{name}» non si traduce in shader")
         return self._checked(unscale(out), a.k, k)
@@ -572,34 +576,43 @@ class _Gen:
         n, x = a, b
         safe_n = f"select({n.v}, 1.0f, {n.v} == 0.0f)"
         odd = (
-            f"(({n.v} == floor({n.v})) && "
-            f"(({n.v} - 2.0f * floor({n.v} * 0.5f)) != 0.0f))"
+            f"({n.v} == floor({n.v}) && "
+            f"({n.v} - 2.0f * floor({n.v} * 0.5f)) != 0.0f)"
         )
-        base = f"select(abs({x.v}), 1.0f, abs({x.v}) == 0.0f)"
-        raw = f"(pow({base}, 1.0f / {safe_n}) * sign({x.v}))"
+        raw = (
+            f"select(_pow(abs({x.v}), 1.0f / {safe_n}) * sign({x.v}), 0.0f,"
+            f" {x.v} == 0.0f)"
+        )
         return self._checked(
-            raw, n.k, x.k, f"({n.v} != 0.0f)", f"({odd} || {x.v} >= 0.0f)"
+            raw,
+            n.k,
+            x.k,
+            f"({n.v} != 0.0f)",
+            f"({odd} || {x.v} >= 0.0f)",
+            f"({x.v} != 0.0f || {n.v} > 0.0f)",
         )
 
     # -- branches, sums, local bindings, derivatives --------------------------
 
     def _piecewise(self, node: Piecewise) -> _Val:
         """Nested selects; the first true branch wins, all are evaluated."""
-        rem = "true"
-        acc_v, acc_k = "0.0f", "false"  # nessun ramo vero: non valido
+        branches: list[tuple[str, _Val]] = []
         for cond, val in node.branches:
             if val is None:
                 continue
-            if cond is None:
-                sel = rem
-            else:
+            sel = "true"
+            if cond is not None:
                 c = self.expr(cond)
-                sel = f"({rem} && {c.k} && ({c.v} != 0.0f))"
-            b = self.expr(val)
-            acc_v = f"select({acc_v}, {b.v}, {sel})"
-            acc_k = f"select({acc_k}, {b.k}, {sel})"
-            rem = f"({rem} && !({sel}))"
-        return self._emit(acc_v, acc_k)
+                sel = f"({c.k} && {c.v} != 0.0f)"
+            branches.append((sel, self.expr(val)))
+        acc = _INVALID  # no true branch: not defined
+        # Last branch first, so that an earlier true one replaces it.  One
+        # line per branch: the text grows linearly.
+        for sel, b in reversed(branches):
+            acc = self._emit(
+                f"select({acc.v}, {b.v}, {sel})", f"select({acc.k}, {b.k}, {sel})"
+            )
+        return acc
 
     def _restrict(self, node: Restrict) -> _Val:
         a = self.expr(node.expr)
@@ -608,13 +621,12 @@ class _Gen:
 
     def _reduce(self, node: Reduce) -> _Val:
         """Sums and products with constant bounds, unrolled."""
-        ok_lo, lo = _const(node.low)
-        ok_hi, hi = _const(node.high)
-        if not (ok_lo and ok_hi):
+        lo, hi = _constant(node.low), _constant(node.high)
+        if lo is None or hi is None:
             raise _Nope("gli estremi della sommatoria devono essere numeri")
-        if not (float(lo).is_integer() and float(hi).is_integer()):
-            raise _Nope("gli estremi della sommatoria devono essere interi")
-        lo_i, hi_i = int(lo), int(hi)
+        if math.isnan(lo) or math.isnan(hi):
+            return _INVALID
+        lo_i, hi_i = round(lo), round(hi)  # like np.round on the CPU
         if lo_i > hi_i:  # estremi invertiti: elemento neutro
             return _Val(_lit(0.0 if node.op == "sum" else 1.0), "true")
         count = hi_i - lo_i + 1
@@ -627,38 +639,25 @@ class _Gen:
         self.reduce_terms += count
         is_sum = node.op == "sum"
         acc: _Val | None = None
-        saved = dict(self.locals)
-        try:
-            for step in range(count):
-                self.gen += 1  # il corpo cambia a ogni termine
-                self.locals[node.variable.name] = _Val(
-                    _lit(float(lo_i + step)), "true"
-                )
+        for step in range(count):
+            index = _Val(_lit(float(lo_i + step)), "true")
+            with self._scoped({**self.locals, node.variable.name: index}):
                 term = self.expr(node.body)
-                if acc is None:
-                    acc = term
-                elif is_sum:
-                    acc = self._checked(f"({acc.v} + {term.v})", acc.k, term.k)
-                else:
-                    acc = self._checked(f"({acc.v} * {term.v})", acc.k, term.k)
-        finally:
-            self.locals = saved
+            if acc is None:
+                acc = term
+            else:
+                op = "+" if is_sum else "*"
+                acc = self._checked(f"({acc.v} {op} {term.v})", acc.k, term.k)
         assert acc is not None
         return acc
 
     def _with(self, node: With) -> _Val:
-        saved = dict(self.locals)
-        self.gen += 1
-        try:
-            values = [
-                (name_node.name, self.expr(value_node))
-                for name_node, value_node in node.bindings
-            ]
-            for name, val in values:
-                self.locals[name] = val
+        values = {
+            name_node.name: self.expr(value_node)
+            for name_node, value_node in node.bindings
+        }
+        with self._scoped({**self.locals, **values}):
             return self.expr(node.expr)
-        finally:
-            self.locals = saved
 
     def _derive(self, expr_node: Any, var: str, order: int) -> _Val:
         """Symbolic derivative only; the numeric fallback stays on CPU."""
@@ -671,7 +670,7 @@ class _Gen:
 
 
 def _collect_sliders(ws: Workspace) -> list[str]:
-    """Slider names in line order: the uniform buffer layout."""
+    """Names of every slider of the document."""
     names: list[str] = []
     for line_id in ws.order():
         info = ws.info(line_id)
@@ -687,8 +686,8 @@ def compile_expr(
     node: Any, variables: tuple[str, ...], ws: Workspace
 ) -> CompiledShader | Unsupported:
     """``fn f(x, y, z) -> vec2f``: value and validity of ``node``."""
-    gen = _Gen(ws, tuple(variables))
     try:
+        gen = _Gen(ws, tuple(variables))
         val = gen.expr(node)
         body = "\n".join(gen.lines)
         func = (
@@ -700,9 +699,11 @@ def compile_expr(
         )
     except _Nope as nope:
         return Unsupported(nope.reason)
+    except MathError as error:  # from constants and derivatives
+        return Unsupported(error.message)
     return CompiledShader(
         source=RUNTIME + "\n" + func,
-        uniforms=tuple(gen.sliders),
+        uniforms=tuple(gen.used),
         node_count=gen.count,
     )
 
@@ -718,8 +719,8 @@ def compile_condition(
     ``ui/compute._atomic_comparisons``; a comparison with an invalid side
     is false, like in ``core/values.compare``.
     """
-    gen = _Gen(ws, tuple(variables))
     try:
+        gen = _Gen(ws, tuple(variables))
         conds: list[str] = []
         for left, right, op in atomics:
             a, b = gen.expr(left), gen.expr(right)
@@ -734,9 +735,11 @@ def compile_condition(
         )
     except _Nope as nope:
         return Unsupported(nope.reason)
+    except MathError as error:  # from constants and derivatives
+        return Unsupported(error.message)
     return CompiledShader(
         source=RUNTIME + "\n" + func,
-        uniforms=tuple(gen.sliders),
+        uniforms=tuple(gen.used),
         node_count=gen.count,
     )
 

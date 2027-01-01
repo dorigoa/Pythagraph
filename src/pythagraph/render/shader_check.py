@@ -10,6 +10,14 @@ from __future__ import annotations
 
 import wgpu
 
+# A render pipeline always needs a vertex stage, even if nothing is drawn.
+_VERTEX = """
+@vertex
+fn _vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4f {
+    return vec4f(f32(i), 0.0, 0.0, 1.0);
+}
+"""
+
 # The generated text has no entry point on purpose; the check adds one.
 _ENTRY_EXPR = """
 @fragment
@@ -41,10 +49,12 @@ def check_shader(device: wgpu.GPUDevice, source: str) -> str | None:
     else:
         return "il testo generato non contiene nessuna funzione da provare"
     try:
-        shader = device.create_shader_module(label="shader_check", code=source + entry)
+        shader = device.create_shader_module(label="shader_check", code=source + _VERTEX + entry)
         device.create_render_pipeline(
             label="shader_check",
             layout="auto",
+            vertex={"module": shader, "entry_point": "_vertex", "buffers": []},
+            primitive={"topology": "triangle-list"},
             fragment={
                 "module": shader,
                 "entry_point": "_check",
