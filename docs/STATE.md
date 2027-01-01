@@ -77,7 +77,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-12a; la 12b è su `fase-12b`.
+- `main` contiene le fasi 1-12b.
 - Bordi delle disequazioni: continui per `<=`/`>=`, tratteggiati 9/6 px per
   `<`/`>` (PLAN-6). I segmenti delle implicite escono in ordine di cella:
   `chain_segments` li rimette in ordine lungo la curva, altrimenti il
