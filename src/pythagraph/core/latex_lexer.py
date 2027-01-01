@@ -23,6 +23,14 @@ from .names import GREEK_LOWER
 CMD = "cmd"
 DIFF = "diff"
 ROW = "row"
+
+# Operators that plain text writes with one sign but LaTeX tells apart:
+# "\{" is a brace the user sees, "{" only groups; "\left|" always opens an
+# absolute value and "\right|" always closes it, a bare "|" can do both.
+LBRACE = "\\{"
+RBRACE = "\\}"
+ABS_OPEN = "\\lvert"
+ABS_CLOSE = "\\rvert"
 BEGIN = "begin"
 END = "end"
 
@@ -38,6 +46,7 @@ _NAME_COMMANDS: dict[str, str] = {
     "sinh": "sinh",
     "cosh": "cosh",
     "tanh": "tanh",
+    "coth": "coth",
     "arcsin": "arcsin",
     "arccos": "arccos",
     "arctan": "arctan",
@@ -50,6 +59,9 @@ _NAME_COMMANDS: dict[str, str] = {
     "tau": "tau",
     "infty": "infinity",
     "exponentialE": "e",
+    "varepsilon": "epsilon",
+    "vartheta": "theta",
+    "varphi": "phi",
 }
 for _word in sorted(set(GREEK_LOWER.values())):
     _NAME_COMMANDS[_word] = _word
@@ -73,12 +85,12 @@ _OP_COMMANDS: dict[str, str] = {
     "ldots": "...",
     "dots": "...",
     "cdots": "...",
-    "lbrace": "{",
-    "rbrace": "}",
+    "lbrace": LBRACE,
+    "rbrace": RBRACE,
     "lbrack": "[",
     "rbrack": "]",
-    "lvert": "|",
-    "rvert": "|",
+    "lvert": ABS_OPEN,
+    "rvert": ABS_CLOSE,
     "vert": "|",
 }
 
@@ -104,6 +116,10 @@ _FLEX_COMMANDS = frozenset(
         "Biggr",
     }
 )
+
+_FLEX_OPENING = frozenset({"left", "mleft", "bigl", "Bigl", "biggl", "Biggl"})
+_FLEX_CLOSING = frozenset({"right", "mright", "bigr", "Bigr", "biggr", "Biggr"})
+_PIPE_RE = re.compile(r"\||\\(?:lvert|rvert|vert)(?![A-Za-z])")
 
 # Structural commands, handed to the parser as-is.
 _STRUCTURAL = frozenset(
@@ -197,12 +213,12 @@ def _lex_command(text: str, pos: int, tokens: list[Token]) -> int:
     if not (ch.isascii() and ch.isalpha()):
         if ch in ",:;! ":
             return pos + 1  # a skipped space
-        if ch in "()[]{}":
-            tokens.append(Token(OP, ch, pos, pos + 1))
+        if ch in "{}":
+            tokens.append(Token(OP, LBRACE if ch == "{" else RBRACE, start, pos + 1))
             return pos + 1
         if ch == "\\":
-            tokens.append(Token(ROW, "\\\\", pos, pos + 2))
-            return pos + 2
+            tokens.append(Token(ROW, "\\\\", start, pos + 1))
+            return pos + 1
         raise MathError(f"comando sconosciuto: \\{ch}", start, pos + 1)
     match = re.match(r"[A-Za-z]+", text[pos:])
     assert match is not None
@@ -215,6 +231,11 @@ def _lex_command(text: str, pos: int, tokens: list[Token]) -> int:
             probe += 1
         if probe < size and text[probe] == ".":
             return probe + 1
+        pipe = _PIPE_RE.match(text, probe)
+        if pipe and (name in _FLEX_OPENING or name in _FLEX_CLOSING):
+            side = ABS_OPEN if name in _FLEX_OPENING else ABS_CLOSE
+            tokens.append(Token(OP, side, start, pipe.end()))
+            return pipe.end()
         return pos
     if name in _SPACE_COMMANDS:
         return pos
@@ -226,6 +247,9 @@ def _lex_command(text: str, pos: int, tokens: list[Token]) -> int:
     elif name == "differentialD":
         tokens.append(Token(DIFF, "d", start, pos))
     elif name == "prime":
+        tokens.append(Token(OP, "'", start, pos))
+    elif name == "doubleprime":
+        tokens.append(Token(OP, "'", start, pos))
         tokens.append(Token(OP, "'", start, pos))
     elif name in _BRACED_NAME_COMMANDS:
         pos = _lex_braced_name(text, pos, tokens, name, start)
@@ -248,11 +272,11 @@ def _lex_braced_name(text: str, pos: int, tokens: list[Token], cmd: str, start: 
     while probe < size and text[probe].isspace():
         probe += 1
     if probe >= size or text[probe] != "{":
-        raise MathError(f"atteso {{...}} dopo \\\\{cmd}", start, pos)
+        raise MathError(f"atteso {{...}} dopo \\{cmd}", start, pos)
     close = text.find("}", probe)
     if close < 0:
-        raise MathError(f"manca la graffa di chiusura di \\\\{cmd}", start, size)
-    content = text[probe + 1 : close]
+        raise MathError(f"manca la graffa di chiusura di \\{cmd}", start, size)
+    content = text[probe + 1 : close].strip()  # "\text{ for }"
     if cmd == "mathrm" and content == "d":
         tokens.append(Token(DIFF, "d", start, close + 1))
         return close + 1
@@ -261,12 +285,12 @@ def _lex_braced_name(text: str, pos: int, tokens: list[Token], cmd: str, start: 
     while index < len(content):
         ch = content[index]
         if not (ch.isascii() and ch.isalpha()):
-            raise MathError(f"atteso un nome dentro \\\\{cmd}", start, close + 1)
+            raise MathError(f"atteso un nome dentro \\{cmd}", start, close + 1)
         head = longest_name(content, index)
         pieces.append(head)
         index += len(head)
     if len(pieces) != 1:
-        raise MathError(f"atteso un solo nome dentro \\\\{cmd}", start, pos)
+        raise MathError(f"atteso un solo nome dentro \\{cmd}", start, pos)
     tokens.append(Token(NAME, pieces[0], start, close + 1))
     return _absorb_subscript(text, close + 1, tokens)
 
@@ -278,10 +302,10 @@ def _lex_environment(text: str, pos: int, tokens: list[Token], kind: str, start:
     while probe < size and text[probe].isspace():
         probe += 1
     if probe >= size or text[probe] != "{":
-        raise MathError(f"atteso {{nome}} dopo \\\\{kind_name(kind)}", start, pos)
+        raise MathError(f"atteso {{nome}} dopo \\{kind_name(kind)}", start, pos)
     close = text.find("}", probe)
     if close < 0:
-        raise MathError(f"manca la graffa di chiusura di \\\\{kind_name(kind)}", start, size)
+        raise MathError(f"manca la graffa di chiusura di \\{kind_name(kind)}", start, size)
     name = text[probe + 1 : close]
     if name != "cases":
         raise MathError(f"ambiente non supportato: {name}", start, close + 1)
@@ -289,7 +313,7 @@ def _lex_environment(text: str, pos: int, tokens: list[Token], kind: str, start:
     return close + 1
 
 
-def _kind_name(kind: str) -> str:
+def kind_name(kind: str) -> str:
     return "begin" if kind == BEGIN else "end"
 
 
@@ -307,7 +331,8 @@ def _absorb_subscript(text: str, pos: int, tokens: list[Token]) -> int:
         if close < 0:
             raise MathError("manca la graffa di chiusura del pedice", start, size)
         content = text[pos + 1 : close]
-        if not content or not all(c.isalnum() for c in content):
+        # "a_1_2" is a single name: inner underscores are part of it.
+        if not all(part.isalnum() for part in content.split("_")):
             raise MathError("pedice non valido", start, close + 1)
         tokens[-1] = Token(NAME, tokens[-1].value + "_" + content, tokens[-1].start, close + 1)
         return close + 1

@@ -76,11 +76,6 @@ def _range_inner(node: A.ListRange) -> str:
     return f"{start} \\ldots {end}"
 
 
-def _var_tex(name: str) -> str:
-    """The variable of an integral or derivative: ``\\theta`` for Greek."""
-    return "\\" + name if name in GREEK_WORDS else name
-
-
 def _format(node: A.Node) -> tuple[str, int]:  # noqa: C901 - one branch per node
     if isinstance(node, A.Empty):
         return "", _LINE
@@ -110,7 +105,7 @@ def _format(node: A.Node) -> tuple[str, int]:  # noqa: C901 - one branch per nod
         # The body stops at the fraction, so no parentheses are needed
         # around it; a body weaker than a product gets them.
         return (
-            f"\\frac{{d}}{{d{_var_tex(node.variable.name)}}} "
+            f"\\frac{{d}}{{d{_format_name(node.variable.name)}}} "
             + _emit(node.expr, _MUL),
             _MUL,
         )
@@ -172,7 +167,7 @@ def _format(node: A.Node) -> tuple[str, int]:  # noqa: C901 - one branch per nod
         return (
             f"\\int_{{{_emit(node.low, 0)}}}^{{{_emit(node.high, 0)}}} "
             + _emit(node.body, _COMPARE)
-            + f" \\,\\mathrm{{d}}{_var_tex(node.variable.name)}",
+            + f" \\,\\mathrm{{d}}{_format_name(node.variable.name)}",
             _ATOM,
         )
     if isinstance(node, A.With):
@@ -226,8 +221,9 @@ def _format_binary(node: A.Binary) -> tuple[str, int]:
             _ADD,
         )
     if node.op == "/":
-        # The braces of \frac delimit numerator and denominator.
-        return "\\frac{" + _emit(node.left, 0) + "}{" + _emit(node.right, 0) + "}", _MUL
+        # The braces of \frac delimit numerator and denominator: as a factor
+        # it needs no parentheses, only as the base of a power.
+        return "\\frac{" + _emit(node.left, 0) + "}{" + _emit(node.right, 0) + "}", _POW
     left = _emit(node.left, _MUL)
     # A sum or a derivative read greedily up to the product: as a left
     # factor they need parentheses; on the right the precedence levels of
@@ -241,10 +237,12 @@ def _format_binary(node: A.Binary) -> tuple[str, int]:
 
 
 def _function_power_candidate(node: A.Binary) -> bool:
+    """``\\sin^{2}(x)``; roots and ``|x|`` keep the exponent outside."""
     return (
         isinstance(node.left, A.Call)
         and isinstance(node.left.func, A.Name)
         and node.left.func.name in FUNCTIONS
+        and _call_special(node.left.func.name, node.left.args) is None
     )
 
 
@@ -260,8 +258,10 @@ def _juxtapose(left: A.Node, right: A.Node) -> bool:
 
 
 def _starts_word(node: A.Node) -> bool:
-    if isinstance(node, (A.Name, A.Call, A.CallOrMul)):
+    if isinstance(node, A.Name):
         return True
+    if isinstance(node, (A.Call, A.CallOrMul)):
+        return _starts_word(node.func)
     if isinstance(node, A.Unary):
         return node.op == "√"  # "\sqrt{...}" starts with a command
     if isinstance(node, A.Binary) and node.op == "^":

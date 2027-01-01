@@ -92,18 +92,20 @@ class LatexDialog(QtWidgets.QDialog):
     # -- outcome ----------------------------------------------------------------
 
     def _report_fidelity(self, node: A.Node) -> None:
-        """«Conversione fedele» when parse_latex(to_latex(n)) == n.
+        """«Conversione fedele» when parse_latex(to_latex(n)) == n and
+        parse(to_text(n)) == n: text is the form that gets saved.
 
         The only tolerated difference is the root: ``√x`` and ``sqrt(x)``
         are different nodes with the same drawing.
         """
         try:
             back = parse_latex(to_latex(node))
+            saved = parse(to_text(node))
         except MathError as error:
             self._report_error(error)
             return
         normalized = A.transform(node, _sqrt_normalized)
-        if back == node or back == normalized:
+        if back == normalized and saved == node:
             self.outcome.setText(strings.LATEX_FIDEL)
         else:
             self.outcome.setText(strings.LATEX_NOT_FIDEL)

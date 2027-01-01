@@ -45,13 +45,17 @@ from .ast import (
 )
 from .errors import MathError
 from .latex_lexer import (
+    ABS_CLOSE,
+    ABS_OPEN,
     BEGIN,
     CMD,
     DIFF,
     END,
+    LBRACE,
     NAME,
     NUM,
     OP,
+    RBRACE,
     ROW,
     Token,
     tokenize,
@@ -62,7 +66,12 @@ from .parser import MAX_DEPTH, _ARC_BASE, _is_minus_one
 _FRAMES_PER_LEVEL = 12
 
 _COMPARE_OPS = ("<", ">", "<=", ">=")
-_END_CHARS = frozenset({")", "]", "}", ",", ":", "...", "->", "=", "~"})
+_END_CHARS = frozenset(
+    {")", "]", "}", RBRACE, ABS_CLOSE, ",", ":", "...", "->", "=", "~", "&"}
+)
+
+# How the operators kept apart by the lexer are shown in error messages.
+_SHOWN = {LBRACE: "{", RBRACE: "}", ABS_OPEN: "|", ABS_CLOSE: "|"}
 
 
 class _LatexParser:
@@ -72,9 +81,10 @@ class _LatexParser:
         self.pos = 0
         self.depth = 0
         self.pipes = 0
-        # Inside an integral body, a "d" followed by a name is the
-        # differential, not a factor: the first such "d" closes the body.
-        self.integrand = 0
+        # Directly inside an integral body (not in nested brackets), a "d"
+        # followed by a name is the differential, not a factor: the first
+        # such "d" closes the body.
+        self.integrand = False
 
     # -- token helpers -------------------------------------------------
 
@@ -122,7 +132,9 @@ class _LatexParser:
             return "\\\\"
         if tok.kind == DIFF:
             return "\\mathrm{d}"
-        return tok.value
+        if tok.kind == CMD:
+            return "\\" + tok.value
+        return _SHOWN.get(tok.value, tok.value)
 
     def _enter(self) -> None:
         self.depth += 1
@@ -213,8 +225,11 @@ class _LatexParser:
 
     # -- operators -----------------------------------------------------
 
-    def comparison(self) -> Node:
+    def comparison(self, integrand: bool = False) -> Node:
         self._enter()
+        # Every bracket, group and argument is read by a call of this
+        # method: inside them a "d" is a letter like the others again.
+        outer, self.integrand = self.integrand, integrand
         try:
             left = self.additive()
             if not self.at_op(*_COMPARE_OPS):
@@ -229,6 +244,7 @@ class _LatexParser:
                 operands.append(right)
             return Compare(tuple(operands), tuple(ops), left.start, right.end)
         finally:
+            self.integrand = outer
             self._leave()
 
     def additive(self) -> Node:
@@ -258,7 +274,7 @@ class _LatexParser:
         tok = self.cur()
         if tok is None:
             return False
-        if tok.kind in (NUM, CMD):
+        if tok.kind in (NUM, CMD, BEGIN):
             return True
         if tok.kind == NAME:
             if tok.value in ("for", "with"):
@@ -269,9 +285,10 @@ class _LatexParser:
                     return False  # the differential "dx" closes the body
             return True
         if tok.kind == OP and tok.value == "|":
-            # While an abs is open, the next "|" closes it, never opens.
+            # While an abs is open, the next "|" closes it, never opens;
+            # "\left|" and "\right|" are not ambiguous.
             return self.pipes == 0
-        return tok.kind == OP and tok.value == "("
+        return tok.kind == OP and tok.value in ("(", "{", ABS_OPEN)
 
     def _expect_operand(self, op_tok: Token) -> None:
         tok = self.cur()
@@ -300,38 +317,39 @@ class _LatexParser:
                 return self._unary_chain()
         return self.power()
 
-    def power(self, allow_call: bool = True) -> Node:
+    def power(self) -> Node:
         self._enter()
         try:
-            base = self.postfix(allow_call)
-            # f^{\prime} and f^{\prime\prime} are primes, not powers.
-            primes = self._prime_group()
-            if primes:
-                node: Node = Prime(base, primes, base.start, base.end)
-                self._eat_prime_group()
-                while (
-                    allow_call
-                    and self.at_op("(")
-                    and isinstance(node, (Name, Prime, Index, Member, Call, CallOrMul))
-                ):
-                    node = self.call_args(node)
-                return node
+            base = self.postfix()
             if not self.at_op("^"):
                 return base
-            op_tok = self.eat()
-            negated = False
-            if self.at_op("-"):
-                self.eat()
-                negated = True
-            elif self.at_op("+"):
-                self.eat()
-            self._split_number()
-            exponent = self.power()
-            if negated:
-                exponent = Unary("-", exponent, op_tok.start, exponent.end)
+            exponent = self._exponent()
             return Binary("^", base, exponent, base.start, exponent.end)
         finally:
             self._leave()
+
+    def _exponent(self) -> Node:
+        r"""``^{…}`` or ``^`` and a single item.
+
+        Unlike in text, what follows never belongs to the exponent:
+        ``x^{n}\left(x+1\right)`` is a product and ``x^23`` is ``x^2`` by 3.
+        """
+        op_tok = self.eat()  # "^"
+        negated = False
+        if self.at_op("-"):
+            self.eat()
+            negated = True
+        elif self.at_op("+"):
+            self.eat()
+        exponent = self._argument()
+        if negated:
+            exponent = Unary("-", exponent, op_tok.start, exponent.end)
+        return exponent
+
+    def _argument(self) -> Node:
+        """A braced group, or one item: a single digit, name or command."""
+        self._split_number()
+        return self.primary()
 
     def _prime_group(self) -> int:
         """Primes written as ``^'`` or ``^{\\prime…}``: their count, else 0."""
@@ -367,7 +385,7 @@ class _LatexParser:
 
     # -- postfix -------------------------------------------------------
 
-    def postfix(self, allow_call: bool = True) -> Node:
+    def postfix(self) -> Node:
         self._enter()
         try:
             node = self.primary()
@@ -382,6 +400,11 @@ class _LatexParser:
                         tok = self.eat()
                         order += 1
                     node = Prime(node, order, start, tok.end)
+                elif self._prime_group():
+                    # f^{\prime} and f^{\prime\prime} are primes, not powers.
+                    order = self._prime_group()
+                    self._eat_prime_group()
+                    node = Prime(node, order, node.start, node.end)
                 elif self.at_op("["):
                     open_tok = self.eat()
                     index = self.index_content()
@@ -397,20 +420,22 @@ class _LatexParser:
                         raise self._error("dopo il punto: x, y, z, pdf o cdf", tok)
                     self.pos += 1
                     node = Member(node, tok.value, node.start, tok.end)
-                elif self.at_op("{"):
-                    # In LaTeX a piecewise is "\begin{cases}": a brace after
-                    # an expression is always a restriction.
+                elif self.at_op(LBRACE):
+                    # As in text: with a ":" it is a piecewise factor.
+                    if self._brace_has_colon():
+                        piece = self.piecewise()
+                        node = Binary("*", node, piece, node.start, piece.end)
+                        continue
                     open_tok = self.eat()
-                    if self.at_op("}"):
+                    if self.at_op(RBRACE):
                         raise self._error("completa la formula", self.cur())
                     condition = self.comparison()
                     close = self._expect_close(
-                        open_tok, "}", "manca una graffa di chiusura"
+                        open_tok, RBRACE, "manca una graffa di chiusura"
                     )
                     node = Restrict(node, condition, node.start, close.end)
                 elif (
                     self.at_op("(")
-                    and allow_call
                     # Only call-shaped bases swallow the parenthesis; a bare
                     # number or list next to "(" is an implicit product.
                     and isinstance(
@@ -492,12 +517,16 @@ class _LatexParser:
                 return self.list_bracket(tok)
             if tok.value == "{":
                 return self._group()
-            if tok.value == "|":
+            if tok.value == LBRACE:
+                return self.piecewise()
+            if tok.value in ("|", ABS_OPEN):
                 self.eat()
                 self.pipes += 1
                 inner = self.comparison()
                 self.pipes -= 1
-                self._expect_close(tok, "|", "manca una | di chiusura")
+                if not self.at_op("|", ABS_CLOSE):
+                    raise self._error("manca una | di chiusura", self.cur())
+                self.eat()
                 return Call(
                     Name("abs", tok.start, tok.end), (inner,), tok.start, inner.end
                 )
@@ -519,21 +548,8 @@ class _LatexParser:
         if tok.value in SPECIAL_FORMS and self.at_op("("):
             return self.special_form(tok)
         if is_function_name(tok.value):
-            exponent: Node | None = None
-            if self.at_op("^"):
-                op_tok = self.eat()
-                negated = False
-                if self.at_op("-"):
-                    self.eat()
-                    negated = True
-                elif self.at_op("+"):
-                    self.eat()
-                self._split_number()
-                # In "sin^-1(x)" the parenthesis after the exponent belongs
-                # to the function, so the exponent base must not call it.
-                exponent = self.power(allow_call=False)
-                if negated:
-                    exponent = Unary("-", exponent, op_tok.start, exponent.end)
+            # In "\sin^{n}(x)" the parenthesis belongs to the function.
+            exponent = self._exponent() if self.at_op("^") else None
             return self._function_call(tok, name, exponent)
         return name
 
@@ -586,42 +602,38 @@ class _LatexParser:
             body = self.multiplicative()
             return Derivative(variable, body, start_tok.start, body.end)
         start_tok = self.eat()  # "\frac"
-        left = self._frac_argument()
-        right = self._frac_argument()
+        left = self._argument()  # "\frac12": one digit per argument
+        right = self._argument()
         return Binary("/", left, right, start_tok.start, right.end)
 
     def _derivative_ahead(self) -> tuple[str, int, Token] | None:
         r"""``\frac{d}{dx}`` ahead of the cursor: variable, end, token."""
-        index = self.pos
-        tok = self._tok_at(index)
-        if tok is None or tok.kind != CMD or tok.value != "frac":
-            return None
-        index += 1
-        for part in (0, 1):
-            if self._is_op_at(index, "{"):
-                index += 1
-            token = self._tok_at(index)
-            if token is None:
+        index = self.pos + 1  # after "\frac"
+        if self._is_op_at(index, "{"):  # "{d}", or a bare "d"
+            if not self._is_op_at(index + 2, "}"):
                 return None
-            d_like = token.kind == DIFF or (token.kind == NAME and token.value == "d")
-            if not d_like:
-                return None
-            index += 1
-            if part == 1:
-                var = self._tok_at(index)
-                if var is None or var.kind != NAME:
-                    return None
-                index += 1
-                if self._is_op_at(index, "}"):
-                    index += 1
-                return var.value, index, var
-            if self._is_op_at(index, "}"):
-                index += 1
+            above, index = index + 1, index + 3
+        else:
+            above, index = index, index + 1
+        # The denominator is exactly "{", "d", a name, "}": anything more,
+        # as in "\frac{d}{dx+1}", is an ordinary fraction.
+        var = self._tok_at(index + 2)
+        if (
+            self._is_d(above)
+            and self._is_op_at(index, "{")
+            and self._is_d(index + 1)
+            and var is not None
+            and var.kind == NAME
+            and self._is_op_at(index + 3, "}")
+        ):
+            return var.value, index + 4, var
         return None
 
-    def _frac_argument(self) -> Node:
-        self._split_number()  # "\frac12": one digit per argument
-        return self.primary()
+    def _is_d(self, index: int) -> bool:
+        tok = self._tok_at(index)
+        return tok is not None and (
+            tok.kind == DIFF or (tok.kind == NAME and tok.value == "d")
+        )
 
     def sqrt_call(self) -> Node:
         tok = self.eat()  # "\sqrt"
@@ -631,27 +643,15 @@ class _LatexParser:
                 raise self._error("completa la formula", self.cur())
             index = self.comparison()
             self._expect_close(open_tok, "]", "manca una parentesi quadra chiusa")
-            value = self._sqrt_argument()
+            value = self._argument()
             return Call(
                 Name("nthroot", tok.start, tok.end),
                 (index, value),
                 tok.start,
                 value.end,
             )
-        value = self._sqrt_argument()
+        value = self._argument()  # "\sqrt2": one digit
         return Call(Name("sqrt", tok.start, tok.end), (value,), tok.start, value.end)
-
-    def _sqrt_argument(self) -> Node:
-        tok = self.cur()
-        if tok is not None and tok.kind == OP and tok.value == "{":
-            self.eat()
-            if self.at_op("}"):
-                raise self._error("completa la formula", self.cur())
-            inner = self.comparison()
-            self._expect_close(tok, "}", "manca una graffa di chiusura")
-            return inner
-        self._split_number()  # "\sqrt2": one digit
-        return self.primary()
 
     def reduce_call(self, tok: Token) -> Node:
         r"""``\sum_{n=1}^{10} corpo``: the limits in any order."""
@@ -669,7 +669,7 @@ class _LatexParser:
                 self.eat()
                 if high is not None:
                     raise self._error("estremo superiore doppio", self.cur())
-                high = self._limit_value()
+                high = self._argument()
             else:
                 break
         if variable is None or low is None or high is None:
@@ -706,37 +706,52 @@ class _LatexParser:
                 self.eat()
                 if low is not None:
                     raise self._error("estremo inferiore doppio", self.cur())
-                low = self._limit_value()
+                low = self._argument()  # "\int_0^12x": from 0 to 1
             else:
                 self.eat()
                 if high is not None:
                     raise self._error("estremo superiore doppio", self.cur())
-                high = self._limit_value()
+                high = self._argument()
         if low is None or high is None:
             raise self._error("completa la formula", tok)
-        self.integrand += 1
-        try:
-            body = self.comparison()
-        finally:
-            self.integrand -= 1
+        # An explicit "\mathrm{d}" wins: then every letter "d" is a factor.
+        body = self.comparison(integrand=not self._explicit_differential())
         var = self._eat_differential()
         return Integral(
             Name(var.value, var.start, var.end), low, high, body, tok.start, var.end
         )
 
-    def _limit_value(self) -> Node:
-        """One braced group (a full expression) or a single bare token."""
-        tok = self.cur()
-        if tok is not None and tok.kind == OP and tok.value == "{":
-            self.eat()
-            if self.at_op("}"):
-                raise self._error("completa la formula", self.cur())
-            inner = self.comparison()
-            self._expect_close(tok, "}", "manca una graffa di chiusura")
-            return inner
-        if tok is None:
-            raise self._error("atteso un estremo", tok)
-        return self.primary()
+    def _explicit_differential(self) -> bool:
+        r"""True when a ``\mathrm{d}`` at this level closes the integral.
+
+        Those of the nested integrals are discarded, one each.
+        """
+        depth = 0
+        nested = 0
+        for tok in self.tokens[self.pos :]:
+            if tok.kind == BEGIN or (
+                tok.kind == OP and tok.value in ("(", "[", "{", LBRACE)
+            ):
+                depth += 1
+            elif tok.kind == END or (
+                tok.kind == OP and tok.value in (")", "]", "}", RBRACE)
+            ):
+                depth -= 1
+                if depth < 0:
+                    return False
+            elif depth:
+                continue
+            elif tok.kind == ROW or (
+                tok.kind == OP and tok.value in (",", "&", "=", "~", "->")
+            ):
+                return False
+            elif tok.kind == CMD and tok.value == "int":
+                nested += 1
+            elif tok.kind == DIFF:
+                if nested == 0:
+                    return True
+                nested -= 1
+        return False
 
     def _eat_differential(self) -> Token:
         cur = self.cur()
@@ -833,6 +848,50 @@ class _LatexParser:
             )
             return ListLit(tuple(items), open_tok.start, close.end)
         raise self._error("manca una parentesi quadra chiusa", self.cur())
+
+    def _brace_has_colon(self) -> bool:
+        """True when the visible brace at the cursor has a ":" at depth 1."""
+        depth = 0
+        for tok in self.tokens[self.pos :]:
+            if tok.kind != OP:
+                continue
+            if tok.value in ("(", "[", "{", LBRACE):
+                depth += 1
+            elif tok.value in (")", "]", "}", RBRACE):
+                depth -= 1
+                if depth == 0:
+                    return False
+            elif tok.value == ":" and depth == 1:
+                return True
+        return False
+
+    def piecewise(self) -> Node:
+        r"""``\lbrace x>0: 1, 2\rbrace``: written in braces, as in text."""
+        open_tok = self.eat()
+        if self.cur() is None or self.at_op(RBRACE):
+            raise self._error("completa la formula", self.cur())
+        branches: list[tuple[Node | None, Node | None]] = []
+        while True:
+            expr = self.comparison()
+            is_final = not self.at_op(":")
+            if not is_final:
+                self.eat()
+                branches.append((expr, self.comparison()))
+            elif isinstance(expr, Compare):
+                branches.append((expr, None))
+            else:
+                branches.append((None, expr))
+            if self.at_op(","):
+                if is_final:
+                    raise self._error(
+                        "dopo l'ultimo ramo non c'è null'altro", self.cur()
+                    )
+                self.eat()
+                continue
+            close = self._expect_close(
+                open_tok, RBRACE, "manca una graffa di chiusura"
+            )
+            return Piecewise(tuple(branches), open_tok.start, close.end)
 
     def cases(self) -> Node:
         r"""``\begin{cases} valore & condizione \\ … \end{cases}``."""

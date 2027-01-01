@@ -1996,8 +1996,6 @@ class Controller(QtCore.QObject):
         self._trace_t = None
         self.canvas.set_trace(None)
 
-    # -- data for the export dialogs (phase 8) -----------------------------------
-
     # -- formula / LaTeX conversion (phase 13a) ---------------------------------
 
     def focused_row_text(self) -> str:

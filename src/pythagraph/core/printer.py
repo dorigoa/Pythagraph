@@ -6,7 +6,7 @@ Guarantee: ``parse(to_text(parse(text))) == parse(text)`` (positions aside).
 from __future__ import annotations
 
 from . import ast as A
-from .names import FUNCTIONS
+from .names import FUNCTIONS, GREEK_LOWER
 from .parser import _ARC_BASE, _is_minus_one
 
 # Precedence levels (low = needs parentheses sooner).
@@ -17,6 +17,12 @@ _MUL = 3
 _UNARY = 4
 _POW = 5
 _ATOM = 6
+
+# "d/dθ" is a derivative but "d/dtheta" is not: the lexer wants one letter.
+# Later spellings of the same name (ϑ, ϕ) are not accepted there.
+_GREEK_LETTER: dict[str, str] = {}
+for _letter, _word in GREEK_LOWER.items():
+    _GREEK_LETTER.setdefault(_word, _letter)
 
 
 def to_text(node: A.Node) -> str:
@@ -68,7 +74,9 @@ def _format(node: A.Node) -> tuple[str, int]:  # noqa: C901 - one branch per nod
         return _emit(node.expr, _ATOM) + "'" * node.order, _ATOM
     if isinstance(node, A.Derivative):
         assert isinstance(node.variable, A.Name)
-        return f"d/d{node.variable.name} {_emit(node.expr, _MUL)}", _MUL
+        base, sep, sub = node.variable.name.partition("_")
+        variable = _GREEK_LETTER.get(base, base) + sep + sub
+        return f"d/d{variable} {_emit(node.expr, _MUL)}", _MUL
     if isinstance(node, A.Point):
         return f"({_join(node.coords)})", _ATOM
     if isinstance(node, A.ListLit):
@@ -140,9 +148,13 @@ def _format_binary(node: A.Binary) -> tuple[str, int]:
         if node.left.func.name in _ARC_BASE and _is_minus_one(node.right):
             # "sin^-1(x)" would read back as asin(x): keep the power apart.
             args = _join(node.left.args)
-            return f"({node.left.func.name}({args})) ^ (-1)", _ATOM
+            return f"({node.left.func.name}({args})) ^ (-1)", _POW
         args = _join(node.left.args)
-        return f"{node.left.func.name}^{_emit(node.right, _POW)}({args})", _ATOM
+        exponent = _emit(node.right, 0)
+        if not isinstance(node.right, (A.Num, A.Name)):
+            # "sin^f(2)(x)" would take "(2)" as the argument of sin.
+            exponent = f"({exponent})"
+        return f"{node.left.func.name}^{exponent}({args})", _ATOM
     if node.op == "^":
         return f"{_emit(node.left, _ATOM)} ^ {_emit(node.right, _POW)}", _POW
     if node.op in ("+", "-"):
