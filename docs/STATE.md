@@ -81,7 +81,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-12c; il branch `fase-13a` porta la 13a.
+- `main` contiene le fasi 1-13a.
 - (13a) Regola di fedeltà, controllata dalla finestra: `parse_latex(
   to_latex(n)) == n` e `parse(to_text(n)) == n`; unica eccezione `√x`, che
   in LaTeX si rilegge `sqrt(x)`.
