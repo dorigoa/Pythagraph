@@ -29,9 +29,11 @@ from ..codegen.wgsl import (
     Unsupported,
     compile_condition,
     compile_expr,
+    uniform_values,
 )
 from ..core import builtins
 from ..core.ast import (
+    Binary,
     Equation,
     Name,
     Node,
@@ -75,9 +77,10 @@ from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..render.scene2d import SceneOptions
 from ..sampling.features import Feature
+from ..sampling.implicit3d import COARSE_CELLS
 from ..sampling.regions import mask_grid
 from ..sampling.triangulate import triangulate_polygon
-from . import strings, theme
+from . import gpu_bridge, strings, theme
 from .canvas2d import Canvas2D, Handle
 from .canvas3d import Canvas3D
 from .controller3d import DRAWABLE3D, Controller3D
@@ -87,6 +90,7 @@ from .compute import (
     _atomic_comparisons,
     _condition_fn,
     _explicit_form,
+    _find_equation,
     _globals_snapshot,
     _inline_variables,
     _var_nodes,
@@ -100,6 +104,7 @@ from .compute import (
     build_job,
     eval_text,
 )
+from .compute3d import GRID_FINE, _grid3_fn, _unwrap_plot_node
 from .expression_panel import ExpressionPanel
 from .history import History
 from .style_popup import PALETTE, parse_hex
@@ -127,6 +132,16 @@ DRAWABLE = {
     LineKind.STAT_PLOT,
 }
 MAX_TABLE_HANDLES = 500  # draggable points per plotted table column
+# Rows whose sampling grids may run on the GPU (phase 12c): «Calcolo
+# della riga…» reports their real state, not just the translation.
+_GRID_ROWS = {
+    LineKind.SURFACE_Z,
+    LineKind.SURFACE_Y,
+    LineKind.SURFACE_X,
+    LineKind.IMPLICIT,
+    LineKind.IMPLICIT_3D,
+    LineKind.INEQUALITY_3D,
+}
 _TRACE_KINDS = {
     LineKind.EXPLICIT_Y,
     LineKind.EXPLICIT_X,
@@ -183,6 +198,10 @@ class Controller(QtCore.QObject):
 
         self._worker = ComputeWorker(self)
         self._worker.result_ready.connect(self._on_result)
+        # Phase 12c: the GPU bridge lives on this thread (the device is
+        # used from a single thread); the workers ferry requests to it.
+        gpu_bridge.get_bridge(self)
+        gpu_bridge.set_grid_accel(self._region_accel_auto)
 
         # Phase 10: the 3D companion owns the second canvas; both modes
         # share this worker so "newest per line" spans the two views.
@@ -272,13 +291,19 @@ class Controller(QtCore.QObject):
         self._worker.start()
         app = QtCore.QCoreApplication.instance()
         if app is not None:
-            app.aboutToQuit.connect(self._worker.stop)
+            app.aboutToQuit.connect(self._shutdown)
         if not self.doc.items:
             self._new_item()
         self.panel.sync_rows(self.doc.items)
         self._sync_workspace()
         self.panel.focus_row(self.doc.items[-1].id)
         self._apply_mode(force=True)
+
+    def _shutdown(self) -> None:
+        """Application closing (phase 12c): unblock the GPU bridge first,
+        so a worker waiting for an answer wakes up and ``stop`` returns."""
+        gpu_bridge.get_bridge().close()
+        self._worker.stop()
 
     # -- history / dirty flag ------------------------------------------------------
 
@@ -407,8 +432,10 @@ class Controller(QtCore.QObject):
 
     def set_region_accel(self, auto: bool) -> None:
         """Impostazioni → «Accelerazione del calcolo»: per-pixel fills on
-        the GPU (``auto``) or CPU only.  Immediate effect, no redraw of
-        the document: just resampling."""
+        the GPU (``auto``) or CPU only; phase 12c adds the sampling grids
+        of surfaces and implicites.  Immediate effect, no redraw of the
+        document: just resampling."""
+        gpu_bridge.set_grid_accel(auto)  # phase 12c: grids follow too
         if auto == self._region_accel_auto:
             return
         self._region_accel_auto = auto
@@ -1979,7 +2006,11 @@ class Controller(QtCore.QObject):
         Shows whether the row is translatable for the GPU (with the WGSL
         text), computed on CPU (with the reason), or refused by the driver.
         For 2D inequalities (phase 12b) it reports where the row is
-        **really** computed, with the reason when not on the GPU.
+        **really** computed, with the reason when not on the GPU.  Phase
+        12c extends this to surfaces and implicites: for a row whose grid
+        runs on the GPU it also shows the maximum GPU/CPU discrepancy on
+        10 000 points of the view and how many points are valid on only
+        one side.
         """
         parent = self.parent()
         win = parent if isinstance(parent, QtWidgets.QWidget) else None
@@ -1998,6 +2029,9 @@ class Controller(QtCore.QObject):
         kind = info.result.plot_as or info.kind
         if kind is LineKind.INEQUALITY:
             self._check_inequality_shader(win, info)
+            return
+        if kind in _GRID_ROWS:
+            self._check_grid_row(win, info)
             return
         target = self._shader_target(info)
         if target is None:
@@ -2097,9 +2131,202 @@ class Controller(QtCore.QObject):
             return
         self._show_shader_text(win, compiled.source, strings.SHADER_GPU_ROW)
 
+    def _check_grid_row(
+        self, win: QtWidgets.QWidget | None, info: LineInfo
+    ) -> None:
+        """«Calcolo della riga…» su superfici e implicite (phase 12c).
+
+        Reports the real state of the sampling grid; for a row that runs
+        on the GPU it also compares about 10 000 points of the view
+        between GPU and CPU, to expose translation errors invisible to
+        the eye.
+        """
+        kind = info.result.plot_as or info.kind
+        target, problem = self._grid_target(info, kind)
+        if problem is not None:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE, strings.SHADER_CPU + problem
+            )
+            return
+        if target is None:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE, strings.SHADER_CPU_ROW
+            )
+            return
+        node, variables, coords, step, limits, n_points = target
+        if not gpu_bridge.grid_accel_enabled():
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + strings.SHADER_REASON_SETTING,
+            )
+            return
+        if get_adapter() is None:
+            QtWidgets.QMessageBox.warning(
+                win, strings.SHADER_DIALOG_TITLE, strings.ERROR_NO_GPU
+            )
+            return
+        compiled = compile_expr(node, variables, self.ws)
+        if isinstance(compiled, Unsupported):
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + compiled.reason,
+            )
+            return
+        if n_points < gpu_bridge.MIN_POINTS_GPU:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + strings.SHADER_REASON_FEW_POINTS,
+            )
+            return
+        if limits > 0.0 and step / limits <= gpu_bridge.GRID_PRECISION_LIMIT:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + strings.SHADER_REASON_ZOOM,
+            )
+            return
+        assert isinstance(compiled, CompiledShader)
+        if gpu_bridge.get_bridge().rejected(compiled.source):
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + strings.SHADER_REASON_REJECTED,
+            )
+            return
+        bridge = gpu_bridge.get_bridge()
+        params = tuple(uniform_values(compiled, self.ws))
+        gpu_vals = bridge.evaluate_here(compiled.source, params, coords)
+        if gpu_vals is None:
+            print(compiled.source, file=sys.stderr)
+            QtWidgets.QMessageBox.warning(
+                win, strings.SHADER_DIALOG_TITLE, strings.SHADER_REJECTED
+            )
+            return
+        gsnap = _globals_snapshot(self.ws)
+        cpu_vals = np.asarray(
+            _grid3_fn(node, gsnap, ("x", "y", "z"))(
+                coords[:, 0], coords[:, 1], coords[:, 2]
+            ),
+            dtype=np.float64,
+        )
+        both = np.isfinite(cpu_vals) & np.isfinite(gpu_vals)
+        one_side = int(np.count_nonzero(np.isfinite(cpu_vals) != np.isfinite(gpu_vals)))
+        scale = float(np.median(np.abs(cpu_vals[both]))) if bool(both.any()) else 0.0
+        floor = scale if scale > 0.0 else 1.0
+        denom = np.maximum(np.abs(cpu_vals[both]), floor)
+        err = (
+            float(np.max(np.abs(gpu_vals[both] - cpu_vals[both]) / denom))
+            if bool(both.any())
+            else 0.0
+        )
+        extra = strings.SHADER_GPU_DIFF.format(
+            err=self._format_number(err), one=one_side
+        )
+        self._show_shader_text(win, compiled.source, strings.SHADER_OK, extra)
+
+    def _grid_target(
+        self, info: LineInfo, kind: LineKind
+    ) -> tuple[tuple | None, str | None]:
+        """``(target, reason)`` of the GPU grid check (phase 12c).
+
+        ``target`` is ``(node, variables, coords, step, limits,
+        n_points)``: the expression, the shader variables, about 10 000
+        sample points of the view ``(n, 3)`` float64, the sampler's grid
+        step, the largest absolute coordinate of the view and the size
+        of the grid the sampler really builds.  ``reason`` is the
+        Italian explanation when the view rules the GPU out (log axis);
+        ``(None, None)`` means the row never runs on the GPU.
+        """
+        if kind is LineKind.IMPLICIT:
+            view = self.canvas.view
+            if view.log_x or view.log_y:
+                return None, strings.SHADER_REASON_LOG
+            if info.node is None:
+                return None, None
+            eq = _find_equation(info.node)
+            if eq is None:
+                return None, None
+            xmin, ymin, xmax, ymax = view.bounds()
+            node = Binary("-", eq.left, eq.right, eq.start, eq.end)
+            gx, gy = np.meshgrid(
+                np.linspace(xmin, xmax, 100), np.linspace(ymin, ymax, 100),
+                indexing="ij",
+            )
+            coords = np.column_stack([gx.ravel(), gy.ravel(), np.zeros(gx.size)])
+            w_px = max(int(round((xmax - xmin) / view.sx)), 1)
+            h_px = max(int(round((ymax - ymin) / view.sy)), 1)
+            return (
+                (
+                    node, ("x", "y"), coords, min(view.sx, view.sy),
+                    max(abs(xmin), abs(ymin), abs(xmax), abs(ymax)),
+                    w_px * h_px,
+                ),
+                None,
+            )
+        if self.canvas3d is None:
+            return None, None
+        cam = self.canvas3d.view
+        if kind in (LineKind.SURFACE_Z, LineKind.SURFACE_Y, LineKind.SURFACE_X):
+            raw = _unwrap_plot_node(self.ws.value_node(info.id) or info.node)
+            if raw is None:
+                return None, None
+            if kind is LineKind.SURFACE_Z:
+                variables = ("x", "y")
+                u_lo, u_hi, v_lo, v_hi = cam.xmin, cam.xmax, cam.ymin, cam.ymax
+            elif kind is LineKind.SURFACE_Y:
+                variables = ("x", "z")
+                u_lo, u_hi, v_lo, v_hi = cam.xmin, cam.xmax, cam.zmin, cam.zmax
+            else:
+                variables = ("y", "z")
+                u_lo, u_hi, v_lo, v_hi = cam.ymin, cam.ymax, cam.zmin, cam.zmax
+            gu, gv = np.meshgrid(
+                np.linspace(u_lo, u_hi, 100), np.linspace(v_lo, v_hi, 100),
+                indexing="ij",
+            )
+            coords = np.zeros((gu.size, 3))
+            coords[:, ("x", "y", "z").index(variables[0])] = gu.ravel()
+            coords[:, ("x", "y", "z").index(variables[1])] = gv.ravel()
+            step = max((u_hi - u_lo) / GRID_FINE, (v_hi - v_lo) / GRID_FINE)
+            limits = max(abs(b) for b in cam.box_limits())
+            return (
+                (raw, variables, coords, step, limits, GRID_FINE * GRID_FINE),
+                None,
+            )
+        if kind in (LineKind.IMPLICIT_3D, LineKind.INEQUALITY_3D):
+            node: Node
+            if kind is LineKind.IMPLICIT_3D:
+                if info.node is None:
+                    return None, None
+                eq = _find_equation(info.node)
+                if eq is None:
+                    return None, None
+                node = Binary("-", eq.left, eq.right, eq.start, eq.end)
+            else:
+                raw = _unwrap_plot_node(self.ws.value_node(info.id) or info.node)
+                if raw is None:
+                    return None, None
+                atomics = _atomic_comparisons([raw])
+                if not atomics:
+                    return None, None
+                left, right, _op = atomics[0]
+                node = Binary("-", left, right, left.start, right.end)
+            bounds = cam.box_limits()
+            axes = [
+                np.linspace(bounds[2 * k], bounds[2 * k + 1], 22) for k in range(3)
+            ]
+            g0, g1, g2 = np.meshgrid(*axes, indexing="ij")
+            coords = np.column_stack([g0.ravel(), g1.ravel(), g2.ravel()])
+            step = max(
+                bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4]
+            ) / COARSE_CELLS
+            limits = max(abs(b) for b in bounds)
+            return (
+                (node, ("x", "y", "z"), coords, step, limits, (COARSE_CELLS + 1) ** 3),
+                None,
+            )
+        return None, None
+
     def _show_shader_text(
         self, win: QtWidgets.QWidget | None, source: str,
-        title: str = strings.SHADER_OK,
+        title: str = strings.SHADER_OK, extra: str = "",
     ) -> None:
         dialog = QtWidgets.QDialog(win)
         dialog.setWindowTitle(strings.SHADER_DIALOG_TITLE)
@@ -2110,6 +2337,10 @@ class Controller(QtCore.QObject):
         font.setBold(True)
         title_label.setFont(font)
         layout.addWidget(title_label)
+        if extra:
+            detail = QtWidgets.QLabel(extra)
+            detail.setWordWrap(True)
+            layout.addWidget(detail)
         text = QtWidgets.QPlainTextEdit(dialog)
         text.setReadOnly(True)
         text.setPlainText(source)

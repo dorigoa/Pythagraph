@@ -238,6 +238,16 @@ SHADER_REASON_ZOOM = "lo zoom è troppo elevato per la precisione della GPU."
 SHADER_REASON_REJECTED = "lo shader è stato rifiutato dalla scheda."
 SHADER_REASON_EXPLICIT = "la disequazione è una fascia esplicita, riempita con triangoli su CPU."
 
+# -- compute grids on the GPU (phase 12c) -------------------------------------
+SHADER_REASON_FEW_POINTS = (
+    "in questa vista la griglia ha meno di 100.000 punti:"
+    " il calcolo su GPU non conviene."
+)
+SHADER_GPU_DIFF = (
+    "Scarto massimo tra GPU e CPU: {err} (relativo al valore)."
+    " Punti validi solo da una parte: {one}."
+)
+
 ERROR_NO_GPU = (
     "Impossibile avviare la grafica: la scheda video o i driver GPU non sono "
     "disponibili.\n\nProva ad aggiornare i driver della scheda video, poi "

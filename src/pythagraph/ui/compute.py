@@ -55,6 +55,7 @@ from ..sampling.implicit import DRAG_CELL_PX, FINAL_CELL_PX, sample_implicit
 from ..sampling.parametric import polar_period, sample_parametric, sample_polar
 from ..sampling.chains import split_groups
 from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
+from .gpu_bridge import GpuSpec, GpuWrap, make_grid_spec
 
 MAX_INLINE_NODES = 30_000
 MAX_POINTS = 50_000
@@ -738,13 +739,31 @@ def build_job(
         eq = _find_equation(node)
         if eq is None:
             return None
-        curve = _axis_curve(
-            _xy_fn(Binary("-", eq.left, eq.right, eq.start, eq.end), gsnap), axes
-        )
+        fcpu = _xy_fn(Binary("-", eq.left, eq.right, eq.start, eq.end), gsnap)
+        curve_fn: Callable = fcpu
+        if not (log_x or log_y) and info.node is not None:
+            # Phase 12c: the grid of F may run on the GPU.  The shader is
+            # compiled from the row as written (sliders stay symbols) and
+            # the near-zero points are rechecked on the CPU.
+            eq0 = _find_equation(info.node)
+            if eq0 is not None:
+                spec = make_grid_spec(
+                    Binary("-", eq0.left, eq0.right, eq0.start, eq0.end),
+                    ("x", "y"), ws,
+                )
+                if spec is not None:
+                    curve_fn = GpuWrap(
+                        spec, fcpu, (0, 1),
+                        max(abs(xmin), abs(ymin), abs(xmax), abs(ymax)),
+                        min(sx, sy) * target_px, recheck=True,
+                    )
+        curve = _axis_curve(curve_fn, axes)
         restr = _restriction_comparisons(node)
         clip = _condition_fn(restr, gsnap) if restr else None
 
         def compute(cancel: Callable[[], bool]) -> ImplicitResult:
+            if isinstance(curve_fn, GpuWrap):
+                curve_fn.cancel_fn = cancel
             segs, groups, dots, status = sample_implicit(
                 curve, _ax(xmin, log_x), _ax(ymin, log_y),
                 _ax(xmax, log_x), _ax(ymax, log_y), sx, sy,
@@ -765,6 +784,19 @@ def build_job(
         if not atomics:
             return None
         cond = _condition_fn(atomics, gsnap)
+        # Phase 12c: the border grids of F may run on the GPU.  The specs
+        # are compiled here (interface thread), from the row as written;
+        # the state masks stay on the CPU.
+        grid_limits = max(abs(xmin), abs(ymin), abs(xmax), abs(ymax))
+        grid_step = min(sx, sy) * target_px
+        border_specs: list[GpuSpec | None] = []
+        for left, right, _op in atomics:
+            spec = None
+            if not (log_x or log_y):
+                spec = make_grid_spec(
+                    Binary("-", left, right, left.start, right.end), ("x", "y"), ws,
+                )
+            border_specs.append(spec)
 
         def compute(cancel: Callable[[], bool]) -> RegionResult:
             explicit = None if has_restriction else _explicit_form(top)
@@ -807,10 +839,18 @@ def build_job(
 
             def borders_now() -> list[tuple[np.ndarray, np.ndarray, bool]]:
                 out: list[tuple[np.ndarray, np.ndarray, bool]] = []
-                for left, right, op in atomics:
+                for i, (left, right, op) in enumerate(atomics):
                     if cancel():
                         raise SamplingCancelled
-                    fn = _xy_fn(Binary("-", left, right, left.start, right.end), gsnap)
+                    fn: Callable = _xy_fn(
+                        Binary("-", left, right, left.start, right.end), gsnap
+                    )
+                    if border_specs[i] is not None:
+                        fn = GpuWrap(
+                            border_specs[i], fn, (0, 1),
+                            grid_limits, grid_step, recheck=True,
+                        )
+                        fn.cancel_fn = cancel
                     bs, bg, _dots, status = sample_implicit(
                         _axis_curve(fn, axes), ax_lo0, ay_lo0, ax_hi0, ay_hi0,
                         sx, sy, target_px=target_px, cancel=cancel,

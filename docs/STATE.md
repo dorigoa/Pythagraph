@@ -30,113 +30,97 @@
   `render/shader_check.py`, menu Aiuto → «Calcolo della riga…».
 - Fase 12b: disequazioni 2D generali colmate da uno shader per pixel
   (`render/fill2d.ShaderFillRenderer` + cache pipeline LRU), stato e bordi
-  ancora su CPU, menu Impostazioni → «Accelerazione del calcolo»,
-  «Calcolo della riga…» dice se la riga è davvero su GPU e perché.
+  ancora su CPU, menu Impostazioni → «Accelerazione del calcolo».
+- Fase 12c: griglie di calcolo su GPU: `render/compute.py` (compute shader,
+  workgroup 64, sentinella 3e38), ponte `ui/gpu_bridge.py` tra thread di
+  calcolo e interfaccia (blocchi ≤ 250k punti, attesa a passi di 50 ms,
+  rinuncia a 2 s), griglie di implicite 2D/3D e superfici esplicite
+  accelerate con ricontrollo CPU dei punti vicini allo zero, «Calcolo della
+  riga…» con scarto GPU/CPU su 10.000 punti della vista.
 
-## Interfacce pubbliche (principali; fase 12b in cima)
+## Interfacce pubbliche (principali; fase 12c in cima)
 
-### render/pipeline_cache.py
-- `PipelineCache`: `get/put` per chiave `(testo WGSL, formato target)`,
-  max 128 pipeline (LRU); `rejected/reject(source)` per i testi rifiutati.
+### render/compute.py
+- `GpuCompute(device)`: `rejected(source)`;
+  `evaluate(source, params, coords (n,3)) -> (n,) float64 | None` (solo
+  thread dell'interfaccia; sentinella `> 1e38` tradotta in `NaN`).
+  Pipeline dalla cache 12b con chiave `(testo, "compute")`, layout
+  esplicito: 0 punti `vec4f`, 1 `params` (runtime), 2 risultati `f32`,
+  3 conteggio; array dimensionati sulla capacità del dispositivo.
 
-### render/fill2d.py
-- `RegionSpec(tri, mask, snap, color, opacity, shader, sliders, param_fn)`:
-  con `shader` il riempimento è per pixel; `param_fn()` rilegge gli slider
-  dal workspace a ogni disegno.
-- `ShaderFillRenderer(device)`: `begin_frame()`, `rejected(source)`,
-  `draw(rp, source, center, step, screen, color, params, target_format)
-  -> bool` (False = rifiutato, già su stderr, ripiego CPU).
-- `region_precision_ok(sx, sy, bounds) -> bool`: soglia `1e-5` del piano.
+### ui/gpu_bridge.py
+- `GpuSpec(source, params)`; `make_grid_spec(node, variables, ws)` e
+  `get_bridge()` (singleton, creato sul thread dell'interfaccia).
+- `GpuBridge.evaluate(source, params, coords, cancel)` (thread di calcolo:
+  blocchi ≤ 250k, attesa 50 ms, timeout 2 s, `None` = ripiego CPU);
+  `evaluate_here(...)` (thread interfaccia, menu Aiuto); `close()`.
+- `GpuWrap(spec, cpu_fn, arg_axes, limits, step, recheck)`: stessa firma
+  di `_xy_fn`/`_grid_fn`/`_grid3_fn`; GPU solo con ≥ 100.000 punti e
+  `step / max(|limiti|) > 1e-5`; attributo `cancel_fn` dal job.
+- `set_grid_accel(auto)` / `grid_accel_enabled()`: stato di
+  «Accelerazione del calcolo», condiviso con i riempimenti 12b.
 
-### codegen/wgsl.py, codegen/runtime.py (invariati dalla 12a)
-- `compile_condition(atomics, variables, ws) -> CompiledShader | Unsupported`;
+### codegen/wgsl.py, render/pipeline_cache.py (invariati dalla 12b)
+- `compile_expr(node, variables, ws) -> CompiledShader | Unsupported`;
   `uniform_values(compiled, ws)`; RUNTIME con `params` al binding 1.
+- Le variabili del traduttore sono solo `x`, `y`, `z`.
 
-### ui/compute.py
-- `RegionResult(..., status, shader=None, sliders=())`: con `shader` non c'è
-  `mask`; lo stato usa `mask_grid(cell_px=8)` confermato a 2 px.
-- `build_job(..., region_shader=(source, sliders) | None)`.
-
-### ui/canvas2d.py
-- `gpu_shader_rejected(source) -> bool`; `_render_target(..., target_format)`
-  (schermo: formato della superficie, export PNG: `rgba8unorm`).
+### ui/compute.py, ui/compute3d.py
+- `build_job` / `build_job3d`: firme invariate; dentro usano `GpuWrap`
+  per le griglie di `F` (implicite 2D/3D, bordi delle disequazioni 2D) e
+  delle superfici esplicite `z=`/`x=`/`y=`; le shader si compongono qui,
+  sul thread dell'interfaccia, dalla riga com'è scritta.
 
 ### ui/controller.py
-- `set_region_accel(auto)`: effetto immediato (impostazione in QSettings).
-- `_region_translation(info) -> (CompiledShader | None, motivo | None)`.
-- `export_data()`: per le regioni shader produce una maschera 2 px solo
-  all'esportazione SVG (`_export_region_mask`).
+- `_shutdown()`: chiude il ponte prima di `worker.stop()`.
+- `set_region_accel(auto)`: guida anche `gpu_bridge.set_grid_accel`.
+- `check_row_shader`: per superfici e implicite usa `_check_grid_row`
+  (stato reale + scarto GPU/CPU su ~10.000 punti della vista).
 
-### sampling/chains.py
-- `chain_segments(ends) -> (order, flip, groups)`: ordine lungo la curva
-  dalle chiavi intere dei lati; `split_groups(groups, keep)`: nuovo gruppo
-  dopo ogni segmento scartato.
-
-### sampling/regions.py
-- `mask_grid(..., cell_px=2.0)`: celle più larghe per lo stato (8 px).
+### ui/canvas2d.py (invariato dalla 12b)
+- `gpu_shader_rejected(source)`; `_render_target(..., target_format)`.
 
 ## Decisioni
 
-- `main` contiene le fasi 1-12b.
-- Bordi delle disequazioni: continui per `<=`/`>=`, tratteggiati 9/6 px per
-  `<`/`>` (PLAN-6). I segmenti delle implicite escono in ordine di cella:
-  `chain_segments` li rimette in ordine lungo la curva, altrimenti il
-  tratteggio è irregolare e i percorsi SVG vanno a zig-zag.
-- Tratteggio nello shader delle linee: la lunghezza d'arco prosegue oltre le
-  estremità del segmento, così le punte tonde non riempiono i vuoti.
-- Un vertice della griglia con `F = 0` esatto conta come negativo se intorno
-  ci sono entrambi i segni: `x^2 >= y^2` non perde più segmenti.
-- Lo shader si traduce dalla riga com'è scritta, non dalla copia con le
-  variabili sostituite: lì gli slider sono già numeri e ogni passo
-  ricompilerebbe.
-- Vista tutta dentro la regione («sempre vera»): si riempie, senza bordi.
-- Fill GPU solo per disequazioni generali lineari: fasce esplicite, assi
-  log, zoom oltre `1e-5`, impostazione «Solo CPU» e shader rifiutato
-  restano su CPU; la precisione è verificata a ogni fotogramma
-  (`region_precision_ok`), sotto soglia il riempimento salta finché il
-  worker non rimanda la maschera CPU.
-- Layout dei binding **esplicito** (binding 0 vista, 1 `params`): senza
-  slider il binding `params` resterebbe fuori con `layout="auto"` e il bind
-  group verrebbe rifiutato.
-- Uniform dei fill: `color: vec4f` sempre al byte 32 (doppio pad f32),
-  perché un vec4f in uniform richiede allineamento a 16: con `_pad: f32`
-  lo shader leggeva `color.a` da zero e il riempimento era invisibile.
-  Corretto anche `struct U` della maschera CPU (fase 6), stesso difetto.
-- Uno shader di riempimento rifiutato dalla scheda fa ricampionare la riga
-  (callback `region_fill_failed`): la maschera CPU torna al fotogramma
-  successivo, senza intervento dell'utente.
-- Cache pipeline per `(testo, formato)` (l'export usa `rgba8unorm`); i
-  rifiuti sono ricordati per solo testo, mai ritentati.
-- Stato «sempre vera/mai vera»: celle da 8 px (4 volte le celle da 2 px),
-  conferma a 2 px prima di dichiararlo.
-- Valori degli slider riletti dal workspace a ogni disegno (`param_fn`):
-  zoom, pan e slider cambiano solo l'uniform, niente ricompilazione né
-  lavoro in thread.
-- NaN/inf nel modello WGSL (12a): argomenti sicuri e coppia `vN`/`kN`;
-  oltre 1e30 non valido. Costanti calcolate in float64 da `core/evaluator`.
-- Slider: uniform con solo gli usati, in ordine di primo uso; `uniform`
-  massimo 64.
-- Derivate solo simboliche per la GPU; righe con errore: «Calcolata su
-  CPU: » + messaggio.
-- Trasmissività in `rgba8unorm`; WBOIT con fallback; curve di sezione su
-  CPU; taglio restrizioni per bisezione; normali delle implicite in spazio
-  cubo; cilindriche/sferiche come superficie parametrica (fase 11).
-- Zoom e pan 3D: `_remap_specs` cambia solo `SurfaceSpec.offset/scale`; i
-  buffer si ricaricano solo se gli array cambiano.
+- `main` contiene le fasi 1-12b; il branch `fase-12c` aggiunge le griglie GPU.
+- Solo le variabili `x`, `y`, `z` si traducono: parametriche `u,v` e
+  cilindriche/sferiche `theta,phi` restano su CPU (la firma del traduttore
+  è `f(x, y, z)`); gli assi logaritmici escludono le griglie GPU.
+- Lo shader si compila dalla riga com'è scritta, non dalla copia con le
+  variabili sostituite: lì gli slider sono già numeri (scelta 12b, estesa).
+- Valori degli slider congelati quando il job si crea (`GpuSpec.params`): il
+  lavoratore non vede mai il `Workspace`; pan e zoom ricreano il job.
+- Array storage dimensionati + uniform di conteggio: un solo valore
+  sentinel `3.0e38` per "non valido"; niente array runtime-sized, così la
+  pipeline non dipende dalla dimensione del blocco.
+- Ponte: risposta ignorata se arrivata dopo la rinuncia; in chiusura il
+  ponte si chiude prima di fermare il lavoratore, che così si sblocca.
+- Implicite: dopo la GPU si rivalutano su CPU i punti non validi e con
+  `|F| < 1e-4 · mediana(|F|)`: in `float32` il segno vicino alla
+  superficie può essere sbagliato e aprire buchi.
+- Vertici, bisezioni e raffinamenti restano su CPU in `float64`: la GPU
+  vede solo la griglia (≥ 100.000 punti, precisione `> 1e-5`).
+- (12b) Bordi continui per `<=`/`>=`, tratteggiati 9/6 per `<`/`>`;
+  `chain_segments` rimette in ordine i segmenti; fill GPU solo per
+  disequazioni generali non log, con `region_precision_ok` a ogni frame;
+  uniform `color` al byte 32; rifiuti di shader ricordati per solo testo.
+- (12a) NaN/inf nel modello WGSL: argomenti sicuri e coppia `vN`/`kN`;
+  oltre 1e30 non valido; slider in uniform, massimo 64.
+- (11) Trasmissività in `rgba8unorm`; WBOIT con fallback; normali delle
+  implicite in spazio cubo; taglio restrizioni per bisezione.
 
 ## Problemi noti
 
-- Mancano la 12c (griglie su GPU) e l'uso GPU delle curve: solo il
-  riempimento delle disequazioni 2D passa dalla GPU.
-- Con «Automatica», uno zoom che scende sotto la soglia di precisione fa
-  sparire il riempimento per i ~60 ms del debounce (poi torna la maschera
-  CPU); nessuna maschera CPU viene tenuta come ripiego temporaneo.
-- `compile_condition` gira al thread dell'interfaccia a ogni ricampionamento
-  della riga (nessuna cache per testo): espressioni grandi possono
-  costare qualcosina per ogni pan/zoom.
+- Le curve 2D/3D restano su CPU: solo griglie e riempimenti passano da GPU.
+- Parametriche e coordinate cilindriche/sferiche non si traducono
+  (variabili `u,v`, `theta,phi`): griglie sempre su CPU.
+- `compile_expr` gira al thread dell'interfaccia a ogni ricampionamento
+  (nessuna cache per testo): espressioni grandi costano per ogni pan/zoom.
+- Lo scarto GPU/CPU del menu Aiuto usa una griglia di confronto 100×100
+  (o 22³), non la griglia reale del campionatore.
+- Con «Automatica», uno zoom sotto la soglia di precisione fa sparire il
+  riempimento per i ~60 ms del debounce (riempimento 12b).
 - «sempre vera» vale per la sola vista corrente, non per tutto il piano.
-- I segmenti dei casi degeneri (`(x-y)^2 = 0`) non sono ordinati lungo la
-  curva: con un tratto tratteggiato il passo può essere irregolare.
 - I risultati oltre 1e30 sono non validi su GPU ma definiti su CPU.
 - `f'(x)` con `f` definita dall'utente: nel traduttore è `Unsupported`.
 - `check_shader` usa il formato `bgra8unorm` per la pipeline di controllo.
@@ -146,5 +130,5 @@
 - Coperchi delle disequazioni 3D a griglia fissa: bordi un po' rugosi.
 - STL senza verifica di manifold; funzioni con `z` in liste restano
   `IMPLICIT_3D`.
-- `controller.py` ~2240 righe e `compute.py` ~1080: da dividere in una
+- `controller.py` ~2470 righe e `compute.py` ~1110: da dividere in una
   fase successiva.

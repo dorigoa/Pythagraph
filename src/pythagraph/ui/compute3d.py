@@ -28,11 +28,13 @@ from ..core.workspace import LineInfo, Workspace
 from ..render.view3d import View3D
 from ..sampling.implicit3d import (
     CAP_GRID,
+    COARSE_CELLS,
     Implicit3DMesh,
     sample_caps,
     sample_implicit3d,
 )
 from ..sampling.surfaces import SurfaceCancelled, sample_curve3d, surface_mesh
+from .gpu_bridge import GpuWrap, make_grid_spec
 from .compute import (
     _EVAL_CHUNK,
     _CMP,
@@ -49,6 +51,41 @@ from .compute import (
 # Grid density for surfaces: coarse while dragging, fine when resting.
 GRID_COARSE = 128
 GRID_FINE = 384
+
+# Variables of the explicit surfaces ``z = f(x, y)`` and friends (phase
+# 12c): the ones the GPU shader can take (only ``x``, ``y``, ``z``).
+_SURFACE_VARS = {
+    LineKind.SURFACE_Z: ("x", "y"),
+    LineKind.SURFACE_Y: ("x", "z"),
+    LineKind.SURFACE_X: ("y", "z"),
+}
+
+
+def _gpu_surface_fn(
+    info: LineInfo, ws: Workspace, node: Node, gsnap: dict,
+    names: tuple[str, str], cam: View3D, n: int,
+) -> Callable | None:
+    """GPU-wrapped ``f`` of an explicit surface, ``None`` to keep the CPU.
+
+    The shader is compiled from the row as written (before the variables
+    are inlined); precision and point count are gated by :class:`GpuWrap`.
+    """
+    raw = _unwrap_plot_node(ws.value_node(info.id) or info.node)
+    if raw is None:
+        return None
+    spec = make_grid_spec(raw, names, ws)
+    if spec is None:
+        return None
+    axes = tuple(("x", "y", "z").index(name) for name in names)
+    cpu = _grid_fn(node, gsnap, names)
+    bounds = cam.box_limits()
+    limits = max(abs(b) for b in bounds)
+    step = max(
+        (bounds[1] - bounds[0]) / n,
+        (bounds[3] - bounds[2]) / n,
+        (bounds[5] - bounds[4]) / n,
+    )
+    return GpuWrap(spec, cpu, axes, limits, step, recheck=False)
 
 
 @dataclass
@@ -228,24 +265,29 @@ def _mesh_payload(mesh: Implicit3DMesh, half: np.ndarray) -> SurfacePayload:
     )
 
 
-def _surface_position(kind: LineKind, node: Node, gsnap: dict) -> tuple[Callable, tuple[str, str]]:
-    """``position(u, v) -> (X, Y, Z)`` and the names of the parameters."""
+def _surface_position(
+    kind: LineKind, node: Node, gsnap: dict, f: Callable | None = None
+) -> tuple[Callable, tuple[str, str]]:
+    """``position(u, v) -> (X, Y, Z)`` and the names of the parameters.
+
+    ``f`` overrides the two-argument function of the explicit surfaces
+    (phase 12c: the GPU wrapper is built by the caller)."""
     if kind is LineKind.SURFACE_Z:
-        f = _grid_fn(node, gsnap, ("x", "y"))
+        f = f if f is not None else _grid_fn(node, gsnap, ("x", "y"))
 
         def pos(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             return u, v, f(u, v)
 
         return pos, ("x", "y")
     if kind is LineKind.SURFACE_Y:  # y = f(x, z), parameters are (x, z)
-        f = _grid_fn(node, gsnap, ("x", "z"))
+        f = f if f is not None else _grid_fn(node, gsnap, ("x", "z"))
 
         def pos(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             return u, f(u, v), v
 
         return pos, ("x", "z")
     if kind is LineKind.SURFACE_X:  # x = f(y, z), parameters are (y, z)
-        f = _grid_fn(node, gsnap, ("y", "z"))
+        f = f if f is not None else _grid_fn(node, gsnap, ("y", "z"))
 
         def pos(u: np.ndarray, v: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
             return f(u, v), u, v
@@ -388,7 +430,14 @@ def build_job3d(
 
     if kind in (LineKind.SURFACE_Z, LineKind.SURFACE_Y, LineKind.SURFACE_X,
                 LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
-        position, (u_name, _v_name) = _surface_position(kind, node, gsnap)
+        n = GRID_COARSE if coarse else GRID_FINE
+        # Phase 12c: the grid of an explicit surface may run on the GPU
+        # (the shader is compiled from the row as written, interface
+        # thread); bisections and normals stay on the CPU.
+        f_gpu: Callable | None = None
+        if kind in _SURFACE_VARS:
+            f_gpu = _gpu_surface_fn(info, ws, node, gsnap, _SURFACE_VARS[kind], cam, n)
+        position, (u_name, _v_name) = _surface_position(kind, node, gsnap, f=f_gpu)
         if kind in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
             u_lo, u_hi = (cam.xmin, cam.xmax) if u_name == "x" else (cam.ymin, cam.ymax)
             v_lo, v_hi = cam.zmin, cam.zmax
@@ -398,9 +447,10 @@ def build_job3d(
             else:
                 u_lo, u_hi = cam.ymin, cam.ymax
             v_lo, v_hi = (cam.ymin, cam.ymax) if kind is LineKind.SURFACE_Z else (cam.zmin, cam.zmax)
-        n = GRID_COARSE if coarse else GRID_FINE
 
         def compute_surface(cancel: Callable[[], bool]) -> SurfacePayload:
+            if isinstance(f_gpu, GpuWrap):
+                f_gpu.cancel_fn = cancel
             verts, norms, _params, idx = surface_mesh(
                 position, u_lo, u_hi, v_lo, v_hi, n, n, center, half, cancel,
                 clip=clip,
@@ -486,21 +536,40 @@ def _job_implicit3d(
     """``F(x, y, z) = 0``: one marching-tetrahedra mesh, normals from
     the symbolic gradient when it exists (numeric fallback inside the
     sampler)."""
-    node = ws.value_node(info.id) or info.node
-    if node is None:
+    raw = ws.value_node(info.id) or info.node
+    if raw is None:
         return None
-    node = _inline_variables(node, _var_nodes(ws))
+    node = _inline_variables(raw, _var_nodes(ws))
     gsnap = _globals_snapshot(ws)
     eq = _find_equation(node)
     if eq is None:
         return None
     fnode = Binary("-", eq.left, eq.right, eq.start, eq.end)
-    f3 = _grid3_fn(fnode, gsnap, ("x", "y", "z"))
+    f3: Callable = _grid3_fn(fnode, gsnap, ("x", "y", "z"))
+    # Phase 12c: the lattice of F may run on the GPU; the shader comes
+    # from the row as written and the near-zero points are rechecked.
+    eq0 = _find_equation(raw)
+    if eq0 is not None:
+        spec = make_grid_spec(
+            Binary("-", eq0.left, eq0.right, eq0.start, eq0.end),
+            ("x", "y", "z"), ws,
+        )
+        if spec is not None:
+            bounds0 = cam.box_limits()
+            f3 = GpuWrap(
+                spec, f3, (0, 1, 2),
+                max(abs(b) for b in bounds0),
+                max(bounds0[1] - bounds0[0], bounds0[3] - bounds0[2],
+                    bounds0[5] - bounds0[4]) / COARSE_CELLS,
+                recheck=True,
+            )
     grad = _grad_fn(fnode, gsnap, ws)
     bounds = cam.box_limits()
     half = cam.half_extents()
 
     def compute_implicit(cancel: Callable[[], bool]) -> Implicit3DPayload:
+        if isinstance(f3, GpuWrap):
+            f3.cancel_fn = cancel
         mesh = sample_implicit3d(f3, bounds, coarse=coarse, grad=grad, cancel=cancel)
         if mesh.status != "ok":
             return Implicit3DPayload([], None, mesh.status)
@@ -526,14 +595,25 @@ def _job_inequality3d(
     cond_all = _cond3_fn(atomics, gsnap)
     bounds = cam.box_limits()
     half = cam.half_extents()
+    # Phase 12c: the lattice of each F may run on the GPU (the shaders
+    # are compiled here, on the interface thread); the caps and the
+    # condition filters stay on the CPU.
+    limits = max(abs(b) for b in bounds)
+    step = max(bounds[1] - bounds[0], bounds[3] - bounds[2],
+               bounds[5] - bounds[4]) / COARSE_CELLS
     fns: list[tuple[Callable, Callable | None]] = []
     for left, right, _op in atomics:
         fnode = Binary("-", left, right, left.start, right.end)
-        fns.append(
-            (_grid3_fn(fnode, gsnap, ("x", "y", "z")), _grad_fn(fnode, gsnap, ws))
-        )
+        f3: Callable = _grid3_fn(fnode, gsnap, ("x", "y", "z"))
+        spec = make_grid_spec(fnode, ("x", "y", "z"), ws)
+        if spec is not None:
+            f3 = GpuWrap(spec, f3, (0, 1, 2), limits, step, recheck=True)
+        fns.append((f3, _grad_fn(fnode, gsnap, ws)))
 
     def compute_inequality(cancel: Callable[[], bool]) -> Implicit3DPayload:
+        for f3, _grad in fns:
+            if isinstance(f3, GpuWrap):
+                f3.cancel_fn = cancel
         surfaces: list[SurfacePayload] = []
         for i, (f3, grad) in enumerate(fns):
             mesh = sample_implicit3d(f3, bounds, coarse=coarse, grad=grad, cancel=cancel)
