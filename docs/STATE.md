@@ -82,6 +82,13 @@
 - Layout dei binding **esplicito** (binding 0 vista, 1 `params`): senza
   slider il binding `params` resterebbe fuori con `layout="auto"` e il bind
   group verrebbe rifiutato.
+- Uniform dei fill: `color: vec4f` sempre al byte 32 (doppio pad f32),
+  perché un vec4f in uniform richiede allineamento a 16: con `_pad: f32`
+  lo shader leggeva `color.a` da zero e il riempimento era invisibile.
+  Corretto anche `struct U` della maschera CPU (fase 6), stesso difetto.
+- Uno shader di riempimento rifiutato dalla scheda fa ricampionare la riga
+  (callback `region_fill_failed`): la maschera CPU torna al fotogramma
+  successivo, senza intervento dell'utente.
 - Cache pipeline per `(testo, formato)` (l'export usa `rgba8unorm`); i
   rifiuti sono ricordati per solo testo, mai ritentati.
 - Stato «sempre vera/mai vera»: celle da 8 px (4 volte le celle da 2 px),

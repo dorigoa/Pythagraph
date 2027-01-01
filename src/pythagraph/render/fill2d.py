@@ -38,7 +38,9 @@ if TYPE_CHECKING:
     from wgpu.gpu import GPURenderPassEncoder
 
 WGSL = """
-struct U { base: vec2f, slope: vec2f, pad: vec2f, color: vec4f };
+// ``color`` at byte 32: a vec4f in a uniform buffer needs 16-byte alignment
+// (two f32 of padding after the three vec2f), as in the shader fill.
+struct U { base: vec2f, slope: vec2f, pad: vec2f, pad2: vec2f, color: vec4f };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tex: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -153,7 +155,8 @@ class RegionRenderer:
         slot = self._slots[self._index]
         self._index += 1
         data = np.array(
-            [base[0], base[1], slope[0], slope[1], 0.0, 0.0, *color], np.float32
+            [base[0], base[1], slope[0], slope[1], 0.0, 0.0, 0.0, 0.0, *color],
+            np.float32,
         )
         self._device.queue.write_buffer(slot.buffer, 0, data)
         bind_group = self._device.create_bind_group(
@@ -202,11 +205,13 @@ PRECISION_LIMIT = 1e-5
 # Entry point appended to the generated text (runtime + ``fn cond``).
 # ``u`` is the view uniform; ``params`` (binding 1) comes from the runtime.
 FILL_WGSL = """
+// ``color`` must land at byte 32: a vec4f in a uniform buffer needs 16-byte
+// alignment, so the padding is two f32 (8 bytes after the three vec2f).
 struct U {
     center: vec2f,
     step: vec2f,
     screen: vec2f,
-    _pad: f32,
+    _pad: vec2f,
     color: vec4f,
 };
 @group(0) @binding(0) var<uniform> u: U;
@@ -219,7 +224,9 @@ fn vs(@builtin(vertex_index) vi: u32) -> VOut {
     let y = select(-1.0, 1.0, (vi == 2u) || (vi == 3u) || (vi == 5u));
     var o: VOut;
     o.pos = vec4f(x, y, 0.0, 1.0);
-    o.px = (vec2f(x, y) * 0.5f + 0.5f) * u.screen;
+    // Pixel coordinates: row 0 is the top of the screen (NDC y = +1).
+    o.px = vec2f((x * 0.5f + 0.5f) * u.screen.x,
+                 (0.5f - y * 0.5f) * u.screen.y);
     return o;
 }
 
@@ -328,10 +335,12 @@ class ShaderFillRenderer:
                 self._slots.append(_FillUniformSlot(self._device))
             slot = self._slots[self._index]
             self._index += 1
+            # struct U layout: center@0, step@8, screen@16, pad@24,
+            # color@32 (12 float32, 48 bytes).
             view_data = np.array(
                 [
                     center[0], center[1], step[0], step[1],
-                    float(screen[0]), float(screen[1]), 0.0, *color,
+                    float(screen[0]), float(screen[1]), 0.0, 0.0, *color,
                 ],
                 np.float32,
             )

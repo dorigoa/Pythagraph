@@ -251,6 +251,9 @@ class Controller(QtCore.QObject):
         self.canvas.click_fn = self._on_click
         self.canvas.trace_fn = self._on_trace_move
         self.canvas.trace_end_fn = self._on_trace_end
+        # Phase 12b: a refused fill shader means resample, so the CPU
+        # mask takes over without waiting for the next edit.
+        self.canvas.region_fill_failed = self._on_region_fill_failed
         # The 3D camera, like the 2D view, is not a history step: it is
         # stored with the document when saving or switching mode.
 
@@ -401,6 +404,12 @@ class Controller(QtCore.QObject):
         self._region_accel_auto = auto
         self._resample_all()
         self._schedule_emit()
+
+    def _on_region_fill_failed(self) -> None:
+        """The canvas refused a fill shader: resample so the row falls
+        back to the CPU mask (phase 12b, silent recovery)."""
+        if self.doc.mode != "3d":
+            self._resample_all()
 
     def _region_translation(
         self, info: LineInfo

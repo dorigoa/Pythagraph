@@ -159,6 +159,10 @@ class Canvas2D(QRenderWidget):
         self._regions_gpu = RegionRenderer(self._device, self._fmt)
         # Phase 12b: per-pixel fills of the generated inequality conditions.
         self._shader_fills = ShaderFillRenderer(self._device)
+        # Sources whose fill the driver refused; the controller is asked
+        # once per source to resample (the CPU mask takes over).
+        self._fill_failed: set[str] = set()
+        self.region_fill_failed: Callable[[], None] | None = None
         # One r8unorm texture per inequality row, reused across frames.
         self._mask_texs: list[tuple[int, int, wgpu.GPUTexture]] = []
 
@@ -615,7 +619,12 @@ class Canvas2D(QRenderWidget):
                 )
                 if drawn:
                     continue
-                # Refused by the driver: fall through to the CPU paths.
+                # Refused by the driver: fall through to the CPU paths and
+                # ask the controller once to resample with the CPU mask.
+                if spec.shader not in self._fill_failed:
+                    self._fill_failed.add(spec.shader)
+                    if self.region_fill_failed is not None:
+                        self.region_fill_failed()
             if spec.tri is not None and spec.tri.size:
                 pts_px = view.world_to_px(spec.tri.reshape(-1, 2))
                 keep = np.isfinite(pts_px).all(axis=1)
