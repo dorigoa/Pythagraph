@@ -10,7 +10,9 @@
        network is blocked by the Python interceptor instead. -->
   <link rel="stylesheet" href="panel.css">
   <script src="vendor/mathlive/mathlive.min.js"></script>
-  <script src=":/qtwebchannel/qwebchannel.js"></script>
+  <!-- The Qt resource scheme never goes through the network stack, so
+       the Python interceptor does not see it (phase 13b). -->
+  <script src="qrc:/qtwebchannel/qwebchannel.js"></script>
   <script src="panel.js"></script>
 </head>
 <body>

@@ -39,99 +39,95 @@
   `core/latex_lexer.py`+`core/latex_in.py` (LaTeX→AST), correzioni di
   fedeltà a `core/printer.py`, finestra «Formula in LaTeX…» nel menu Aiuto
   (solo verifica: non tocca mai il documento).
+- Fase 13b: pannello visuale (in prova): un solo `QWebEngineView` con
+  MathLive 0.111.4 vendored, schema locale `pythagraph://` con blocco
+  della rete, ponte QWebChannel con revisioni, formule incomplete
+  (`ExpressionItem.latex`), menu Impostazioni → «Editor», `--present
+  bitmap`. Il testo resta l'editor predefinito fino alla 13c.
 
-## Interfacce pubbliche (principali; fase 13a in cima)
+## Interfacce pubbliche (principali; fase 13b in cima)
 
-### core/latex_out.py, core/latex_in.py, core/latex_lexer.py
-- `to_latex(node) -> str`; `parse_latex(text) -> Node` (solleva
-  `MathError`, come `parse`). Testo vuoto → `Empty()`.
-- Il lexer LaTeX produce `Token` con gli offset nel testo LaTeX; comandi
-  noti → `NAME`/`CMD`/`DIFF`/`ROW`/`BEGIN`/`END`; i pedici (`a_{12}`,
-  `\log_{2}`) confluiscono nel nome come nel lexer testuale.
-- `core/lexer.py`: `longest_name` è ora pubblica (la riusa il lexer LaTeX).
+### ui/panel_api.py, ui/web_panel.py, ui/web_scheme.py
+- `PanelApi` (Protocol): tutti i segnali e i metodi che `Controller` e
+  `Controller3D` usano del pannello; `slider_limits` ora porta
+  `(id, value)` (il valore della maniglia, mai letto dal widget).
+- `WebPanel(parent)`: sostituisce `ExpressionPanel` (contratto
+  `PanelApi`). Segnali extra: `command(str)` («undo»/«redo» digitati in
+  un campo) e `web_failed(str)`. Metodi: `theme(nome)`. Metodi di
+  slider, tabelle, intervalli, etichette, opzioni, regressioni, stile e
+  trascinamento: esistono ma non fanno nulla (13c).
+- `web_scheme`: `register_scheme()` (prima della QApplication),
+  `webengine_available()`, `make_scheme_handler()`,
+  `make_network_blocker()`; blocca ogni schema tranne `pythagraph`,
+  `data`, `blob`. `qwebchannel.js` da `qrc:/qtwebchannel/…`.
 
-### ui/latex_dialog.py, ui/controller.py
-- `LatexDialog(initial_text, parent)`: caselle «Testo»/«LaTeX», pulsanti
-  «Testo → LaTeX» e «LaTeX → Testo», riga di esito («Conversione fedele»,
-  «Conversione NON fedele» o il messaggio dell'errore).
-- `Controller.focused_row_text()`: testo dell'ultima riga che ha avuto il
-  fuoco (`panel.last_focus()`), "" se non c'è.
+### core/document.py, core/serialize.py, core/workspace.py
+- `ExpressionItem.latex: str | None`: LaTeX presente solo quando
+  `parse_latex` fallisce; `text` conserva l'ultima formula valida.
+- `serialize`: chiave `latex` scritta solo se presente, in
+  `_EXPRESSION_KEYS`; i file vecchi si aprono come prima.
+- `Workspace.set_line_error(id, error)`: riga in errore senza `parse`;
+  `set_line` lo cancella.
 
-### render/compute.py, ui/gpu_bridge.py (invariati dalla 12c)
-- `GpuCompute(device)`: `rejected(source)`; `evaluate(source, params,
-  coords) -> (n,) float64 | None` (solo thread dell'interfaccia; sentinella
-  `> 1e38` tradotta in `NaN`; layout: 0 punti, 1 params, 2 risultati, 3
-  conteggio).
-- `GpuSpec(source, params)`; `make_grid_spec(node, variables, ws)`;
-  `get_bridge()`; `GpuBridge.evaluate/evaluate_here/close`;
-  `GpuWrap(spec, cpu_fn, arg_axes, limits, step, recheck)`;
-  `set_grid_accel(auto)` / `grid_accel_enabled()`.
+### ui/controller.py, ui/expression_panel.py
+- `Controller.switch_panel(panel)`: sposta i collegamenti del pannello
+  (lista `_panel_links`), risincronizza le righe, senza toccare
+  documento e cronologia.
+- `Controller._on_latex_invalid(id, latex, messaggio)`: `item.latex =
+  latex`; `_push_all` sceglie tra `set_line` e `set_line_error`
+  («Completa la formula», `strings.ROW_INCOMPLETE`).
+- «Riga vuota» = `text == ""` e `latex is None` (`_is_blank`).
+- `ExpressionPanel`: `focused_id`, `open_style`, `format_slider`,
+  `set_slider_playing`, `refresh_table`; tabelle seguite da
+  `focused_id`/`last_focus` come gli editor.
+- `MainWindow(present_method)`: `_set_editor("text"|"visual")`,
+  `_editor_mode()` in QSettings (`ui/editor`), `_on_web_failed`.
+- `Canvas2D`/`Canvas3D(parent, present_method)`: `--present bitmap`.
 
-### codegen/wgsl.py, render/pipeline_cache.py, ui/compute.py, ui/compute3d.py
-- `compile_expr(node, variables, ws) -> CompiledShader | Unsupported`;
-  `uniform_values(compiled, ws)`; variabili del traduttore solo `x,y,z`.
-- `build_job` / `build_job3d`: dentro usano `GpuWrap` per le griglie di
-  `F` e delle superfici esplicite; le shader si compongono qui, sul thread
-  dell'interfaccia, dalla riga com'è scritta.
-
-### ui/controller.py, ui/canvas2d.py
-- `_shutdown()`: chiude il ponte prima di `worker.stop()`;
-  `set_region_accel(auto)`; `check_row_shader`; `focused_row_text()`.
-- `gpu_shader_rejected(source)`; `_render_target(..., target_format)`.
+### render/compute.py, ui/gpu_bridge.py, codegen/, ui/latex_*.py
+- Invariati dalla 12c/13a (vedi commit precedenti).
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13a.
-- (13a) Regola di fedeltà, controllata dalla finestra: `parse_latex(
-  to_latex(n)) == n` e `parse(to_text(n)) == n`; unica eccezione `√x`, che
-  in LaTeX si rilegge `sqrt(x)`.
-- (13a) `printer.py`: `sin(x)^(-1)` si scrive `(sin(x)) ^ (-1)`; una
-  `Derivative` fattore sinistro va tra parentesi; `d/dθ` usa la lettera
-  greca, perché il lexer non riconosce `d/dtheta`.
-- (13a) Corpo di `\sum`/`\prod` e di `\frac{d}{dx}` letto goloso al
-  livello prodotto: parentesi se la precedenza è più bassa, e parentesi
-  esplicite quando somma/derivata sono fattore sinistro (a destra le
-  pare già la precedenza). Corpo di `\int` goloso ma chiuso dalla
-  differenziale allo stesso livello: `\mathrm{d}` se c'è, altrimenti il
-  primo `d` nudo seguito da un nome.
-- (13a) Argomenti nudi prendono un solo elemento (`_argument`): `x^23` è
-  `x^2 \cdot 3`, `\int_0^12x` va da 0 a 1, `x^n(x+1)` è un prodotto.
-- (13a) Il lexer distingue `\{` (visibile) da `{` (gruppo) e `\left|` da
-  `\right|`: senza, `\left|2\left|x\right|\right|` è ambiguo.
-- (13a) Numeri in LaTeX mai in notazione esponenziale:
-  `format(Decimal(repr(v)), "f")` (inf/NaN → `MathError`).
-- (13a) Estremi di somme e integrali in qualunque ordine; `\begin{cases}`
-  con celle «valore & condizione»; `\lbrace…\rbrace` segue le regole del
-  testo (`Restrict`, oppure a tratti se contiene `:`).
-- Solo `x`, `y`, `z` si traducono in WGSL: parametriche `u,v` e
-  cilindriche/sferiche restano su CPU; assi logaritmici escludono le
-  griglie GPU. Lo shader si compila dalla riga com'è scritta, con gli
-  slider congelati quando il job si crea (`GpuSpec.params`).
-- Array storage dimensionati + uniform di conteggio: un solo sentinel
-  `3.0e38` per «non valido». Ponte: risposta ignorata dopo la rinuncia;
-  in chiusura il ponte si chiude prima del lavoratore. wgpu: un buffer
-  `MAP_READ` ammette solo `COPY_DST`; il bind group usa il `bind_layout`
-  della cache. Job superato: `SamplingCancelled`; altri errori → CPU.
-- Vertici, bisezioni e raffinamenti restano su CPU in `float64`: la GPU
-  vede solo la griglia (≥ 100.000 punti, precisione `> 1e-5`).
-- Superfici con bordo del dominio: vertici aggiunti a blocchi in
-  `sampling/surfaces.py`; maglia senza fessure, normali mancanti = media
-  delle facce. Implicite: dopo la GPU si rivalutano su CPU i punti con
-  `|F| < 1e-4 · mediana(|F|)`.
-- `expect_point` restituisce una tupla di coordinate, non un `Value`. Il
-  lavoratore stampa la traccia dei `ValueError`: quelli dell'utente sono
-  `MathError`.
-- (12b) Bordi continui per `<=`/`>=`, tratteggiati 9/6 per `<`/`>`; fill
-  GPU solo per disequazioni generali non log, con `region_precision_ok`.
-  (12a) NaN/inf nel modello WGSL: coppia `vN`/`kN`; oltre 1e30 non valido.
-  (11) Trasmissività in `rgba8unorm`; WBOIT con fallback; normali delle
-  implicite in spazio cubo; taglio restrizioni per bisezione.
+- `main` contiene le fasi 1-13a; il branch `fase-13b` aggiunge la 13b.
+- (13b) Il controller non vede mai i widget del pannello: contratto
+  `PanelApi` in `ui/panel_api.py`; i widget restano dentro i pannelli.
+- (13b) Le formule incomplete vivono in `ExpressionItem.latex` (salvata
+  e annullata con il documento). Il pannello web emette
+  `latex_invalid` **dopo 1 secondo**, così la curva precedente resta;
+  il messaggio «Completa la formula» è un errore forzato del workspace.
+- (13b) Ponte: un solo oggetto QWebChannel (`bridge`); JS→Python con
+  slot tipizzati, Python→JS con `runJavaScript` e
+  `window.pygraphDispatch(JSON)`; ciò che precede `ready()` va in coda.
+- (13b) Revisioni per campo: `changed` porta `rev`; Python lo rimanda
+  nelle `patch` e le aumenta solo quando il contenuto differisce da
+  quello **ricevuto** dalla riga; JS ignora le `patch` più vecchie
+  dell'ultima modifica locale, così il cursore non salta.
+- (13b) Le scritture da Python usano `setValue(…, {silenceNotifications:
+  true})`; `inlineShortcuts` generati da `core/names.py` (funzioni,
+  costanti, greche, `for`, `with`, più sqrt/cbrt/sum/prod/int/abs,
+  `<=`, `>=`, `->`) con `\placeholder{}`, riletto senza placeholder.
+- (13b) Incollato: `parse` in Python; se fallisce il testo torna a
+  MathLive (`insert_raw`). Testo non valido da editor testuale: riga
+  come `<input>` (`changed_text`), che torna campo MathLive quando il
+  testo riscrive valido e perde il fuoco.
+- (13b) Undo/redo dei campi: intercettati in JS in fase di cattura e
+  inviati come `command`, mai la cronologia interna di MathLive.
+- (13b) Schema `pythagraph://` registrato prima della QApplication;
+  percorso normalizzato senza `..`, MIME espliciti; profilo off-the-
+  record (niente disco), download ignorati, menu contestuale disattivato.
+- (13a) e precedenti: vedi commit; regola di fedeltà
+  `parse_latex(to_latex(n)) == n` ed errori `MathError` in italiano.
 
 ## Problemi noti
 
-- Mancano la 13b (pannello web con l'editor visuale) e la 13c (pannello
-  completo): «Formula in LaTeX…» è solo un controllo. `latex_in.py` (~970
-  righe) ripete la grammatica di `parser.py`: sintassi nuova in entrambi.
+- La 13b è «in prova»: nel pannello visuale mancano slider, tabelle
+  (riga bloccata «Tabella: usa l'editor di testo»), intervalli,
+  etichette, opzioni, regressioni, pulsanti «crea slider», stile,
+  trascinamento — arrivano con la 13c. `latex_in.py` (~970 righe)
+  ripete la grammatica di `parser.py`.
+- Se la pagina non arriva a `ready()` in 10 s o il processo web muore,
+  si torna al testo con un avviso (l'impostazione resta «visuale»).
 - Le curve 2D/3D restano su CPU: solo griglie e riempimenti passano da GPU.
 - Parametriche e coordinate cilindriche/sferiche non si traducono in WGSL;
   `compile_expr` gira al thread dell'interfaccia a ogni ricampionamento.
@@ -147,4 +143,4 @@
   Le equazioni implicite usano sempre opacità 0,55. Coperchi delle
   disequazioni 3D a griglia fissa: bordi un po' rugosi. STL senza verifica
   di manifold; funzioni con `z` in liste restano `IMPLICIT_3D`.
-  `controller.py` ~2510 righe e `compute.py` ~1110: da dividere.
+  `controller.py` ~2560 righe e `compute.py` ~1110: da dividere.

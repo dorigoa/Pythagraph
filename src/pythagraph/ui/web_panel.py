@@ -261,7 +261,9 @@ class WebPanel(QtWidgets.QWidget):
             self._page.runJavaScript(script)
         self._pending.clear()
 
-    def _on_process_terminated(self, _status: object, _code: int) -> None:
+    def _on_process_terminated(self, status: object, _code: int) -> None:
+        if getattr(status, "name", "") == "NormalTerminationStatus":
+            return  # the page is being destroyed: not a failure
         self.web_failed.emit(strings.WEB_FAILED_TEXT)
 
     def theme(self, name: str) -> None:
