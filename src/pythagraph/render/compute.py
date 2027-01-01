@@ -45,7 +45,8 @@ fn main(@builtin(global_invocation_id) gid: vec3u) {
     if (i >= cnt.n) { return; }
     let p = pts[i];
     let r = f(p.x, p.y, p.z);
-    res[i] = select(3.0e38f, r.x, r.y);
+    // r = (value, validity as 0.0 or 1.0): ``select`` wants a bool.
+    res[i] = select(3.0e38f, r.x, r.y > 0.5f);
 }
 """
 
@@ -75,7 +76,14 @@ class GpuCompute:
         self._res = device.create_buffer(
             label="compute-res",
             size=self._cap * 4,
-            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.MAP_READ,
+            usage=wgpu.BufferUsage.STORAGE | wgpu.BufferUsage.COPY_SRC,
+        )
+        # MAP_READ only goes together with COPY_DST: a storage buffer
+        # cannot be mapped, its content is copied here and read.
+        self._read = device.create_buffer(
+            label="compute-read",
+            size=self._cap * 4,
+            usage=wgpu.BufferUsage.COPY_DST | wgpu.BufferUsage.MAP_READ,
         )
         # params: array<vec4f, 16> (codegen/runtime.py), 64 slider floats.
         self._params = device.create_buffer(
@@ -122,7 +130,7 @@ class GpuCompute:
         self, source: str, params: Sequence[float], coords: np.ndarray,
         out: np.ndarray,
     ) -> None:
-        pipeline, pipeline_layout = self._bundle(source)
+        pipeline, bind_layout = self._bundle(source)
         n = int(coords.shape[0])
         pts = np.zeros((n, 4), dtype=np.float32)
         pts[:, :3] = coords
@@ -136,7 +144,7 @@ class GpuCompute:
             self._count, 0, np.array([n], dtype=np.uint32)
         )
         bind_group = self._device.create_bind_group(
-            layout=pipeline_layout.get_bind_group_layout(0),
+            layout=bind_layout,
             entries=[
                 {"binding": 0, "resource": {"buffer": self._pts}},
                 {"binding": 1, "resource": {"buffer": self._params}},
@@ -150,18 +158,18 @@ class GpuCompute:
         cp.set_bind_group(0, bind_group)
         cp.dispatch_workgroups((n + WORKGROUP - 1) // WORKGROUP)
         cp.end()
+        enc.copy_buffer_to_buffer(self._res, 0, self._read, 0, n * 4)
         self._device.queue.submit([enc.finish()])
         # Read with MAP_READ, like ``render_texture`` in ui/canvas3d_gpu.
-        self._res.map_sync("READ")
+        self._read.map_sync("READ", 0, n * 4)
         try:
-            raw = bytes(self._res.read_mapped())
+            raw = bytes(self._read.read_mapped(0, n * 4))
         finally:
-            self._res.unmap()
-        vals = np.frombuffer(raw, dtype=np.float32)
-        out[:] = vals[:n]
+            self._read.unmap()
+        out[:] = np.frombuffer(raw, dtype=np.float32)
 
     def _bundle(self, source: str) -> tuple:
-        """Shader module, explicit layout and pipeline for one text."""
+        """``(pipeline, bind group layout)`` for one text."""
         device = self._device
         code = source + _ENTRY.replace("@CAP@", str(self._cap))
         key = (code, "compute")  # pseudo-format: the cache is shared
@@ -191,5 +199,5 @@ class GpuCompute:
             layout=pipeline_layout,
             compute={"module": module, "entry_point": "main"},
         )
-        self._cache.put(key, (pipeline, pipeline_layout))
-        return (pipeline, pipeline_layout)
+        self._cache.put(key, (pipeline, bind_layout))
+        return (pipeline, bind_layout)

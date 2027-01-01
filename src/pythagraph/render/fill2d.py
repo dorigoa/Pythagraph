@@ -330,7 +330,7 @@ class ShaderFillRenderer:
                 self._cache.reject(source)
                 return False
             self._cache.put(key, bundle)
-        pipeline, pipeline_layout = bundle
+        pipeline, bind_layout = bundle
         try:
             if len(self._slots) <= self._index:
                 self._slots.append(_FillUniformSlot(self._device))
@@ -352,7 +352,7 @@ class ShaderFillRenderer:
                 param_data[:count] = np.asarray(params[:count], np.float32)
             self._device.queue.write_buffer(slot.params, 0, param_data)
             bind_group = self._device.create_bind_group(
-                layout=pipeline_layout.get_bind_group_layout(0),
+                layout=bind_layout,
                 entries=[
                     {"binding": 0, "resource": {"buffer": slot.view}},
                     {"binding": 1, "resource": {"buffer": slot.params}},
@@ -369,7 +369,7 @@ class ShaderFillRenderer:
         return True
 
     def _build(self, source: str, target_format: str) -> tuple:
-        """Shader module, explicit layout and pipeline for one text."""
+        """``(pipeline, bind group layout)`` for one text."""
         device = self._device
         module = device.create_shader_module(
             label="fill2d-cond", code=source + FILL_WGSL
@@ -400,4 +400,4 @@ class ShaderFillRenderer:
                              "blend": {"color": comp, "alpha": comp}}],
             },
         )
-        return (pipeline, pipeline_layout)
+        return (pipeline, bind_layout)

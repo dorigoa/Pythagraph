@@ -97,7 +97,14 @@
   ponte si chiude prima di fermare il lavoratore, che così si sblocca.
 - Implicite: dopo la GPU si rivalutano su CPU i punti non validi e con
   `|F| < 1e-4 · mediana(|F|)`: in `float32` il segno vicino alla
-  superficie può essere sbagliato e aprire buchi.
+  superficie può essere sbagliato e aprire buchi. La mediana è quella della
+  prima griglia del job: nei raffinamenti tutti i punti sono vicini a zero.
+- wgpu: un buffer `MAP_READ` ammette solo `COPY_DST`, quindi i risultati si
+  copiano prima di leggerli; il bind group usa il `bind_layout` tenuto in
+  cache (`GPUPipelineLayout` non ha `get_bind_group_layout`). Fino a questa
+  correzione anche il riempimento 12b ripiegava sempre sulla maschera CPU.
+- Job superato o applicazione in chiusura: `GpuWrap` solleva
+  `SamplingCancelled`; ogni altro errore della GPU ripiega sulla CPU.
 - Vertici, bisezioni e raffinamenti restano su CPU in `float64`: la GPU
   vede solo la griglia (≥ 100.000 punti, precisione `> 1e-5`).
 - (12b) Bordi continui per `<=`/`>=`, tratteggiati 9/6 per `<`/`>`;

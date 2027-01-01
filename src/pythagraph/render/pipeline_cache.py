@@ -16,7 +16,7 @@ from typing import Any
 
 MAX_PIPELINES = 128
 
-# (shader text, target format) -> (pipeline, pipeline layout)
+# (shader text, target format) -> (pipeline, bind group layout)
 CacheKey = tuple[str, str]
 
 

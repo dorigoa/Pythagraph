@@ -2201,8 +2201,9 @@ class Controller(QtCore.QObject):
             )
             return
         gsnap = _globals_snapshot(self.ws)
+        cpu_node = _inline_variables(node, _var_nodes(self.ws))
         cpu_vals = np.asarray(
-            _grid3_fn(node, gsnap, ("x", "y", "z"))(
+            _grid3_fn(cpu_node, gsnap, ("x", "y", "z"))(
                 coords[:, 0], coords[:, 1], coords[:, 2]
             ),
             dtype=np.float64,
@@ -2218,7 +2219,7 @@ class Controller(QtCore.QObject):
             else 0.0
         )
         extra = strings.SHADER_GPU_DIFF.format(
-            err=self._format_number(err), one=one_side
+            err=f"{err:.1e}", one=one_side  # float32: around 1e-7
         )
         self._show_shader_text(win, compiled.source, strings.SHADER_OK, extra)
 

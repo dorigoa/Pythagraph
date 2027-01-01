@@ -790,7 +790,12 @@ def build_job(
         grid_limits = max(abs(xmin), abs(ymin), abs(xmax), abs(ymax))
         grid_step = min(sx, sy) * target_px
         border_specs: list[GpuSpec | None] = []
-        for left, right, _op in atomics:
+        # ``atomics`` has the sliders already replaced by numbers: its text
+        # would change, and be compiled again, at every slider step.
+        written = _atomic_comparisons([info.node]) if info.node is not None else []
+        if len(written) != len(atomics):
+            written = atomics
+        for left, right, _op in written:
             spec = None
             if not (log_x or log_y):
                 spec = make_grid_spec(

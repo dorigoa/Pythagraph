@@ -19,8 +19,10 @@ otherwise (vertices, bisections and refinements stay on the CPU in
 from __future__ import annotations
 
 import math
+import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
@@ -31,6 +33,7 @@ from ..codegen.wgsl import Unsupported, compile_expr, uniform_values
 from ..core.workspace import Workspace
 from ..render.compute import GpuCompute
 from ..render.gpu import get_adapter, get_device
+from ..sampling.adaptive import SamplingCancelled
 
 MIN_POINTS_GPU = 100_000  # below it the transfer costs more than the math
 BLOCK_POINTS = 250_000  # max points per request, to keep the UI fluid
@@ -85,7 +88,7 @@ def make_grid_spec(
 # -- thread handoff ----------------------------------------------------------
 
 
-@dataclass
+@dataclass(eq=False)  # compared by identity: requests live in a set
 class _Request:
     source: str
     params: tuple[float, ...]
@@ -103,18 +106,24 @@ class _Executor(QtCore.QObject):
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self._compute: GpuCompute | None = None
+        self._broken = False
         self._pending: set[_Request] = set()
         self._lock = threading.Lock()
         self._closed = False
-        self.request.connect(self._run)
+        # Always queued: the worker emits, the interface thread executes.
+        self.request.connect(
+            self._run, QtCore.Qt.ConnectionType.QueuedConnection
+        )
 
     def compute(self) -> GpuCompute | None:
-        """The device-backed evaluator, created on first use."""
-        if self._compute is None:
+        """The device-backed evaluator, created on first use; a failure
+        is reported once and never retried."""
+        if self._compute is None and not self._broken:
             try:
                 self._compute = GpuCompute(get_device())
-            except Exception:
-                return None
+            except Exception as exc:
+                self._broken = True
+                print(f"compute: GPU non utilizzabile ({exc})", file=sys.stderr)
         return self._compute
 
     @property
@@ -134,12 +143,13 @@ class _Executor(QtCore.QObject):
             self._pending.add(req)
         self.request.emit(req)
 
+    @QtCore.Slot(object)
     def _run(self, req: _Request) -> None:
         """Interface thread: run unless abandoned or closed."""
         with self._lock:
+            self._pending.discard(req)
             if self._closed or req.abandoned:
                 return
-            self._pending.discard(req)
         try:
             comp = self.compute()
             req.result = (
@@ -148,8 +158,6 @@ class _Executor(QtCore.QObject):
                 else None
             )
         except Exception:  # a broken row must never kill the event loop
-            import traceback
-
             traceback.print_exc()
             req.result = None
         req.done.set()
@@ -163,8 +171,8 @@ class _Executor(QtCore.QObject):
 
     def abort(self) -> None:
         """Application closing: wake every waiter, refuse new requests."""
-        self._closed = True
         with self._lock:
+            self._closed = True
             pending = list(self._pending)
             self._pending.clear()
         for req in pending:
@@ -255,7 +263,10 @@ class GpuWrap:
     failure go to the CPU function; the caller does not notice.  With
     ``recheck`` (implicit rows) the points the GPU left invalid or close
     to zero are re-evaluated on the CPU: in ``float32`` the sign of ``F``
-    near the surface can be wrong and open holes.
+    near the surface can be wrong and open holes.  "Close to zero" is
+    measured on the first grid of the job: the later calls (refinements,
+    crossings) only see points near the surface, and their own median
+    would leave nothing to recheck.
     """
 
     def __init__(
@@ -271,6 +282,7 @@ class GpuWrap:
         self._cpu = cpu_fn
         self._axes = tuple(arg_axes)
         self._recheck = recheck
+        self._scale: float | None = None  # median |F| on the first grid
         #: Set by the job closure so a superseded job stops waiting.
         self.cancel_fn: Callable[[], bool] | None = None
         if limits > 0.0 and not math.isfinite(step):
@@ -284,34 +296,45 @@ class GpuWrap:
         arrays = [np.asarray(a, dtype=np.float64) for a in args]
         first = arrays[0]
         if not self._ok or first.size < MIN_POINTS_GPU:
-            return self._cpu(*args)
+            return self._on_cpu(args)
         n = int(first.size)
         coords = np.zeros((n, 3), dtype=np.float64)
         for k, arr in enumerate(arrays):
             coords[:, self._axes[k]] = arr.reshape(-1)
-        out = np.empty(n, dtype=np.float64)
         bridge = get_bridge()
-        for start in range(0, n, BLOCK_POINTS):
-            if self.cancel_fn is not None and self.cancel_fn():
-                return self._cpu(*args)
-            stop = min(start + BLOCK_POINTS, n)
-            vals = bridge.evaluate(
-                self._spec.source, self._spec.params, coords[start:stop],
-                self.cancel_fn,
+        try:
+            out = bridge.evaluate(
+                self._spec.source, self._spec.params, coords, self.cancel_fn
             )
-            if vals is None:
-                return self._cpu(*args)
-            out[start:stop] = vals
+        except Exception:  # a broken handoff must not lose the row
+            traceback.print_exc()
+            out = None
+        if out is None:
+            # Superseded job or closing application: no CPU work for a
+            # result nobody waits for.
+            if bridge.closed or (self.cancel_fn is not None and self.cancel_fn()):
+                raise SamplingCancelled
+            return self._on_cpu(args)
         if self._recheck:
+            self._set_scale(out)
             self._recheck_cpu(arrays, out)
         return out.reshape(first.shape)
 
+    def _on_cpu(self, args: tuple[np.ndarray, ...]) -> np.ndarray:
+        out = self._cpu(*args)
+        if self._recheck:
+            self._set_scale(out)
+        return out
+
+    def _set_scale(self, values: np.ndarray) -> None:
+        """Remember the size of ``F`` over the view, on the first call."""
+        if self._scale is None:
+            finite = np.abs(values[np.isfinite(values)])
+            self._scale = float(np.median(finite)) if finite.size else 0.0
+
     def _recheck_cpu(self, arrays: list[np.ndarray], out: np.ndarray) -> None:
         """CPU re-evaluation of the invalid and near-zero points."""
-        fin = np.isfinite(out)
-        vals = out[fin]
-        med = float(np.median(np.abs(vals))) if vals.size else 0.0
-        bad = ~fin | (np.abs(out) < RECHECK_REL * med)
+        bad = ~np.isfinite(out) | (np.abs(out) < RECHECK_REL * (self._scale or 0.0))
         if not bad.any():
             return
         with np.errstate(all="ignore"):

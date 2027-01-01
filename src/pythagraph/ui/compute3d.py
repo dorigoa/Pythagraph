@@ -34,7 +34,7 @@ from ..sampling.implicit3d import (
     sample_implicit3d,
 )
 from ..sampling.surfaces import SurfaceCancelled, sample_curve3d, surface_mesh
-from .gpu_bridge import GpuWrap, make_grid_spec
+from .gpu_bridge import MIN_POINTS_GPU, GpuWrap, make_grid_spec
 from .compute import (
     _EVAL_CHUNK,
     _CMP,
@@ -70,6 +70,8 @@ def _gpu_surface_fn(
     The shader is compiled from the row as written (before the variables
     are inlined); precision and point count are gated by :class:`GpuWrap`.
     """
+    if n * n < MIN_POINTS_GPU:
+        return None  # coarse grid: always on the CPU, nothing to compile
     raw = _unwrap_plot_node(ws.value_node(info.id) or info.node)
     if raw is None:
         return None
