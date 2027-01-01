@@ -283,6 +283,10 @@ class MainWindow(QtWidgets.QMainWindow):
             )
         theme_menu.addActions(group.actions())
 
+        help_menu = menu_bar.addMenu(strings.MENU_HELP)
+        shader_action = help_menu.addAction(strings.HELP_ROW_SHADER)
+        shader_action.triggered.connect(self.controller.check_row_shader)
+
     # -- plane / space mode ---------------------------------------------------------------
 
     def _on_mode(self, mode: str) -> None:

@@ -17,13 +17,20 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 import time
 
 import numpy as np
-from PySide6 import QtCore
+from PySide6 import QtCore, QtWidgets
 
+from ..codegen.wgsl import (
+    CompiledShader,
+    Unsupported,
+    compile_condition,
+    compile_expr,
+)
 from ..core import builtins
-from ..core.ast import Equation, Name, Node, Num, Point, Regression, Unary
+from ..core.ast import Equation, Name, Node, Num, Point, Regression, Restrict, Unary
 from ..core.classify import LineKind
 from ..core.document import (
     Document,
@@ -51,6 +58,8 @@ from ..core.values import (
 from ..core.workspace import LineInfo, Workspace
 from ..render import grid2d
 from ..render.fill2d import RegionSpec
+from ..render.gpu import get_adapter, get_device
+from ..render.shader_check import check_shader
 from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..render.scene2d import SceneOptions
@@ -63,6 +72,7 @@ from .controller3d import DRAWABLE3D, Controller3D
 from .compute import (
     FEATURE_ID_BASE,
     ComputeWorker,
+    _atomic_comparisons,
     CurveResult,
     ImplicitResult,
     PointResult,
@@ -1843,6 +1853,110 @@ class Controller(QtCore.QObject):
 
     # -- data for the export dialogs (phase 8) -----------------------------------
 
+    # -- GPU translation of the focused row (phase 12a) ------------------------
+
+    def check_row_shader(self) -> None:
+        """Aiuto → «Calcolo della riga…»: translate the last focused row.
+
+        Shows whether the row is translatable for the GPU (with the WGSL
+        text), computed on CPU (with the reason), or refused by the driver.
+        """
+        parent = self.parent()
+        win = parent if isinstance(parent, QtWidgets.QWidget) else None
+        row_id = self.panel.last_focus()
+        info = self.ws.info(row_id) if row_id is not None else None
+        if info is None or info.node is None:
+            QtWidgets.QMessageBox.information(win, strings.SHADER_DIALOG_TITLE, strings.SHADER_NO_ROW)
+            return
+        if info.error is not None:
+            QtWidgets.QMessageBox.information(
+                win,
+                strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + info.error.message,
+            )
+            return
+        target = self._shader_target(info)
+        if target is None:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE, strings.SHADER_CPU_ROW
+            )
+            return
+        node, variables, condition = target
+        if condition:
+            compiled = compile_condition(_atomic_comparisons([node]), variables, self.ws)
+        else:
+            compiled = compile_expr(node, variables, self.ws)
+        if isinstance(compiled, Unsupported):
+            QtWidgets.QMessageBox.information(
+                win,
+                strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_CPU + compiled.reason,
+            )
+            return
+        assert isinstance(compiled, CompiledShader)
+        if get_adapter() is None:
+            QtWidgets.QMessageBox.warning(
+                win, strings.SHADER_DIALOG_TITLE, strings.ERROR_NO_GPU
+            )
+            return
+        error = check_shader(get_device(), compiled.source)
+        if error is not None:
+            print(compiled.source, file=sys.stderr)
+            QtWidgets.QMessageBox.warning(
+                win,
+                strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_REJECTED + "\n\n" + error,
+            )
+            return
+        self._show_shader_text(win, compiled.source)
+
+    def _shader_target(
+        self, info: LineInfo
+    ) -> tuple[Node, tuple[str, ...], bool] | None:
+        """``(node, variables, is_condition)`` of the accepted row kinds.
+
+        Accepted: ``y = f(x)``, ``z = f(x, y)``, implicit 2D and 3D, 2D
+        inequalities.  ``None`` means the row always stays on the CPU.
+        """
+        node, restrictions = _unwrap_restrict(info.node)
+        kind = info.kind
+        if kind is LineKind.EXPLICIT_Y:
+            if isinstance(node, Equation) and isinstance(node.left, Name) and node.left.name == "y":
+                return (_rebuild_restrict(node.right, restrictions), ("x",), False)
+        elif kind is LineKind.SURFACE_Z:
+            if isinstance(node, Equation) and isinstance(node.left, Name) and node.left.name == "z":
+                return (_rebuild_restrict(node.right, restrictions), ("x", "y"), False)
+        elif kind is LineKind.IMPLICIT:
+            return (_rebuild_restrict(node, restrictions), ("x", "y"), False)
+        elif kind is LineKind.IMPLICIT_3D:
+            return (_rebuild_restrict(node, restrictions), ("x", "y", "z"), False)
+        elif kind is LineKind.INEQUALITY:
+            return (node, ("x", "y"), True)
+        return None
+
+    def _show_shader_text(self, win: QtWidgets.QWidget | None, source: str) -> None:
+        dialog = QtWidgets.QDialog(win)
+        dialog.setWindowTitle(strings.SHADER_DIALOG_TITLE)
+        dialog.resize(760, 520)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        title = QtWidgets.QLabel(strings.SHADER_OK)
+        font = title.font()
+        font.setBold(True)
+        title.setFont(font)
+        layout.addWidget(title)
+        text = QtWidgets.QPlainTextEdit(dialog)
+        text.setReadOnly(True)
+        text.setPlainText(source)
+        text.setLineWrapMode(QtWidgets.QPlainTextEdit.LineWrapMode.NoWrap)
+        layout.addWidget(text, 1)
+        button_row = QtWidgets.QHBoxLayout()
+        button_row.addStretch(1)
+        close = QtWidgets.QPushButton(strings.SHADER_CLOSE)
+        close.clicked.connect(dialog.accept)
+        button_row.addWidget(close)
+        layout.addLayout(button_row)
+        dialog.exec()
+
     def export_data(self) -> dict:
         """Current geometry in draw order, for the SVG writer."""
         order = self._draw_order()
@@ -1903,6 +2017,22 @@ class Controller(QtCore.QObject):
                 lines.append(f"{x:.10g},{y:.10g}")
             lines.append("")  # blank line between polylines
         return "\n".join(lines) + "\n"
+
+
+def _unwrap_restrict(node: Node) -> tuple[Node, list[Node]]:
+    """``(inner, conditions)`` stripping the ``{ ... }`` wrappers."""
+    conditions: list[Node] = []
+    while isinstance(node, Restrict):
+        conditions.append(node.condition)
+        node = node.expr
+    return node, list(reversed(conditions))
+
+
+def _rebuild_restrict(node: Node, conditions: list[Node]) -> Node:
+    """Wrap ``node`` again in its restrictions, innermost first."""
+    for condition in conditions:
+        node = Restrict(expr=node, condition=condition)
+    return node
 
 
 def _positive_value(text: str) -> float | None:

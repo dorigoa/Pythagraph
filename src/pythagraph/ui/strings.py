@@ -215,6 +215,17 @@ SET_WIDTH_SCALE = "Spessore delle linee"
 SET_CLOSE = "Chiudi"
 SET_OK = "Applica"
 
+# -- GPU translation of the focused row (phase 12a) -----------------------------
+MENU_HELP = "&Aiuto"
+HELP_ROW_SHADER = "Calcolo della riga…"
+SHADER_DIALOG_TITLE = "Calcolo della riga"
+SHADER_OK = "Traducibile per la GPU"
+SHADER_CPU = "Calcolata su CPU: "
+SHADER_REJECTED = "Shader rifiutato dalla scheda"
+SHADER_CPU_ROW = "Questo tipo di riga si calcola sempre su CPU"
+SHADER_NO_ROW = "Fai clic prima su una riga del pannello."
+SHADER_CLOSE = "Chiudi"
+
 ERROR_NO_GPU = (
     "Impossibile avviare la grafica: la scheda video o i driver GPU non sono "
     "disponibili.\n\nProva ad aggiornare i driver della scheda video, poi "

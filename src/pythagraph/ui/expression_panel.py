@@ -59,6 +59,10 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         self._rows: dict[int, ExpressionRow] = {}
         self._order: list[int] = []
+        # Phase 12a: the row whose editor had focus most recently, for the
+        # "Calcolo della riga…" action of the Aiuto menu.
+        self._last_focus: int | None = None
+        self._watched: dict[int, QtWidgets.QWidget] = {}
         # QAbstractScrollArea::setWidget installs the scroll area as event
         # filter on the widget: all attributes used by eventFilter must
         # already exist before the call.
@@ -80,6 +84,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         for id in [i for i in self._order if i not in wanted]:
             row = self._rows.pop(id)
             self._rows_layout.removeWidget(row)
+            self._watched.pop(id, None)
+            if self._last_focus == id:
+                self._last_focus = None
             row.deleteLater()
         index = 0
         for item in items:
@@ -144,6 +151,12 @@ class ExpressionPanel(QtWidgets.QScrollArea):
             lambda s, j, f, i=id: self.point_options_changed.emit(i, s, j, f)
         )
         row.regression_residuals.connect(lambda i=id: self.regression_residuals.emit(i))
+        # Remember which row had focus last: the editor widget of a future
+        # implementation may not be a QWidget, so check before watching.
+        editor = getattr(row, "_editor", None)
+        if isinstance(editor, QtWidgets.QWidget):
+            self._watched[id] = editor
+            editor.installEventFilter(self)
         return row
 
     def _on_drop(self, source: int, target: int, before: bool) -> None:
@@ -239,7 +252,16 @@ class ExpressionPanel(QtWidgets.QScrollArea):
 
     # -- drop on empty space: append at the end -------------------------------
 
+    def last_focus(self) -> int | None:
+        """Id of the row whose editor had focus most recently."""
+        return self._last_focus
+
     def eventFilter(self, watched: QtCore.QObject, event: QtCore.QEvent) -> bool:
+        if event.type() == QtCore.QEvent.Type.FocusIn:
+            for row_id, widget in self._watched.items():
+                if widget is watched:
+                    self._last_focus = row_id
+                    break
         if watched is self._body and event.type() in (
             QtCore.QEvent.Type.DragEnter,
             QtCore.QEvent.Type.DragMove,
