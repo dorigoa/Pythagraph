@@ -39,7 +39,13 @@ import json
 
 from PySide6 import QtCore, QtWidgets
 
-from ..core.document import Item, LineStyle, SliderSpec, TableItem
+from ..core.document import (
+    ExpressionItem,
+    Item,
+    LineStyle,
+    SliderSpec,
+    TableItem,
+)
 from ..core.errors import MathError
 from ..core.latex_in import parse_latex
 from ..core.latex_out import _FUNC_COMMANDS, to_latex  # noqa: PLC2701

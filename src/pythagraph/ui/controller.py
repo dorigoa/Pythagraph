@@ -249,32 +249,38 @@ class Controller(QtCore.QObject):
     # -- wiring -----------------------------------------------------------------
 
     def _wire(self) -> None:
+        # Every panel connection lives in one list: switch_panel (phase
+        # 13b, Impostazioni → «Editor») moves them to the new panel.
         p = self.panel
-        p.text_changed.connect(self._on_text)
-        p.line_enter.connect(self._on_enter)
-        p.line_backspace_empty.connect(self._on_delete)
-        p.line_delete.connect(self._on_delete)
-        p.visibility_toggled.connect(self._on_visibility)
-        p.style_requested.connect(self._on_style_requested)
-        p.style_applied.connect(self._on_style_applied)
-        p.create_slider.connect(self._on_create_slider)
-        p.order_changed.connect(self._on_order_changed)
-        p.slider_value.connect(self._on_slider_value)
-        p.slider_limits.connect(self._on_slider_limits)  # (id, value)
-        p.slider_play.connect(self._on_slider_play)
-        p.slider_mode.connect(self._on_slider_mode)
-        p.slider_speed.connect(self._on_slider_speed)
-        p.t_range_changed.connect(self._on_t_range)
-        p.uv_range_changed.connect(self._on_uv_range)
-        p.surface_options_changed.connect(self._on_surface_options)
-        p.label_changed.connect(self._on_label)
-        p.point_options_changed.connect(self._on_point_options)
-        p.table_changed.connect(self._on_table_changed)
-        p.regression_residuals.connect(self._on_residuals)
-        p.slider_drag.connect(self._on_slider_drag)
-        # Phase 13b: only the visual panel emits it, one second after a
-        # LaTeX formula stopped parsing.
-        p.latex_invalid.connect(self._on_latex_invalid)
+        self._panel_links: list[tuple[object, Callable]] = [
+            (p.text_changed, self._on_text),
+            (p.line_enter, self._on_enter),
+            (p.line_backspace_empty, self._on_delete),
+            (p.line_delete, self._on_delete),
+            (p.visibility_toggled, self._on_visibility),
+            (p.style_requested, self._on_style_requested),
+            (p.style_applied, self._on_style_applied),
+            (p.create_slider, self._on_create_slider),
+            (p.order_changed, self._on_order_changed),
+            (p.slider_value, self._on_slider_value),
+            (p.slider_limits, self._on_slider_limits),  # (id, value)
+            (p.slider_play, self._on_slider_play),
+            (p.slider_mode, self._on_slider_mode),
+            (p.slider_speed, self._on_slider_speed),
+            (p.t_range_changed, self._on_t_range),
+            (p.uv_range_changed, self._on_uv_range),
+            (p.surface_options_changed, self._on_surface_options),
+            (p.label_changed, self._on_label),
+            (p.point_options_changed, self._on_point_options),
+            (p.table_changed, self._on_table_changed),
+            (p.regression_residuals, self._on_residuals),
+            (p.slider_drag, self._on_slider_drag),
+            # Phase 13b: only the visual panel emits it, one second after
+            # a LaTeX formula stopped parsing.
+            (p.latex_invalid, self._on_latex_invalid),
+        ]
+        for signal, slot in self._panel_links:
+            signal.connect(slot)  # type: ignore[union-attr]
         self.canvas.view_changed.connect(self._on_view_changed)
         self.canvas.handle_grabbed.connect(self._on_handle_grabbed)
         self.canvas.handle_moved.connect(self._on_handle_moved)
@@ -288,6 +294,25 @@ class Controller(QtCore.QObject):
         self.canvas.region_fill_failed = self._on_region_fill_failed
         # The 3D camera, like the 2D view, is not a history step: it is
         # stored with the document when saving or switching mode.
+
+    def switch_panel(self, panel: PanelApi) -> None:
+        """Impostazioni → «Editor» (phase 13b): replace the panel widget.
+
+        The document and the history are untouched; the new panel is fed
+        the rows and the workspace is refreshed, so a row left with an
+        unfinished LaTeX formula shows its last valid text again."""
+        for signal, slot in self._panel_links:
+            try:
+                signal.disconnect(slot)  # type: ignore[union-attr]
+            except (RuntimeError, TypeError):
+                pass  # never connected: nothing to move
+        self.panel = panel
+        for signal, slot in self._panel_links:
+            signal.connect(slot)  # type: ignore[union-attr]
+        if self._c3d is not None:
+            self._c3d.panel = panel
+        panel.sync_rows(self.doc.items)
+        self._sync_timer.start(DEBOUNCE_MS)
 
     def start(self) -> None:
         """Push the initial document into the workspace and draw."""

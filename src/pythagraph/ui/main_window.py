@@ -9,9 +9,9 @@ import os
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core import serialize
-from ..core.document import Document
+from ..core.document import Document, ExpressionItem
 from ..core.workspace import Workspace
-from . import export, strings, theme
+from . import export, strings, theme, web_scheme
 from .canvas2d import Canvas2D
 from .canvas3d import Canvas3D
 from .controller import Controller
@@ -27,7 +27,7 @@ _AUTOSAVE_MS = 30_000
 class MainWindow(QtWidgets.QMainWindow):
     """Top level window of the application."""
 
-    def __init__(self) -> None:
+    def __init__(self, present_method: str | None = None) -> None:
         super().__init__()
         self.setWindowTitle(strings.APP_TITLE)
         self.resize(1100, 680)
@@ -38,16 +38,19 @@ class MainWindow(QtWidgets.QMainWindow):
 
         app = QtWidgets.QApplication.instance()
         dark = theme.apply_theme(app, self._theme_mode()) if app else False
+        self._dark = dark
 
         expanding = QtWidgets.QSizePolicy.Policy.Expanding
 
-        self.canvas = Canvas2D(self)
+        # Phase 13b: ``--present bitmap`` for the systems where the
+        # picture next to Qt WebEngine comes out black or flickers.
+        self.canvas = Canvas2D(self, present_method=present_method)
         self.canvas.setSizePolicy(expanding, expanding)
         self.canvas.set_dark(dark)
 
         # Phase 10: the second canvas lives in a stack; the hidden one
         # neither computes nor draws (its draw() returns when invisible).
-        self.canvas3d = Canvas3D(self)
+        self.canvas3d = Canvas3D(self, present_method=present_method)
         self.canvas3d.setSizePolicy(expanding, expanding)
         self.canvas3d.set_dark(dark)
         self._stack = QtWidgets.QStackedWidget()
@@ -56,13 +59,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self._stack.setSizePolicy(expanding, expanding)
 
         self.document = Document()
-        self.panel = ExpressionPanel(document=self.document)
+
+        # Phase 13b: Impostazioni → «Editor»: the text panel is the
+        # default; the visual one needs Qt WebEngine.
+        self._editor = self._editor_mode()
+        self.panel = self._make_panel(self._editor)
+        self._panels: dict[str, QtWidgets.QWidget] = {self._editor: self.panel}
 
         self._panel_container = QtWidgets.QWidget()
-        container_layout = QtWidgets.QVBoxLayout(self._panel_container)
-        container_layout.setContentsMargins(0, 0, 0, 0)
-        container_layout.setSpacing(0)
-        container_layout.addWidget(self.panel)
+        self._panel_layout = QtWidgets.QVBoxLayout(self._panel_container)
+        self._panel_layout.setContentsMargins(0, 0, 0, 0)
+        self._panel_layout.setSpacing(0)
+        self._panel_layout.addWidget(self.panel)
         self._panel_container.setMinimumWidth(0)
         self._panel_container.setSizePolicy(expanding, expanding)
 
@@ -267,6 +275,23 @@ class MainWindow(QtWidgets.QMainWindow):
         clipboard_action.triggered.connect(self._copy_image)
 
         settings_menu = menu_bar.addMenu(strings.MENU_SETTINGS)
+        # Phase 13b: «Editor»: testo (predefinito) o visuale (in prova).
+        editor_menu = settings_menu.addMenu(strings.MENU_EDITOR)
+        editor_group = QtGui.QActionGroup(self)
+        self._editor_actions: dict[str, QtGui.QAction] = {}
+        for mode, label in (
+            ("text", strings.EDITOR_TEXT),
+            ("visual", strings.EDITOR_VISUAL),
+        ):
+            action = editor_group.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._editor == mode)
+            if mode == "visual" and not web_scheme.webengine_available():
+                action.setEnabled(False)
+            action.triggered.connect(lambda _checked, m=mode: self._set_editor(m))
+            self._editor_actions[mode] = action
+        editor_menu.addActions(editor_group.actions())
+        settings_menu.addSeparator()
         graph_action = settings_menu.addAction(strings.SETTINGS_GRAPH)
         graph_action.setShortcut("Ctrl+,")
         graph_action.triggered.connect(self._open_settings)
@@ -305,6 +330,69 @@ class MainWindow(QtWidgets.QMainWindow):
         shader_action.triggered.connect(self.controller.check_row_shader)
         latex_action = help_menu.addAction(strings.HELP_LATEX)
         latex_action.triggered.connect(self._open_latex_dialog)
+
+    # -- expression panel: text / visual (phase 13b) -----------------------------
+
+    def _editor_mode(self) -> str:
+        """«Editor» salvata in QSettings; «visuale» senza Qt WebEngine
+        diventa «testo»."""
+        mode = str(self._settings.value("ui/editor", "text"))
+        if mode == "visual" and not web_scheme.webengine_available():
+            return "text"
+        return mode if mode in ("text", "visual") else "text"
+
+    def _make_panel(self, mode: str) -> QtWidgets.QWidget:
+        if mode == "visual":
+            from .web_panel import WebPanel
+
+            panel = WebPanel()
+            panel.command.connect(self._on_web_command)
+            panel.web_failed.connect(self._on_web_failed)
+            panel.theme("dark" if self._dark else "light")
+            return panel
+        return ExpressionPanel(document=self.document)
+
+    def _set_editor(self, mode: str, persist: bool = True) -> None:
+        """Swap the panel widget: document and history are untouched."""
+        if mode == self._editor:
+            return
+        if mode == "visual" and not web_scheme.webengine_available():
+            return
+        self._editor = mode
+        if persist:
+            self._settings.setValue("ui/editor", mode)
+        for key, action in self._editor_actions.items():
+            action.setChecked(key == mode)
+        new = self._panels.get(mode)
+        if new is None:
+            new = self._make_panel(mode)
+            self._panels[mode] = new
+        if mode == "text":
+            # Unfinished LaTeX zeroed: the last valid text shows again.
+            for item in self.document.items:
+                if isinstance(item, ExpressionItem) and item.latex is not None:
+                    item.latex = None
+        old = self.panel
+        self.panel = new
+        self._panel_layout.replaceWidget(old, new)
+        old.hide()
+        new.show()
+        self.controller.switch_panel(new)
+
+    def _on_web_command(self, name: str) -> None:
+        """Undo / redo typed inside a field: the application history."""
+        if name == "undo":
+            self.controller.undo()
+        elif name == "redo":
+            self.controller.redo()
+
+    def _on_web_failed(self, text: str) -> None:
+        """The page never answered or the web process died: back to the
+        text panel, no data lost, the setting stays as it was."""
+        if self._editor != "visual":
+            return  # a panel the user already left: nothing to report
+        QtWidgets.QMessageBox.warning(self, strings.WEB_FAILED_TITLE, text)
+        self._set_editor("text", persist=False)
 
     # -- formula / LaTeX conversion (phase 13a) ---------------------------------
 
@@ -539,9 +627,14 @@ class MainWindow(QtWidgets.QMainWindow):
         self._settings.setValue("theme", mode)
         app = QtWidgets.QApplication.instance()
         dark = theme.apply_theme(app, mode) if app is not None else False
+        self._dark = dark
         self.canvas.set_dark(dark)
         self.canvas3d.set_dark(dark)
         self.controller.set_dark(dark)
+        for panel in self._panels.values():
+            set_theme = getattr(panel, "theme", None)
+            if set_theme is not None:
+                set_theme("dark" if dark else "light")
 
     def _region_accel_mode(self) -> str:
         """«Accelerazione del calcolo» salvata: ``auto`` o ``cpu``."""

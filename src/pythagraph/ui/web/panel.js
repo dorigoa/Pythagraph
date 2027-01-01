@@ -73,6 +73,8 @@ function buildExprRow(state) {
   const el = state.el;
   el.textContent = "";
   state.kind = "expr";
+  state.mf = null;
+  state.input = null;
 
   state.eye = document.createElement("button");
   state.eye.className = "eye";
@@ -81,10 +83,11 @@ function buildExprRow(state) {
   state.eye.addEventListener("click", () => send("toggle", state.id));
   el.appendChild(state.eye);
 
-  buildMathField(state);
   state.infoEl = document.createElement("div");
   state.infoEl.className = "info";
   el.appendChild(state.infoEl);
+
+  buildMathField(state);
 }
 
 function buildMathField(state) {

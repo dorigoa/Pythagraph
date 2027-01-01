@@ -144,8 +144,15 @@ class Canvas2D(QRenderWidget):
     handle_moved = QtCore.Signal(object, float, float)  # key, world x, world y
     handle_released = QtCore.Signal(object)
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
-        super().__init__(parent, update_mode="ondemand")
+    def __init__(
+        self,
+        parent: QtWidgets.QWidget | None = None,
+        present_method: str | None = None,
+    ) -> None:
+        # ``--present bitmap`` (phase 13b): systems where the picture
+        # next to Qt WebEngine comes out black or flickers.
+        super().__init__(parent, update_mode="ondemand",
+                         present_method=present_method)
         adapter = get_adapter()
         assert adapter is not None  # checked in __main__ before any window
         self._device = get_device()
