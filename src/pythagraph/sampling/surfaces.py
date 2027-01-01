@@ -10,14 +10,18 @@ Quad handling:
 
 * four valid corners: the quad center is evaluated once (vectorized).
   A small deviation from the corner mean keeps two triangles; a larger
-  one (a fold or cliff that *does* smooth out) keeps an eight-triangle
-  center fan through the edge midpoints; a deviation that does not
-  shrink marks a branch jump and the quad is discarded;
-* three valid corners or two adjacent valid corners: ten bisections
-  along the parameter edges running into the invalid corner place a
-  vertex as close to the domain border as possible, so surfaces like
-  ``sqrt(4 - x^2 - y^2)`` reach the edge of their domain;
-* anything else is skipped.
+  one (a fold or cliff that *does* smooth out) keeps four triangles
+  around the quad center; a deviation that does not shrink marks a
+  branch jump and the quad is discarded;
+* one to three valid corners: ten bisections along the parameter edges
+  running into an invalid corner place a vertex as close to the domain
+  border as possible, so surfaces like ``sqrt(4 - x^2 - y^2)`` reach the
+  edge of their domain;
+* no valid corner: skipped.
+
+The mesh has no cracks: two neighbouring quads always share the whole
+edge, so no quad may add a vertex in the middle of an edge with two
+valid ends, and no border quad may be left out.
 
 The special quads are handled in batches, never point by point: a dome
 has thousands of them along its rim.
@@ -337,6 +341,9 @@ def _triangles(
     border = (nvalid == 3) | ((nvalid == 2) & ~diagonal)
     if border.any():
         _border_quads(valid, border, position, U, V, half, extra, tris, cancel)
+    tips = (nvalid == 1) | diagonal
+    if tips.any():
+        _border_tips(valid, tips, position, U, V, half, extra, tris, cancel)
     if not tris:
         return np.zeros((0, 3), dtype=np.int32)
     return np.concatenate(tris, axis=0).astype(np.int32)
@@ -410,28 +417,37 @@ def _fans(
     i: np.ndarray, j: np.ndarray, position: F, U: np.ndarray, V: np.ndarray,
     half: np.ndarray, extra: _Extra, tris: list[np.ndarray],
 ) -> None:
-    """Eight triangles around each quad center, through the edge midpoints."""
+    """Four triangles around each quad center; the edges stay whole."""
     ids, u4, v4 = _quad_corners(i, j, U, V)
     du = 0.5 * np.abs(u4[:, 1] - u4[:, 0])
     dv = 0.5 * np.abs(v4[:, 3] - v4[:, 0])
-    ok = np.ones(i.size, dtype=bool)
-
-    def add(u: np.ndarray, v: np.ndarray) -> np.ndarray:
-        nonlocal ok
-        pts = _points(position, u, v)
-        ok = ok & np.isfinite(pts).all(axis=1)
-        return extra.add(pts, _normals_at(position, pts, u, v, du, dv, half), u, v)
-
-    # ``mids[k]`` lies between the corners ``k`` and ``k + 1``.
-    mids = [
-        add(0.5 * (u4[:, k] + u4[:, (k + 1) % 4]), 0.5 * (v4[:, k] + v4[:, (k + 1) % 4]))
-        for k in range(4)
-    ]
-    center = add(u4.mean(axis=1), v4.mean(axis=1))
+    u, v = u4.mean(axis=1), v4.mean(axis=1)
+    pts = _points(position, u, v)
+    ok = np.isfinite(pts).all(axis=1)
+    center = extra.add(pts, _normals_at(position, pts, u, v, du, dv, half), u, v)
     for k in range(4):
-        corner = ids[:, (k + 1) % 4]
-        tris.append(np.stack([center, mids[k], corner], axis=1)[ok])
-        tris.append(np.stack([center, corner, mids[(k + 1) % 4]], axis=1)[ok])
+        tris.append(np.stack([center, ids[:, k], ids[:, (k + 1) % 4]], axis=1)[ok])
+
+
+def _border_points(
+    position: F, u4: np.ndarray, v4: np.ndarray, good: np.ndarray,
+    nan: np.ndarray, half: np.ndarray, extra: _Extra,
+    cancel: Callable[[], bool] | None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Border vertex on the edge ``good -> nan`` (corner numbers) of each
+    quad: its index and whether it is defined."""
+    if cancel is not None and cancel():
+        raise SurfaceCancelled()
+    rows = np.arange(good.size)
+    u, v = _bisect_params(
+        position, u4[rows, good], v4[rows, good], u4[rows, nan], v4[rows, nan]
+    )
+    pts = _points(position, u, v)
+    # Thousandth of a cell: small, but meaningful at any zoom.
+    du = 1e-3 * np.abs(u4[:, 1] - u4[:, 0])
+    dv = 1e-3 * np.abs(v4[:, 3] - v4[:, 0])
+    norms = _normals_at(position, pts, u, v, du, dv, half)
+    return extra.add(pts, norms, u, v), np.isfinite(pts).all(axis=1)
 
 
 def _border_quads(
@@ -459,22 +475,12 @@ def _border_quads(
     )
     last = np.where(single, first, (first + 1) % 4)
     before, after = (first - 1) % 4, (last + 1) % 4
-    # Thousandth of a cell: small, but meaningful at any zoom.
-    du = 1e-3 * np.abs(u4[:, 1] - u4[:, 0])
-    dv = 1e-3 * np.abs(v4[:, 3] - v4[:, 0])
-
-    def border_point(good: np.ndarray, nan: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-        if cancel is not None and cancel():
-            raise SurfaceCancelled()
-        u, v = _bisect_params(
-            position, u4[rows, good], v4[rows, good], u4[rows, nan], v4[rows, nan]
-        )
-        pts = _points(position, u, v)
-        norms = _normals_at(position, pts, u, v, du, dv, half)
-        return extra.add(pts, norms, u, v), np.isfinite(pts).all(axis=1)
-
-    after_id, after_ok = border_point(after, last)
-    before_id, before_ok = border_point(before, first)
+    after_id, after_ok = _border_points(
+        position, u4, v4, after, last, half, extra, cancel
+    )
+    before_id, before_ok = _border_points(
+        position, u4, v4, before, first, half, extra, cancel
+    )
     ok = after_ok & before_ok
     a, b = ids[rows, after], ids[rows, before]
     middle = ids[rows, (first + 2) % 4]  # the corner opposite to a single one
@@ -482,6 +488,29 @@ def _border_quads(
     tris.append(np.stack([a, middle, b], axis=1)[single])
     tris.append(np.stack([a, b, before_id], axis=1)[ok])
     tris.append(np.stack([a, before_id, after_id], axis=1)[ok])
+
+
+def _border_tips(
+    valid: np.ndarray, tips: np.ndarray, position: F,
+    U: np.ndarray, V: np.ndarray, half: np.ndarray, extra: _Extra,
+    tris: list[np.ndarray], cancel: Callable[[], bool] | None,
+) -> None:
+    """Quads whose valid corners have two invalid neighbours (a single
+    valid corner, or two opposite ones): one triangle per valid corner,
+    closed by the border points of its two edges."""
+    i, j = np.nonzero(tips)
+    i, j = i[:MAX_SPECIAL_QUADS], j[:MAX_SPECIAL_QUADS]
+    ids, u4, v4 = _quad_corners(i, j, U, V)
+    quad, k = np.nonzero(valid.reshape(-1)[ids])
+    ids, u4, v4 = ids[quad], u4[quad], v4[quad]
+    next_id, next_ok = _border_points(
+        position, u4, v4, k, (k + 1) % 4, half, extra, cancel
+    )
+    prev_id, prev_ok = _border_points(
+        position, u4, v4, k, (k - 1) % 4, half, extra, cancel
+    )
+    corner = ids[np.arange(k.size), k]
+    tris.append(np.stack([corner, next_id, prev_id], axis=1)[next_ok & prev_ok])
 
 
 def _bisect_params(

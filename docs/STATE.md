@@ -110,6 +110,9 @@
 - Superfici con bordo del dominio (`sqrt(4-x^2-y^2)`): vertici aggiunti a
   blocchi in `sampling/surfaces.py`; prima (dalla fase 10) un `ValueError`
   taciuto cancellava la riga. Le normali mancanti sono la media delle facce.
+  Maglia senza fessure: nessun vertice a metà di un lato valido, e le celle
+  con un solo angolo definito danno un triangolo.
+- `expect_point` restituisce una tupla di coordinate, non un `Value`.
 - Il lavoratore stampa la traccia dei `ValueError`: sono errori del codice,
   quelli dell'utente sono `MathError`.
 - (12b) Bordi continui per `<=`/`>=`, tratteggiati 9/6 per `<`/`>`;

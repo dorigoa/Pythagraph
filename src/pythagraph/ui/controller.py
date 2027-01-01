@@ -1580,9 +1580,9 @@ class Controller(QtCore.QObject):
         kind = info.result.plot_as or info.kind
         t_range = None
         t_hint = ("0", "1")
-        if kind in (LineKind.PARAMETRIC, LineKind.POLAR):
-            default = ("0", "1") if kind is LineKind.PARAMETRIC else ("0", "")
-            t_hint = ("0", "1") if kind is LineKind.PARAMETRIC else ("0", "periodo")
+        if kind in (LineKind.PARAMETRIC, LineKind.PARAMETRIC_CURVE_3D, LineKind.POLAR):
+            default = ("0", "") if kind is LineKind.POLAR else ("0", "1")
+            t_hint = ("0", "periodo") if kind is LineKind.POLAR else ("0", "1")
             t_range = (
                 item.t_min if item.t_min is not None else default[0],
                 item.t_max if item.t_max is not None else default[1],

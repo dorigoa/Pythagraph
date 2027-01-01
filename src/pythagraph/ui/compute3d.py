@@ -337,7 +337,7 @@ def _parametric_surface_position(node: Node, gsnap: dict) -> Callable:
             with np.errstate(all="ignore"):
                 value = expect_point(evaluate(node, Env({"u": fu[sl], "v": fv[sl]},
                                                         globals=gsnap)))
-            for k, c in enumerate(value.data[:3]):
+            for k, c in enumerate(value[:3]):
                 out[sl, k] = _column(c, fu[sl].size)
         return (out[:, 0].reshape(shape), out[:, 1].reshape(shape),
                 out[:, 2].reshape(shape))
@@ -361,7 +361,7 @@ def _curve_position(node: Node, gsnap: dict) -> Callable:
             sl = slice(start, min(start + _EVAL_CHUNK, ft.size))
             with np.errstate(all="ignore"):
                 value = expect_point(evaluate(node, Env({"t": ft[sl]}, globals=gsnap)))
-            for k, c in enumerate(value.data[:3]):
+            for k, c in enumerate(value[:3]):
                 arr = np.asarray(c, dtype=np.float64)
                 if arr.ndim >= 2:
                     arr = arr.reshape(arr.shape[0], -1)[0]
@@ -505,7 +505,7 @@ def build_job3d(
             del cancel
             with np.errstate(all="ignore"):
                 value = expect_point(evaluate(node, Env(globals=gsnap)))
-            coords = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value.data][:3]
+            coords = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value][:3]
             if not coords:
                 return Point3DPayload(pts=np.zeros((0, 3), np.float64))
             m = max(c.size for c in coords)
@@ -670,7 +670,7 @@ def _job_primitive(
             del cancel
             with np.errstate(all="ignore"):
                 value = expect_point(evaluate(node, Env(globals=gsnap)))
-            coords = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value.data]
+            coords = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value]
             if len(coords) < 3 or min(c.size for c in coords) < 3:
                 return SurfacePayload(np.zeros((0, 3)), np.zeros((0, 3)),
                                       np.zeros((0, 3), np.int32))
