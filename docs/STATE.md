@@ -82,7 +82,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-12b; il branch `fase-12c` aggiunge le griglie GPU.
+- `main` contiene le fasi 1-12c.
 - Solo le variabili `x`, `y`, `z` si traducono: parametriche `u,v` e
   cilindriche/sferiche `theta,phi` restano su CPU (la firma del traduttore
   è `f(x, y, z)`); gli assi logaritmici escludono le griglie GPU.
