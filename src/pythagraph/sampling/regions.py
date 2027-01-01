@@ -81,18 +81,21 @@ def mask_grid(
     height_px: int,
     log_x: bool = False,
     log_y: bool = False,
+    cell_px: float = 2.0,
 ) -> np.ndarray:
-    """Condition sampled at the center of 2-physical-pixel cells.
+    """Condition sampled at the center of ``cell_px``-sized square cells.
 
-    Row 0 is the top of the view.  Returns ``(h, w)`` uint8 with 0/255.
-    On a logarithmic axis the cell centers are uniform in ``log10`` space
-    (one step is one pixel on screen); ``cx`` / ``cy`` stay world centers
-    and are converted inside.
+    Row 0 is the top of the view.  Returns ``(h, w)`` uint8 with 0/255;
+    the default 2-px cells are the fill mask, wider cells (phase 12b) the
+    coarse "always true / never true" state check.  On a logarithmic axis
+    the cell centers are uniform in ``log10`` space (one step is one pixel
+    on screen); ``cx`` / ``cy`` stay world centers and are converted
+    inside.
     """
-    mw = max((int(width_px) + 1) // 2, 1)
-    mh = max((int(height_px) + 1) // 2, 1)
-    px = (np.arange(mw, dtype=np.float64) + 0.5) * 2.0
-    py = (np.arange(mh, dtype=np.float64) + 0.5) * 2.0
+    mw = max(int(math.ceil(width_px / cell_px)), 1)
+    mh = max(int(math.ceil(height_px / cell_px)), 1)
+    px = (np.arange(mw, dtype=np.float64) + 0.5) * cell_px
+    py = (np.arange(mh, dtype=np.float64) + 0.5) * cell_px
     xs = cx + (px - width_px / 2.0) * sx
     ys = cy - (py - height_px / 2.0) * sy
     if log_x:

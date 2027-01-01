@@ -57,6 +57,9 @@ from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
 
 MAX_INLINE_NODES = 30_000
 MAX_POINTS = 50_000
+# Phase 12b: the "always true / never true" state check samples cells four
+# times wider than the 2-px fill mask (8 px), confirmed at 2 px.
+STATE_CELL_PX = 8.0
 POLAR_DEFAULT_SPAN = 12.0 * math.pi  # radians, converted to the angle unit
 # Feature requests share the worker queue with curve jobs under a distinct
 # id, so the per-line "newest wins" bookkeeping stays independent.
@@ -167,9 +170,10 @@ class RegionResult:
     """Filled region of an inequality plus its borders.
 
     ``tri`` (world float64) fills explicit bands, ``mask`` the general
-    condition on 2-px cells; ``snap`` is the view captured with the mask.
-    Each border is ``(segs, groups, strict)`` with strict meaning the
-    dashed kind.
+    condition on 2-px cells, ``shader`` the generated WGSL evaluated per
+    pixel on the GPU (phase 12b, with ``sliders`` in uniform order);
+    ``snap`` is the view captured with the mask.  Each border is
+    ``(segs, groups, strict)`` with strict meaning the dashed kind.
     """
 
     tri: np.ndarray | None
@@ -177,6 +181,8 @@ class RegionResult:
     snap: tuple[float, float, float, float, float, float] | None
     borders: list[tuple[np.ndarray, np.ndarray, bool]]
     status: str
+    shader: str | None = None
+    sliders: tuple[str, ...] = ()
 
 
 @dataclass
@@ -617,12 +623,15 @@ def build_job(
     coarse: bool = False,
     axes: Axes = (False, False),
     angle_scale: float = 1.0,
+    region_shader: tuple[str, tuple[str, ...]] | None = None,
 ) -> Built | None:
     """Prepare a snapshot job for one drawable line; ``None`` when the
     line cannot be turned into geometry.  ``coarse`` samples while the
     slider or the view is being dragged (larger final cells).  ``axes``
     selects the logarithmic axes; ``angle_scale`` is the radians per
-    ``theta`` unit of the angle setting."""
+    ``theta`` unit of the angle setting.  ``region_shader`` (phase 12b) is
+    the ``(source, sliders)`` of a general 2D inequality whose fill runs
+    on the GPU: the worker then only checks the state and the borders."""
     kind = info.result.plot_as or info.kind
     if kind is LineKind.REGRESSION:
         return _build_regression(ws, item, info, seq, view, axes)
@@ -794,27 +803,53 @@ def build_job(
             h_px = max(int(round((ay_hi0 - ay_lo0) / sy)), 1)
             cx = math.pow(10.0, acx) if log_x else acx
             cy = math.pow(10.0, acy) if log_y else acy
+
+            def borders_now() -> list[tuple[np.ndarray, np.ndarray, bool]]:
+                out: list[tuple[np.ndarray, np.ndarray, bool]] = []
+                for left, right, op in atomics:
+                    if cancel():
+                        raise SamplingCancelled
+                    fn = _xy_fn(Binary("-", left, right, left.start, right.end), gsnap)
+                    bs, bg, _dots, status = sample_implicit(
+                        _axis_curve(fn, axes), ax_lo0, ay_lo0, ax_hi0, ay_hi0,
+                        sx, sy, target_px=target_px, cancel=cancel,
+                    )
+                    if status != "ok" or bs.shape[0] == 0:
+                        continue
+                    bs = _to_world_pts(bs, axes)
+                    keep = border_keep(bs, cond, fn, sx, sy)
+                    out.append((bs[keep], bg[keep], op in ("<", ">")))
+                return out
+
+            if region_shader is not None:
+                # GPU fill (phase 12b): no mask is uploaded, the shader
+                # evaluates the condition per pixel.  The worker only
+                # decides the state ("sempre vera"/"mai vera") with a
+                # coarse mask, confirmed at 2 px before declaring it.
+                source, sliders = region_shader
+                coarse_mask = mask_grid(
+                    cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y,
+                    cell_px=STATE_CELL_PX,
+                )
+                if not coarse_mask.any():
+                    fine = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
+                    if not fine.any():
+                        return RegionResult(None, None, None, [], "empty")
+                elif bool(coarse_mask.all()):
+                    fine = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
+                    if bool(fine.all()):
+                        return RegionResult(None, None, None, [], "identity")
+                return RegionResult(
+                    None, None, None, borders_now(), "ok",
+                    shader=source, sliders=sliders,
+                )
             mask = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
             if not mask.any():
                 return RegionResult(None, None, None, [], "empty")
             if bool(mask.all()):
                 return RegionResult(None, None, None, [], "identity")
-            borders: list[tuple[np.ndarray, np.ndarray, bool]] = []
-            for left, right, op in atomics:
-                if cancel():
-                    raise SamplingCancelled
-                fn = _xy_fn(Binary("-", left, right, left.start, right.end), gsnap)
-                bs, bg, _dots, status = sample_implicit(
-                    _axis_curve(fn, axes), ax_lo0, ay_lo0, ax_hi0, ay_hi0, sx, sy,
-                    target_px=target_px, cancel=cancel,
-                )
-                if status != "ok" or bs.shape[0] == 0:
-                    continue
-                bs = _to_world_pts(bs, axes)
-                keep = border_keep(bs, cond, fn, sx, sy)
-                borders.append((bs[keep], bg[keep], op in ("<", ">")))
             snap = (acx, acy, float(sx), float(sy), float(w_px), float(h_px))
-            return RegionResult(None, mask, snap, borders, "ok")
+            return RegionResult(None, mask, snap, borders_now(), "ok")
 
     else:
         return None

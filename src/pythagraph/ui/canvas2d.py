@@ -37,7 +37,13 @@ from rendercanvas.qt import QRenderWidget
 
 from ..render import scene2d
 from ..render.composite2d import Composite2D
-from ..render.fill2d import RegionRenderer, RegionSpec, mask_uv_transform
+from ..render.fill2d import (
+    RegionRenderer,
+    RegionSpec,
+    ShaderFillRenderer,
+    mask_uv_transform,
+    region_precision_ok,
+)
 from ..render.gpu import get_adapter, get_device
 from ..render.lines2d import CurveSpec, LineRenderer
 from ..render.points2d import FillRenderer, PointRenderer, PointSpec, shape_id
@@ -151,6 +157,8 @@ class Canvas2D(QRenderWidget):
         self._markers = PointRenderer(self._device, self._fmt)
         self._fills = FillRenderer(self._device, self._fmt)
         self._regions_gpu = RegionRenderer(self._device, self._fmt)
+        # Phase 12b: per-pixel fills of the generated inequality conditions.
+        self._shader_fills = ShaderFillRenderer(self._device)
         # One r8unorm texture per inequality row, reused across frames.
         self._mask_texs: list[tuple[int, int, wgpu.GPUTexture]] = []
 
@@ -261,9 +269,13 @@ class Canvas2D(QRenderWidget):
         self.request_draw()
 
     def set_regions(self, specs: list[RegionSpec]) -> None:
-        """Inequality regions (triangles or mask snapshots) under curves."""
+        """Inequality regions (triangles, mask snapshots or shaders)."""
         self._regions = specs
         self.request_draw()
+
+    def gpu_shader_rejected(self, source: str) -> bool:
+        """True when the driver already refused this generated WGSL."""
+        return self._shader_fills.rejected(source)
 
     def set_points(self, specs: list[PointSpec]) -> None:
         """Point rows in world coordinates; redraws immediately."""
@@ -497,7 +509,9 @@ class Canvas2D(QRenderWidget):
             self.view, ratio, self.options, self._extra_labels(self.view, ratio)
         )
         texture = self.ctx.get_current_texture()
-        self._render_target(texture, scene, self.view, ratio, colors, False)
+        self._render_target(
+            texture, scene, self.view, ratio, colors, False, self._fmt
+        )
         overlay_labels = [
             (label.x, label.y, label.text, label.halign, label.valign,
              colors["trace"] if label.kind == scene2d.KIND_TRACE else colors["tick"])
@@ -513,13 +527,14 @@ class Canvas2D(QRenderWidget):
         ratio: float,
         colors: dict,
         transparent: bool,
+        target_format: str,
     ) -> None:
         """Render one frame of ``scene`` into ``texture`` for camera ``view``.
 
         Shared by the window (current canvas texture) and the PNG export
-        (offscreen texture).  Render passes cannot nest: the target is
-        opened again with load "load" between the grid pass and every
-        following pass.
+        (offscreen texture, possibly a different format).  Render passes
+        cannot nest: the target is opened again with load "load" between
+        the grid pass and every following pass.
         """
         w_px, h_px = int(view.width_px), int(view.height_px)
         self._lines.begin_frame()
@@ -527,6 +542,7 @@ class Canvas2D(QRenderWidget):
         self._markers.begin_frame()
         self._fills.begin_frame()
         self._regions_gpu.begin_frame()
+        self._shader_fills.begin_frame()
         self._composite.ensure_size(w_px, h_px)
         enc = self._device.create_command_encoder()
 
@@ -547,7 +563,7 @@ class Canvas2D(QRenderWidget):
         self._lines.draw(rp, scene.axes, colors["axis"], AXIS_WIDTH_PX * self._width_scale)
         rp.end()
 
-        self._draw_regions(enc, texture, view, w_px, h_px)
+        self._draw_regions(enc, texture, view, w_px, h_px, target_format)
 
         for spec in self._curves:
             prepared = self._prepare_curve(spec, view, w_px, h_px)
@@ -567,6 +583,7 @@ class Canvas2D(QRenderWidget):
         view: View2D,
         w_px: int,
         h_px: int,
+        target_format: str,
     ) -> None:
         if not self._regions:
             return
@@ -580,7 +597,25 @@ class Canvas2D(QRenderWidget):
             ]
         )
         self._fills.set_size(w_px, h_px)
+        # Phase 12b: the per-pixel fill needs float32 precision; checked
+        # every frame, below the threshold the CPU mask takes over.
+        precise = region_precision_ok(view.sx, view.sy, view.bounds())
         for index, spec in enumerate(self._regions):
+            if spec.shader is not None and precise:
+                params = spec.param_fn() if spec.param_fn is not None else ()
+                drawn = self._shader_fills.draw(
+                    rp,
+                    spec.shader,
+                    (view.cx, view.cy),
+                    (view.sx, view.sy),
+                    (w_px, h_px),
+                    (*spec.color, spec.opacity),
+                    params,
+                    target_format,
+                )
+                if drawn:
+                    continue
+                # Refused by the driver: fall through to the CPU paths.
             if spec.tri is not None and spec.tri.size:
                 pts_px = view.world_to_px(spec.tri.reshape(-1, 2))
                 keep = np.isfinite(pts_px).all(axis=1)
@@ -779,7 +814,9 @@ class Canvas2D(QRenderWidget):
             format="rgba8unorm",
             usage=wgpu.TextureUsage.RENDER_ATTACHMENT | wgpu.TextureUsage.COPY_SRC,
         )
-        self._render_target(texture, scene, view, ratio, colors, transparent)
+        self._render_target(
+            texture, scene, view, ratio, colors, transparent, "rgba8unorm"
+        )
 
         bytes_per_row = ((width_px * 4) + 255) // 256 * 256  # wgpu copy align
         buffer = self._device.create_buffer(

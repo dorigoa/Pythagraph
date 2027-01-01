@@ -38,6 +38,9 @@ MENU_THEME = "&Tema"
 THEME_SYSTEM = "di &sistema"
 THEME_LIGHT = "&chiaro"
 THEME_DARK = "&scuro"
+MENU_ACCEL = "Acce&lerazione del calcolo"
+ACCEL_AUTO = "&Automatica"
+ACCEL_CPU = "S&olo CPU"
 
 TITLE_FORMAT = "{name} — Pythagraph"
 TITLE_MODIFIED_FORMAT = "{name} * — Pythagraph"
@@ -225,6 +228,15 @@ SHADER_REJECTED = "Shader rifiutato dalla scheda"
 SHADER_CPU_ROW = "Questo tipo di riga si calcola sempre su CPU"
 SHADER_NO_ROW = "Fai clic prima su una riga del pannello."
 SHADER_CLOSE = "Chiudi"
+
+# -- per-pixel fill of 2D inequalities (phase 12b) -----------------------------
+SHADER_GPU_ROW = "Calcolata su GPU: il riempimento usa lo shader per pixel."
+SHADER_REASON_SETTING = "l’impostazione «Accelerazione del calcolo» è su «Solo CPU»."
+SHADER_REASON_NO_GPU = "la grafica GPU non è disponibile."
+SHADER_REASON_LOG = "c’è un asse logaritmico."
+SHADER_REASON_ZOOM = "lo zoom è troppo elevato per la precisione della GPU."
+SHADER_REASON_REJECTED = "lo shader è stato rifiutato dalla scheda."
+SHADER_REASON_EXPLICIT = "la disequazione è una fascia esplicita, riempita con triangoli su CPU."
 
 ERROR_NO_GPU = (
     "Impossibile avviare la grafica: la scheda video o i driver GPU non sono "

@@ -13,15 +13,26 @@ The mask is premultiplied like everything else: ``alpha = mask *
 color.a``.  ``queue.write_texture`` is used for the upload: unlike
 ``copy_buffer_to_texture`` it has no 256-byte row-alignment requirement,
 so ``bytes_per_row`` is the real cell count.
+
+Phase 12b adds :class:`ShaderFillRenderer`: a full-screen quad whose
+fragment shader evaluates the generated ``cond(x, y, z)`` (from
+``codegen/``) at four fixed sub-pixel positions, so the fill is crisp at
+any zoom and pans with uniform updates only.  ``float32`` is acceptable
+here under :func:`region_precision_ok`, the per-frame precision gate.
 """
 
 from __future__ import annotations
 
+import math
+import sys
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import numpy as np
 import wgpu
+
+from .pipeline_cache import PipelineCache
 
 if TYPE_CHECKING:
     from wgpu.gpu import GPURenderPassEncoder
@@ -60,10 +71,15 @@ fn fs(i: VOut) -> @location(0) vec4f {
 class RegionSpec:
     """One styled inequality region.
 
-    Either ``tri`` (``(m, 3, 2)`` world float64, explicit bands) or
-    ``mask`` (``(h, w)`` uint8 on 2-px cells, general conditions) is set.
-    ``snap`` is ``(cx, cy, sx, sy, width_px, height_px)`` of the view the
-    mask was sampled for; ``None`` with triangles.
+    Either ``tri`` (``(m, 3, 2)`` world float64, explicit bands), ``mask``
+    (``(h, w)`` uint8 on 2-px cells, general conditions) or ``shader`` (the
+    generated WGSL, evaluated per pixel) is set.  ``snap`` is
+    ``(cx, cy, sx, sy, width_px, height_px)`` of the view the mask was
+    sampled for; ``None`` with triangles and with the shader.
+
+    With ``shader``, ``sliders`` names the uniforms in buffer order and
+    ``param_fn`` reads their current values from the workspace at draw
+    time, so a moving slider needs no resampling.
     """
 
     tri: np.ndarray | None = None
@@ -71,6 +87,9 @@ class RegionSpec:
     snap: tuple[float, float, float, float, float, float] | None = None
     color: tuple[float, float, float] = (0.0, 0.0, 0.0)
     opacity: float = 0.25
+    shader: str | None = None
+    sliders: tuple[str, ...] = ()
+    param_fn: Callable[[], Sequence[float]] | None = None
 
 
 class _MaskUniformSlot:
@@ -170,3 +189,205 @@ def mask_uv_transform(
     base_y = 0.5 + (cy0 - cy) / (sy0 * h0)
     slope_y = -0.5 * height_px * (sy / sy0) / h0
     return (base_x, base_y), (slope_x, slope_y)
+
+
+# -- per-pixel condition fill (phase 12b) -------------------------------------
+
+# float32 has about 7 decimal digits: the pixel step must stay above this
+# fraction of the view's coordinate scale, or the world position of a pixel
+# loses too much precision.  Checked every frame; below it the CPU mask is
+# used instead (the only exception to the float64 rule of CLAUDE.md).
+PRECISION_LIMIT = 1e-5
+
+# Entry point appended to the generated text (runtime + ``fn cond``).
+# ``u`` is the view uniform; ``params`` (binding 1) comes from the runtime.
+FILL_WGSL = """
+struct U {
+    center: vec2f,
+    step: vec2f,
+    screen: vec2f,
+    _pad: f32,
+    color: vec4f,
+};
+@group(0) @binding(0) var<uniform> u: U;
+
+struct VOut { @builtin(position) pos: vec4f, @location(0) px: vec2f };
+
+@vertex
+fn vs(@builtin(vertex_index) vi: u32) -> VOut {
+    let x = select(-1.0, 1.0, (vi == 1u) || (vi == 4u) || (vi == 5u));
+    let y = select(-1.0, 1.0, (vi == 2u) || (vi == 3u) || (vi == 5u));
+    var o: VOut;
+    o.pos = vec4f(x, y, 0.0, 1.0);
+    o.px = (vec2f(x, y) * 0.5f + 0.5f) * u.screen;
+    return o;
+}
+
+// Condition at a screen point: y grows downwards on screen, so the world
+// y step is subtracted.  ``mono`` is unused (the fill is 2D only).
+fn _inside(px: vec2f) -> bool {
+    let half = u.screen * 0.5f;
+    let wx = u.center.x + (px.x - half.x) * u.step.x;
+    let wy = u.center.y + (half.y - px.y) * u.step.y;
+    return cond(wx, wy, 0.0f);
+}
+
+@fragment
+fn fs(i: VOut) -> @location(0) vec4f {
+    // Four fixed samples per pixel: the opacity is their true fraction.
+    let hits =
+          select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, 0.25f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.75f, 0.25f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, 0.75f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.75f, 0.75f)));
+    let alpha = hits * 0.25f * u.color.a;
+    return vec4f(u.color.rgb * alpha, alpha);
+}
+"""
+
+
+def region_precision_ok(
+    sx: float, sy: float, bounds: tuple[float, float, float, float]
+) -> bool:
+    """True while ``float32`` keeps the fill precise enough for this view."""
+    xmin, ymin, xmax, ymax = bounds
+    limit = max(abs(xmin), abs(ymin), abs(xmax), abs(ymax))
+    if not math.isfinite(limit) or limit <= 0.0:
+        return True
+    return min(sx, sy) / limit > PRECISION_LIMIT
+
+
+class _FillUniformSlot:
+    """Cycled buffer pair: never written twice in the same frame."""
+
+    def __init__(self, device: wgpu.GPUDevice) -> None:
+        self.view = device.create_buffer(
+            size=48, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
+        )
+        # params: array<vec4f, 16> (codegen/runtime.py), 64 slider floats.
+        self.params = device.create_buffer(
+            size=256, usage=wgpu.BufferUsage.UNIFORM | wgpu.BufferUsage.COPY_DST
+        )
+
+
+class ShaderFillRenderer:
+    """Full-screen draws of a generated ``cond`` (phase 12b).
+
+    The pipeline depends on the shader text and the target format, so it
+    comes from a :class:`~.pipeline_cache.PipelineCache`; formats and text
+    that failed are remembered and never retried.  Bindings are declared
+    explicitly: ``params`` must exist even when the row has no slider.
+    """
+
+    def __init__(self, device: wgpu.GPUDevice) -> None:
+        self._device = device
+        self._cache = PipelineCache()
+        self._slots: list[_FillUniformSlot] = []
+        self._index = 0
+
+    def begin_frame(self) -> None:
+        """Restart uniform slot cycling for a new frame."""
+        self._index = 0
+
+    def rejected(self, source: str) -> bool:
+        """True when the driver already refused this shader text."""
+        return self._cache.rejected(source)
+
+    def draw(
+        self,
+        render_pass: GPURenderPassEncoder,
+        source: str,
+        center: tuple[float, float],
+        step: tuple[float, float],
+        screen: tuple[int, int],
+        color: tuple[float, float, float, float],
+        params: Sequence[float],
+        target_format: str,
+    ) -> bool:
+        """One full-screen condition draw; ``False`` when it cannot run.
+
+        On failure the text goes to stderr, the source is remembered as
+        refused and the caller must fall back to the CPU path.
+        """
+        key = (source, target_format)
+        bundle = self._cache.get(key)
+        if bundle is None:
+            if self._cache.rejected(source):
+                return False
+            try:
+                bundle = self._build(source, target_format)
+            except Exception as exc:  # the driver reports WGSL errors this way
+                print(f"fill2d: shader rifiutato ({exc})", file=sys.stderr)
+                print(source, file=sys.stderr)
+                self._cache.reject(source)
+                return False
+            self._cache.put(key, bundle)
+        pipeline, pipeline_layout = bundle
+        try:
+            if len(self._slots) <= self._index:
+                self._slots.append(_FillUniformSlot(self._device))
+            slot = self._slots[self._index]
+            self._index += 1
+            view_data = np.array(
+                [
+                    center[0], center[1], step[0], step[1],
+                    float(screen[0]), float(screen[1]), 0.0, *color,
+                ],
+                np.float32,
+            )
+            self._device.queue.write_buffer(slot.view, 0, view_data)
+            param_data = np.zeros(64, np.float32)
+            count = min(len(params), 64)
+            if count:
+                param_data[:count] = np.asarray(params[:count], np.float32)
+            self._device.queue.write_buffer(slot.params, 0, param_data)
+            bind_group = self._device.create_bind_group(
+                layout=pipeline_layout.get_bind_group_layout(0),
+                entries=[
+                    {"binding": 0, "resource": {"buffer": slot.view}},
+                    {"binding": 1, "resource": {"buffer": slot.params}},
+                ],
+            )
+        except Exception as exc:  # bind group validation, lost device
+            print(f"fill2d: bind group rifiutato ({exc})", file=sys.stderr)
+            print(source, file=sys.stderr)
+            self._cache.reject(source)
+            return False
+        render_pass.set_pipeline(pipeline)
+        render_pass.set_bind_group(0, bind_group)
+        render_pass.draw(6)
+        return True
+
+    def _build(self, source: str, target_format: str) -> tuple:
+        """Shader module, explicit layout and pipeline for one text."""
+        device = self._device
+        module = device.create_shader_module(
+            label="fill2d-cond", code=source + FILL_WGSL
+        )
+        stage = wgpu.ShaderStage.FRAGMENT | wgpu.ShaderStage.VERTEX
+        bind_layout = device.create_bind_group_layout(
+            label="fill2d-cond",
+            entries=[
+                {"binding": 0, "visibility": stage, "buffer": {"type": "uniform"}},
+                {"binding": 1, "visibility": wgpu.ShaderStage.FRAGMENT,
+                 "buffer": {"type": "uniform"}},
+            ],
+        )
+        pipeline_layout = device.create_pipeline_layout(
+            label="fill2d-cond", bind_group_layouts=[bind_layout]
+        )
+        comp = {"src_factor": "one", "dst_factor": "one-minus-src-alpha",
+                "operation": "add"}
+        pipeline = device.create_render_pipeline(
+            label="fill2d-cond",
+            layout=pipeline_layout,
+            vertex={"module": module, "entry_point": "vs", "buffers": []},
+            primitive={"topology": "triangle-list"},
+            fragment={
+                "module": module,
+                "entry_point": "fs",
+                "targets": [{"format": target_format,
+                             "blend": {"color": comp, "alpha": comp}}],
+            },
+        )
+        return (pipeline, pipeline_layout)

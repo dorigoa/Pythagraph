@@ -19,6 +19,7 @@ import math
 import re
 import sys
 import time
+from collections.abc import Callable
 
 import numpy as np
 from PySide6 import QtCore, QtWidgets
@@ -57,13 +58,14 @@ from ..core.values import (
 )
 from ..core.workspace import LineInfo, Workspace
 from ..render import grid2d
-from ..render.fill2d import RegionSpec
+from ..render.fill2d import RegionSpec, region_precision_ok
 from ..render.gpu import get_adapter, get_device
 from ..render.shader_check import check_shader
 from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..render.scene2d import SceneOptions
 from ..sampling.features import Feature
+from ..sampling.regions import mask_grid
 from ..sampling.triangulate import triangulate_polygon
 from . import strings, theme
 from .canvas2d import Canvas2D, Handle
@@ -73,6 +75,11 @@ from .compute import (
     FEATURE_ID_BASE,
     ComputeWorker,
     _atomic_comparisons,
+    _condition_fn,
+    _explicit_form,
+    _globals_snapshot,
+    _inline_variables,
+    _var_nodes,
     CurveResult,
     ImplicitResult,
     PointResult,
@@ -153,6 +160,9 @@ class Controller(QtCore.QObject):
         self._regions: dict[int, RegionSpec] = {}
         self._geoms: dict[int, object] = {}
         self._coarse = False  # dragging: implicit cells of 2 px instead of 1
+        # Phase 12b: «Accelerazione del calcolo» (QSettings, not the
+        # document): True evaluates general 2D inequalities per pixel.
+        self._region_accel_auto = True
         self._traces: dict[int, TraceInfo] = {}
         self._handles: dict[object, Handle] = {}
         self._labels: list[tuple[float, float, str]] = []
@@ -379,6 +389,77 @@ class Controller(QtCore.QObject):
         ]
         if all(np.isfinite(values).tolist()):
             self.canvas.view.set_window(values[0], values[1], values[2], values[3])
+
+    # -- GPU fill of 2D inequalities (phase 12b) ----------------------------------
+
+    def set_region_accel(self, auto: bool) -> None:
+        """Impostazioni → «Accelerazione del calcolo»: per-pixel fills on
+        the GPU (``auto``) or CPU only.  Immediate effect, no redraw of
+        the document: just resampling."""
+        if auto == self._region_accel_auto:
+            return
+        self._region_accel_auto = auto
+        self._resample_all()
+        self._schedule_emit()
+
+    def _region_translation(
+        self, info: LineInfo
+    ) -> tuple[CompiledShader | None, str | None]:
+        """``(shader, reason)``: whether a 2D inequality fill really runs
+        on the GPU.  ``reason`` is Italian for «Calcolo della riga…» and
+        ``None`` when the answer is yes (phase 12b)."""
+        kind = info.result.plot_as or info.kind
+        if kind is not LineKind.INEQUALITY:
+            return None, strings.SHADER_CPU_ROW
+        if not self._region_accel_auto:
+            return None, strings.SHADER_REASON_SETTING
+        if get_adapter() is None:
+            return None, strings.SHADER_REASON_NO_GPU
+        view = self.canvas.view
+        if view.log_x or view.log_y:
+            return None, strings.SHADER_REASON_LOG
+        if not region_precision_ok(view.sx, view.sy, view.bounds()):
+            return None, strings.SHADER_REASON_ZOOM
+        if info.node is None:
+            return None, strings.SHADER_CPU_ROW
+        # Explicit bands (``y < f(x)`` without restrictions) keep their
+        # triangle fill; only general conditions go through the shader.
+        top = info.node.expr if isinstance(info.node, Restrict) else info.node
+        if _explicit_form(top) is not None:
+            return None, strings.SHADER_REASON_EXPLICIT
+        try:
+            node = _inline_variables(info.node, _var_nodes(self.ws))
+        except MathError as error:
+            return None, error.message
+        atomics = _atomic_comparisons([node])
+        if not atomics:
+            return None, strings.SHADER_CPU_ROW
+        compiled = compile_condition(atomics, ("x", "y"), self.ws)
+        if isinstance(compiled, Unsupported):
+            return None, compiled.reason
+        if self.canvas.gpu_shader_rejected(compiled.source):
+            return None, strings.SHADER_REASON_REJECTED
+        return compiled, None
+
+    def _uniform_fn(self, names: tuple[str, ...]) -> Callable[[], list[float]]:
+        """Slider values read from the workspace at draw time, in uniform
+        order: a moving slider only changes the uniform buffer."""
+
+        def values() -> list[float]:
+            out: list[float] = []
+            for name in names:
+                value = 0.0
+                line = self.ws.symbols.get(name)
+                if line is not None:
+                    try:
+                        arr = expect_number(self.ws.value(line)).reshape(-1)
+                        value = float(arr[0]) if arr.size else 0.0
+                    except (MathError, IndexError, ValueError):
+                        value = 0.0
+                out.append(value)
+            return out
+
+        return values
 
     # -- document loading -------------------------------------------------------------
 
@@ -1105,10 +1186,16 @@ class Controller(QtCore.QObject):
                 self._rebuild_drawable(id)
                 continue
             seq = self._seq[id] = self._seq.get(id, 0) + 1
+            region_shader: tuple[str, tuple[str, ...]] | None = None
+            if kind is LineKind.INEQUALITY:
+                compiled, _reason = self._region_translation(info)
+                if compiled is not None:
+                    region_shader = (compiled.source, compiled.uniforms)
             try:
                 built = build_job(
                     self.ws, item, info, seq, self._view_state(), self._coarse,
                     axes=self._axes(), angle_scale=builtins.angle_scale(),
+                    region_shader=region_shader,
                 )
             except MathError:
                 built = None
@@ -1293,6 +1380,14 @@ class Controller(QtCore.QObject):
                 self._regions[id] = RegionSpec(
                     mask=payload.mask, snap=payload.snap, color=color,
                     opacity=opacity,
+                )
+            elif payload.shader is not None:
+                # Phase 12b: the fill is a full-screen shader draw; the
+                # borders above are the only CPU geometry left.
+                self._regions[id] = RegionSpec(
+                    shader=payload.shader, sliders=payload.sliders,
+                    param_fn=self._uniform_fn(payload.sliders),
+                    color=color, opacity=opacity,
                 )
         self._refresh_labels()
 
@@ -1860,6 +1955,8 @@ class Controller(QtCore.QObject):
 
         Shows whether the row is translatable for the GPU (with the WGSL
         text), computed on CPU (with the reason), or refused by the driver.
+        For 2D inequalities (phase 12b) it reports where the row is
+        **really** computed, with the reason when not on the GPU.
         """
         parent = self.parent()
         win = parent if isinstance(parent, QtWidgets.QWidget) else None
@@ -1874,6 +1971,10 @@ class Controller(QtCore.QObject):
                 strings.SHADER_DIALOG_TITLE,
                 strings.SHADER_CPU + info.error.message,
             )
+            return
+        kind = info.result.plot_as or info.kind
+        if kind is LineKind.INEQUALITY:
+            self._check_inequality_shader(win, info)
             return
         target = self._shader_target(info)
         if target is None:
@@ -1941,16 +2042,51 @@ class Controller(QtCore.QObject):
             return (info.node, ("x", "y"), True)
         return None
 
-    def _show_shader_text(self, win: QtWidgets.QWidget | None, source: str) -> None:
+    def _check_inequality_shader(
+        self, win: QtWidgets.QWidget | None, info: LineInfo
+    ) -> None:
+        """«Calcolo della riga…» su una disequazione 2D: the real state.
+
+        GPU fill when every condition of phase 12b holds, otherwise CPU
+        with the Italian reason (row kind, log axis, zoom, setting,
+        refused shader).
+        """
+        compiled, reason = self._region_translation(info)
+        if reason is not None:
+            QtWidgets.QMessageBox.information(
+                win, strings.SHADER_DIALOG_TITLE, strings.SHADER_CPU + reason
+            )
+            return
+        assert compiled is not None
+        if get_adapter() is None:
+            QtWidgets.QMessageBox.warning(
+                win, strings.SHADER_DIALOG_TITLE, strings.ERROR_NO_GPU
+            )
+            return
+        error = check_shader(get_device(), compiled.source)
+        if error is not None:
+            print(compiled.source, file=sys.stderr)
+            QtWidgets.QMessageBox.warning(
+                win,
+                strings.SHADER_DIALOG_TITLE,
+                strings.SHADER_REJECTED + "\n\n" + error,
+            )
+            return
+        self._show_shader_text(win, compiled.source, strings.SHADER_GPU_ROW)
+
+    def _show_shader_text(
+        self, win: QtWidgets.QWidget | None, source: str,
+        title: str = strings.SHADER_OK,
+    ) -> None:
         dialog = QtWidgets.QDialog(win)
         dialog.setWindowTitle(strings.SHADER_DIALOG_TITLE)
         dialog.resize(760, 520)
         layout = QtWidgets.QVBoxLayout(dialog)
-        title = QtWidgets.QLabel(strings.SHADER_OK)
-        font = title.font()
+        title_label = QtWidgets.QLabel(title)
+        font = title_label.font()
         font.setBold(True)
-        title.setFont(font)
-        layout.addWidget(title)
+        title_label.setFont(font)
+        layout.addWidget(title_label)
         text = QtWidgets.QPlainTextEdit(dialog)
         text.setReadOnly(True)
         text.setPlainText(source)
@@ -1967,11 +2103,49 @@ class Controller(QtCore.QObject):
     def export_data(self) -> dict:
         """Current geometry in draw order, for the SVG writer."""
         order = self._draw_order()
+        regions: list[RegionSpec] = []
+        for i in order:
+            spec = self._regions.get(i)
+            if spec is None:
+                continue
+            if spec.shader is not None and spec.mask is None:
+                # SVG has no shaders: the 2-px mask is sampled once,
+                # only at export time (phase 12b).
+                spec = self._export_region_mask(i, spec)
+            regions.append(spec)
         return {
             "curves": [s for i in order for s in self._specs.get(i, ())],
-            "regions": [self._regions[i] for i in order if i in self._regions],
+            "regions": regions,
             "points": [self._point_specs[i] for i in order if i in self._point_specs],
         }
+
+    def _export_region_mask(
+        self, id: int, spec: RegionSpec
+    ) -> RegionSpec:
+        """A mask-snapshot ``RegionSpec`` for the SVG writer, or the
+        shader spec unchanged when the condition cannot be sampled."""
+        info = self.ws.info(id)
+        view = self.canvas.view
+        if info is None or info.node is None or view.log_x or view.log_y:
+            return spec
+        try:
+            node = _inline_variables(info.node, _var_nodes(self.ws))
+        except MathError:
+            return spec
+        atomics = _atomic_comparisons([node])
+        if not atomics:
+            return spec
+        cond = _condition_fn(atomics, _globals_snapshot(self.ws))
+        sx, sy = view.sx, view.sy
+        w_px, h_px = int(view.width_px), int(view.height_px)
+        mask = mask_grid(cond, view.cx, view.cy, sx, sy, w_px, h_px)
+        snap = (
+            view.axis_cx(), view.axis_cy(), float(sx), float(sy),
+            float(w_px), float(h_px),
+        )
+        return RegionSpec(
+            mask=mask, snap=snap, color=spec.color, opacity=spec.opacity
+        )
 
     def export_targets(self) -> list[tuple[str, object]]:
         """(label, target) choices for the CSV export dialog."""

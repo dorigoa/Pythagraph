@@ -103,6 +103,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self._sizes_applied = False
         self._make_menus()
+        self.controller.set_region_accel(self._region_accel_mode() == "auto")
         self._restore_window()
         self.controller.start()
         self.controller.sync_settings()
@@ -282,6 +283,21 @@ class MainWindow(QtWidgets.QMainWindow):
                 lambda _checked, m=mode: self._set_theme_mode(m)
             )
         theme_menu.addActions(group.actions())
+        # Phase 12b: «Accelerazione del calcolo», come il tema in
+        # QSettings (non nel documento), con effetto immediato.
+        accel_menu = settings_menu.addMenu(strings.MENU_ACCEL)
+        accel_group = QtGui.QActionGroup(self)
+        for mode, label in (
+            ("auto", strings.ACCEL_AUTO),
+            ("cpu", strings.ACCEL_CPU),
+        ):
+            action = accel_group.addAction(label)
+            action.setCheckable(True)
+            action.setChecked(self._region_accel_mode() == mode)
+            action.triggered.connect(
+                lambda _checked, m=mode: self._set_region_accel(m)
+            )
+        accel_menu.addActions(accel_group.actions())
 
         help_menu = menu_bar.addMenu(strings.MENU_HELP)
         shader_action = help_menu.addAction(strings.HELP_ROW_SHADER)
@@ -516,6 +532,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.canvas.set_dark(dark)
         self.canvas3d.set_dark(dark)
         self.controller.set_dark(dark)
+
+    def _region_accel_mode(self) -> str:
+        """«Accelerazione del calcolo» salvata: ``auto`` o ``cpu``."""
+        mode = str(self._settings.value("gpu/region_fill", "auto"))
+        return mode if mode in ("auto", "cpu") else "auto"
+
+    def _set_region_accel(self, mode: str) -> None:
+        self._settings.setValue("gpu/region_fill", mode)
+        self.controller.set_region_accel(mode == "auto")
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self.document.settings, self)

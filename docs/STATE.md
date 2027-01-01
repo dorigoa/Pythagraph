@@ -27,99 +27,102 @@
   piano di sezione trascinabile, export STL binario.
 - Fase 12a: traduttore AST→WGSL in `codegen/` (SSA valore+validità, slider
   dall'uniform, costanti in float64), controllo di compilazione in
-  `render/shader_check.py`, menu Aiuto → «Calcolo della riga…». Nessun
-  disegno cambia: il codice generato non viene ancora usato per calcolare.
+  `render/shader_check.py`, menu Aiuto → «Calcolo della riga…».
+- Fase 12b: disequazioni 2D generali colmate da uno shader per pixel
+  (`render/fill2d.ShaderFillRenderer` + cache pipeline LRU), stato e bordi
+  ancora su CPU, menu Impostazioni → «Accelerazione del calcolo»,
+  «Calcolo della riga…» dice se la riga è davvero su GPU e perché.
 
-## Interfacce pubbliche (principali; fase 12a in cima)
+## Interfacce pubbliche (principali; fase 12b in cima)
 
-### codegen/wgsl.py (importa solo core/, niente Qt/wgpu/NumPy)
-- `CompiledShader(source, uniforms, node_count)` / `Unsupported(reason)`.
-- `compile_expr(node, variables, ws) -> CompiledShader | Unsupported`:
-  genera `fn f(x,y,z) -> vec2f` (valore e validità 1.0/0.0).
-- `compile_condition(atomics, variables, ws)`: terne di
-  `ui/compute._atomic_comparisons` → `fn cond(x,y,z) -> bool`, congiunzione;
-  un lato non valido rende il confronto falso.
-- `uniform_values(compiled, ws) -> list[float]`: valori attuali degli
-  slider, nell'ordine dell'uniform buffer.
-- Slider (`NUMBER_DEF`) letti da `params: array<vec4f, 16>`
-  (`@group(0) @binding(1)`, max 64); mai scritti nel testo. Righe accettate
-  dal menu: `y=f(x)`, `z=f(x,y)`, implicite 2D/3D, disequazioni 2D.
+### render/pipeline_cache.py
+- `PipelineCache`: `get/put` per chiave `(testo WGSL, formato target)`,
+  max 128 pipeline (LRU); `rejected/reject(source)` per i testi rifiutati.
 
-### codegen/runtime.py
-- `RUNTIME`: WGSL di supporto (`_ok`, `_fin`, `_slider`, `_round`) + la
-  dichiarazione dell'uniform `params`, e `_pow` (base positiva); precede sempre il testo generato.
+### render/fill2d.py
+- `RegionSpec(tri, mask, snap, color, opacity, shader, sliders, param_fn)`:
+  con `shader` il riempimento è per pixel; `param_fn()` rilegge gli slider
+  dal workspace a ogni disegno.
+- `ShaderFillRenderer(device)`: `begin_frame()`, `rejected(source)`,
+  `draw(rp, source, center, step, screen, color, params, target_format)
+  -> bool` (False = rifiutato, già su stderr, ripiego CPU).
+- `region_precision_ok(sx, sy, bounds) -> bool`: soglia `1e-5` del piano.
 
-### render/shader_check.py
-- `check_shader(device, source) -> str | None`: aggiunge vertex e
-  fragment minimi, crea modulo e pipeline, restituisce l'errore o `None`.
-  Solo dal thread dell'interfaccia.
+### codegen/wgsl.py, codegen/runtime.py (invariati dalla 12a)
+- `compile_condition(atomics, variables, ws) -> CompiledShader | Unsupported`;
+  `uniform_values(compiled, ws)`; RUNTIME con `params` al binding 1.
 
-### ui/expression_panel.py
-- `last_focus() -> int | None`: id della riga il cui editor ha avuto il
-  fuoco per ultimo (focus track via event filter sul widget editor).
+### ui/compute.py
+- `RegionResult(..., status, shader=None, sliders=())`: con `shader` non c'è
+  `mask`; lo stato usa `mask_grid(cell_px=8)` confermato a 2 px.
+- `build_job(..., region_shader=(source, sliders) | None)`.
+
+### ui/canvas2d.py
+- `gpu_shader_rejected(source) -> bool`; `_render_target(..., target_format)`
+  (schermo: formato della superficie, export PNG: `rgba8unorm`).
 
 ### ui/controller.py
-- `check_row_shader()`: azione del menu Aiuto; mostra WGSL in sola lettura,
-  «Calcolata su CPU: » + motivo, o «Shader rifiutato dalla scheda» (il testo
-  WGSL va su stderr). Helper di modulo `_unwrap_restrict` /
-  `_rebuild_restrict` per le righe con restrizioni `{...}`.
+- `set_region_accel(auto)`: effetto immediato (impostazione in QSettings).
+- `_region_translation(info) -> (CompiledShader | None, motivo | None)`.
+- `export_data()`: per le regioni shader produce una maschera 2 px solo
+  all'esportazione SVG (`_export_region_mask`).
 
-### sampling/implicit3d.py (puro, senza Qt)
-- `sample_implicit3d(F, bounds, coarse, grad, cancel) -> Implicit3DMesh`:
-  marching tetrahedra, griglia due livelli 48³→192³, regula falsi.
-- `sample_caps(cond, bounds, grid, cancel)`, `clip_triangles(...)`.
-
-### render/transparency.py (wgpu/WGSL)
-- `TransparentRenderer`: WBOIT con fallback alpha blending (`draw_blended`);
-  `draw_oit(rp, spec)` / `compose(rp, scene, accum, trans)`.
-
-### ui/compute3d.py, ui/controller3d.py, ui/export.py
-- `build_job3d(ws, item, info, seq, view, coarse, angle_scale=1.0)`;
-  `Controller3D.stl_meshes()`, `mark_coarse()`; `export.export_stl(...)`.
-
-### core (aggiunte fase 11)
-- `LineKind`: `INEQUALITY_3D`, `CYL_R`, `CYL_Z`, `SPH_RHO`, `SPHERE_3D`,
-  `TRIANGLE_3D`; `SOLID_NAMES = {"sphere", "triangle"}`.
+### sampling/regions.py
+- `mask_grid(..., cell_px=2.0)`: celle più larghe per lo stato (8 px).
 
 ## Decisioni
 
-- `main` contiene le fasi 1-11; il branch `fase-12a` aggiunge il codegen.
-- NaN/inf nel modello WGSL: ogni operazione usa argomenti sicuri
-  (`max`, `select`, `clamp`) e la coppia `vN`/`kN`; risultati oltre 1e30
-  diventano non validi con valore 0.0 (`_fin`/`_ok`), così un inf non viene
-  mai consumato da un confronto o da una moltiplicazione per zero.
-- I sottoalberi di soli numeri li calcola `core/evaluator.evaluate` in
-  float64 (`_constant`): stesse regole della CPU e nessuna divisione costante
-  per zero nel testo (`1/0` = non valido); oltre 1e30 → `Unsupported`.
-- La memoizzazione SSA usa un numero di scope (`_scoped`), ripristinato
-  all'uscita da funzioni, sommatorie e `with`.
-- Slider: l'uniform contiene solo quelli usati dalla riga, in ordine di primo
-  uso (`CompiledShader.uniforms`); `uniform_values` legge dal workspace.
-- Derivate solo simboliche (`ws.deriver()`); il ripiego numerico resta su
-  CPU (`Unsupported`). Righe con errore: «Calcolata su CPU: » + messaggio.
+- `main` contiene le fasi 1-11; il branch `fase-12b` parte da `main` con
+  la 12a Unità (12a approvata dall'utente avviando la 12b).
+- Fill GPU solo per disequazioni generali lineari: fasce esplicite, assi
+  log, zoom oltre `1e-5`, impostazione «Solo CPU» e shader rifiutato
+  restano su CPU; la precisione è verificata a ogni fotogramma
+  (`region_precision_ok`), sotto soglia il riempimento salta finché il
+  worker non rimanda la maschera CPU.
+- Layout dei binding **esplicito** (binding 0 vista, 1 `params`): senza
+  slider il binding `params` resterebbe fuori con `layout="auto"` e il bind
+  group verrebbe rifiutato.
+- Cache pipeline per `(testo, formato)` (l'export usa `rgba8unorm`); i
+  rifiuti sono ricordati per solo testo, mai ritentati.
+- Stato «sempre vera/mai vera»: celle da 8 px (4 volte le celle da 2 px),
+  conferma a 2 px prima di dichiararlo; uno stato errato è possibile solo
+  per regioni più sottili di 8 px ovunque.
+- Valori degli slider riletti dal workspace a ogni disegno (`param_fn`):
+  zoom, pan e slider cambiano solo l'uniform, niente ricompilazione né
+  lavoro in thread.
+- NaN/inf nel modello WGSL (12a): argomenti sicuri e coppia `vN`/`kN`;
+  oltre 1e30 non valido. Costanti calcolate in float64 da `core/evaluator`.
+- Slider: uniform con solo gli usati, in ordine di primo uso; `uniform`
+  massimo 64.
+- Derivate solo simboliche per la GPU; righe con errore: «Calcolata su
+  CPU: » + messaggio.
 - Trasmissività in `rgba8unorm`; WBOIT con fallback; curve di sezione su
   CPU; taglio restrizioni per bisezione; normali delle implicite in spazio
-  cubo; cilindriche/sferiche come superficie parametrica a tempo di job
-  (vedi fase 11, invariate).
-- Zoom e pan 3D: `_remap_specs` cambia solo `SurfaceSpec.offset/scale`;
-  i buffer si ricaricano solo se gli array cambiano (`_Slot.upload`).
-- Raffinamento 3D: si esaminano solo i figli delle celle scelte; entrando
-  in 3D si azzerano i numeri di sequenza del worker 2D.
+  cubo; cilindriche/sferiche come superficie parametrica (fase 11).
+- Zoom e pan 3D: `_remap_specs` cambia solo `SurfaceSpec.offset/scale`; i
+  buffer si ricaricano solo se gli array cambiano.
 
 ## Problemi noti
 
-- Mancano la 12b (disequazioni calcolate su GPU) e la 12c (griglie su GPU):
-  il codice generato della 12a non viene ancora usato per calcolare.
+- Mancano la 12c (griglie su GPU) e l'uso GPU delle curve: solo il
+  riempimento delle disequazioni 2D passa dalla GPU.
+- Con «Automatica», uno zoom che scende sotto la soglia di precisione fa
+  sparire il riempimento per i ~60 ms del debounce (poi torna la maschera
+  CPU); nessuna maschera CPU viene tenuta come ripiego temporaneo.
+- `compile_condition` gira al thread dell'interfaccia a ogni ricampionamento
+  della riga (nessuna cache per testo): espressioni grandi possono
+  costare qualcosina per ogni pan/zoom.
+- Stato «sempre vera/mai vera» con celle da 8 px: regioni più sottili di
+  8 px ovunque possono essere dichiarate vuote (confermata a 2 px solo se
+  lo stato grossolano è uniforme).
 - I risultati oltre 1e30 sono non validi su GPU ma definiti su CPU.
-- `f'(x)` con `f` definita dall'utente: il codice CPU non lega l'apice
-  all'argomento (da verificare a mano); nel traduttore è `Unsupported`.
-- `check_shader` usa il formato `bgra8unorm` per la pipeline di controllo,
-  non il formato reale della superficie.
+- `f'(x)` con `f` definita dall'utente: nel traduttore è `Unsupported`.
+- `check_shader` usa il formato `bgra8unorm` per la pipeline di controllo.
 - Nessun test automatico (regola del progetto): tutto da provare a mano.
 - WBOIT non ha sorting esatto; `compose` somma `accum` senza dividerlo.
 - Le equazioni implicite usano sempre opacità 0,55.
-- `sampling/implicit.py` (2D) tratta allo stesso modo i punti non valutati.
-- Coperchi delle disequazioni a griglia fissa: bordi un po' rugosi.
+- Coperchi delle disequazioni 3D a griglia fissa: bordi un po' rugosi.
 - STL senza verifica di manifold; funzioni con `z` in liste restano
   `IMPLICIT_3D`.
-- `controller.py` ~2050 righe: da dividere in una fase successiva.
+- `controller.py` ~2240 righe e `compute.py` ~1080: da dividere in una
+  fase successiva.
