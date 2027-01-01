@@ -674,6 +674,8 @@ class _LatexParser:
                 break
         if variable is None or low is None or high is None:
             raise self._error("completa la formula", tok)
+        if self.cur() is None:
+            raise self._error("manca l'espressione dopo gli estremi")
         # The body is read greedily up to the product; a weaker body comes
         # from to_latex wrapped in parentheses.
         body = self.multiplicative()
@@ -714,6 +716,9 @@ class _LatexParser:
                 high = self._argument()
         if low is None or high is None:
             raise self._error("completa la formula", tok)
+        cur = self.cur()
+        if cur is None or cur.kind == DIFF:
+            raise self._error("manca la funzione da integrare dopo gli estremi", cur)
         # An explicit "\mathrm{d}" wins: then every letter "d" is a factor.
         body = self.comparison(integrand=not self._explicit_differential())
         var = self._eat_differential()

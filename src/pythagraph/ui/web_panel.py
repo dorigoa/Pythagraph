@@ -79,8 +79,12 @@ def inline_shortcuts() -> dict[str, str]:
     out["cbrt"] = "\\sqrt[3]{#?}"
     out["nthroot"] = "\\sqrt[#?]{#?}"
     out["abs"] = "\\left|#?\\right|"
-    for name in ("sum", "prod", "int"):
-        out[name] = f"\\{name}_{{#?}}^{{#?}}"
+    # The body has its own slot, and the integral its differential: the
+    # user sees what is missing, and the right arrow goes through the slots
+    # in order (lower limit, upper limit, body).
+    for name in ("sum", "prod"):
+        out[name] = f"\\{name}_{{n=#?}}^{{#?}}#?"
+    out["int"] = "\\int_{#?}^{#?}#?\\,\\mathrm{d}x"
     # Constants: "e" is skipped, a single letter needs no shortcut.
     out["infinity"] = "\\infty"
     for greek in sorted(names.GREEK_WORDS):  # pi and tau included

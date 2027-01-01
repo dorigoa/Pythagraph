@@ -112,6 +112,8 @@
 - (13b) Incollato: se `parse` lo legge, il suo LaTeX entra al cursore;
   altrimenti lo inserisce MathLive. Testo non valido: riga `<input>`, che
   torna MathLive se è valida quando perde il fuoco (`blur_text`).
+- (13b) `int`, `sum`, `prod` inseriscono un modello completo di caselle:
+  estremi, corpo e, per l'integrale, `\mathrm{d}x`.
 - (13b) Undo/redo dei campi: intercettati in JS in fase di cattura e
   inviati come `command`, mai la cronologia interna di MathLive.
 - (13b) Schema `pythagraph://` registrato prima della QApplication;
