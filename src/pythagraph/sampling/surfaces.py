@@ -18,6 +18,9 @@ Quad handling:
   vertex as close to the domain border as possible, so surfaces like
   ``sqrt(4 - x^2 - y^2)`` reach the edge of their domain;
 * anything else is skipped.
+
+The special quads are handled in batches, never point by point: a dome
+has thousands of them along its rim.
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ BISECTIONS = 10
 FLAT_DEV = 0.15
 # Above this relative deviation the quad is a jump, not a slope.
 JUMP_DEV = 0.5
-# Safety cap on fan/border quads handled one by one in Python.
+# Safety cap on the fan quads and on the border quads of one mesh.
 MAX_SPECIAL_QUADS = 20_000
 # Adaptive curve: split intervals whose projected endpoints are farther.
 CURVE_TOL_PX = 2.0
@@ -49,7 +52,25 @@ class SurfaceCancelled(SamplingCancelled):
     treats it like the 2D :class:`SamplingCancelled`: job dropped, no error)."""
 
 
-Extra = list[tuple[np.ndarray, np.ndarray, np.ndarray]]  # (world, normal, param)
+class _Extra:
+    """Vertices appended after the ``base`` ones of the regular grid."""
+
+    def __init__(self, base: int) -> None:
+        self.count = base
+        self.verts: list[np.ndarray] = []  # (n, 3) world
+        self.norms: list[np.ndarray] = []  # (n, 3) unit or zero, cube space
+        self.params: list[np.ndarray] = []  # (n, 2)
+
+    def add(
+        self, verts: np.ndarray, norms: np.ndarray, u: np.ndarray, v: np.ndarray
+    ) -> np.ndarray:
+        """Append one batch and return the indices of its vertices."""
+        ids = np.arange(self.count, self.count + verts.shape[0], dtype=np.int64)
+        self.count += verts.shape[0]
+        self.verts.append(verts)
+        self.norms.append(norms)
+        self.params.append(np.stack([u, v], axis=1))
+        return ids
 
 
 def surface_mesh(
@@ -94,21 +115,12 @@ def surface_mesh(
     norms = _normals(verts, valid, center, half)
     params = np.stack([U, V], axis=-1)
 
-    def pos1(u: float, v: float) -> np.ndarray:
-        with np.errstate(all="ignore"):
-            x, y, z = position(np.array([[u]]), np.array([[v]]))
-        return np.array([np.asarray(x).ravel()[0], np.asarray(y).ravel()[0],
-                         np.asarray(z).ravel()[0]], dtype=np.float64)
-
-    idx, extra = _triangles(verts, valid, U, V, pos1, position, nu, nv, cancel)
-    grid_verts = verts.reshape(-1, 3)
-    grid_norms = norms.reshape(-1, 3)
-    grid_params = params.reshape(-1, 2)
-    if extra:
-        ex = np.asarray(extra)
-        grid_verts = np.concatenate([grid_verts, ex[:, 0]])
-        grid_norms = np.concatenate([grid_norms, ex[:, 1]])
-        grid_params = np.concatenate([grid_params, ex[:, 2]])
+    extra = _Extra(nu * nv)
+    idx = _triangles(verts, valid, U, V, position, half, extra, cancel)
+    grid_verts = np.concatenate([verts.reshape(-1, 3), *extra.verts])
+    grid_norms = np.concatenate([norms.reshape(-1, 3), *extra.norms])
+    grid_params = np.concatenate([params.reshape(-1, 2), *extra.params])
+    _fill_normals(grid_verts, grid_norms, idx, half)
     if clip is not None:
         return _clip_mesh(grid_verts, grid_norms, grid_params, idx, clip, cancel)
     return grid_verts, grid_norms, grid_params, idx
@@ -247,32 +259,62 @@ def _normals(
     return out
 
 
-def _normal_at(pos1: F, u: float, v: float, du: float, dv: float) -> np.ndarray:
-    """Unit normal at a single refined point, from small differences."""
-    base = pos1(u, v)
-    if not np.isfinite(base).all():
-        return np.zeros(3)
+def _fill_normals(
+    verts: np.ndarray, norms: np.ndarray, idx: np.ndarray, half: np.ndarray
+) -> None:
+    """Give the vertices left without a normal the average of their faces.
 
-    def axis_step(d: float, along_u: bool) -> np.ndarray | None:
-        pp = pos1(u + d, v) if along_u else pos1(u, v + d)
-        pm = pos1(u - d, v) if along_u else pos1(u, v - d)
-        fp = np.isfinite(pp).all()
-        fm = np.isfinite(pm).all()
-        if fp and fm:
-            return (pp - pm) / (2.0 * d)
-        if fp:
-            return (pp - base) / d
-        if fm:
-            return (base - pm) / d
-        return None
+    The differences fail next to the domain border (a neighbour is
+    undefined) and where the parametrization degenerates; a zero normal
+    cannot be normalized by the shader.  ``norms`` is modified in place.
+    """
+    if idx.size == 0:
+        return
+    missing = ~norms.any(axis=1)
+    tri = idx[missing[idx].any(axis=1)]
+    if tri.size == 0:
+        return
+    pos = verts[tri] / half  # (m, 3, 3), cube proportions
+    face = np.cross(pos[:, 1] - pos[:, 0], pos[:, 2] - pos[:, 0])
+    total = np.zeros_like(norms)
+    for k in range(3):
+        np.add.at(total, tri[:, k], face)
+    length = np.linalg.norm(total, axis=1)
+    ok = missing & (length > 1e-300)
+    norms[ok] = total[ok] / length[ok, None]
 
-    pu, pv = axis_step(du, True), axis_step(dv, False)
-    if pu is None or pv is None:
-        return np.zeros(3)
-    # Positive per-axis step scalings do not change the cross direction.
-    n = np.cross(pu, pv)
-    norm = float(np.linalg.norm(n))
-    return n / norm if norm > 1e-300 else np.zeros(3)
+
+def _points(position: F, u: np.ndarray, v: np.ndarray) -> np.ndarray:
+    """``position`` on 1-D parameters as ``(n, 3)`` world points."""
+    with np.errstate(all="ignore"):
+        xyz = position(u, v)
+    return np.stack(
+        [np.broadcast_to(np.asarray(c, dtype=np.float64), u.shape) for c in xyz],
+        axis=1,
+    )
+
+
+def _normals_at(
+    position: F, base: np.ndarray, u: np.ndarray, v: np.ndarray,
+    du: np.ndarray, dv: np.ndarray, half: np.ndarray,
+) -> np.ndarray:
+    """Cube-space unit normals at the points ``base = position(u, v)``,
+    from small differences, one-sided next to the domain border; zero
+    where they do not exist (see :func:`_fill_normals`)."""
+
+    def slope(su: np.ndarray | float, sv: np.ndarray | float) -> np.ndarray:
+        plus = _points(position, u + su, v + sv)
+        minus = _points(position, u - su, v - sv)
+        has_plus = np.isfinite(plus).all(axis=1)[:, None]
+        has_minus = np.isfinite(minus).all(axis=1)[:, None]
+        # Only the direction matters, not the length of the step.
+        return np.where(has_plus, plus, base) - np.where(has_minus, minus, base)
+
+    with np.errstate(all="ignore"):
+        n = np.cross(slope(du, 0.0) / half, slope(0.0, dv) / half)
+        length = np.linalg.norm(n, axis=1, keepdims=True)
+        good = np.isfinite(length) & (length > 1e-300)
+        return np.where(good, n / np.where(good, length, 1.0), 0.0)
 
 
 # -- triangle construction ---------------------------------------------------------
@@ -280,34 +322,34 @@ def _normal_at(pos1: F, u: float, v: float, du: float, dv: float) -> np.ndarray:
 
 def _triangles(
     verts: np.ndarray, valid: np.ndarray, U: np.ndarray, V: np.ndarray,
-    pos1: F, position: F, nu: int, nv: int, cancel: Callable[[], bool] | None,
-) -> tuple[np.ndarray, Extra]:
-    """Indices into the flattened grid, plus appended extra vertices.
-
-    An extra vertex is ``(world, normal, param)``; its index is
-    ``nu * nv + order_of_apparition``.
-    """
-    base = nu * nv
-    extra: Extra = []
+    position: F, half: np.ndarray, extra: _Extra,
+    cancel: Callable[[], bool] | None,
+) -> np.ndarray:
+    """``int32`` indices into the flattened grid followed by ``extra``."""
     c00 = valid[:-1, :-1]
     c10 = valid[1:, :-1]
     c11 = valid[1:, 1:]
     c01 = valid[:-1, 1:]
     nvalid = c00.astype(np.int8) + c10 + c11 + c01
     tris: list[np.ndarray] = []
-    _four_corner_quads(verts, nvalid == 4, pos1, position, U, V, nv, base,
-                       extra, tris, cancel)
-    two = nvalid == 2
-    diagonal = two & ((c00 & c11) | (c10 & c01))
-    border = (nvalid == 3) | (two & ~diagonal)
+    _four_corner_quads(verts, nvalid == 4, position, U, V, half, extra, tris, cancel)
+    diagonal = (nvalid == 2) & ((c00 & c11) | (c10 & c01))
+    border = (nvalid == 3) | ((nvalid == 2) & ~diagonal)
     if border.any():
-        _border_quads(verts, U, V, c00, c10, c11, c01, border, pos1, nv,
-                      base, extra, tris, cancel)
-    if tris:
-        idx = np.concatenate(tris, axis=0).astype(np.int32)
-    else:
-        idx = np.zeros((0, 3), dtype=np.int32)
-    return idx, extra
+        _border_quads(valid, border, position, U, V, half, extra, tris, cancel)
+    if not tris:
+        return np.zeros((0, 3), dtype=np.int32)
+    return np.concatenate(tris, axis=0).astype(np.int32)
+
+
+def _quad_corners(
+    i: np.ndarray, j: np.ndarray, U: np.ndarray, V: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Grid index, ``u`` and ``v`` of the corners of each quad, ``(m, 4)``
+    each, counterclockwise in the parameter plane."""
+    ci = np.stack([i, i + 1, i + 1, i], axis=1)
+    cj = np.stack([j, j, j + 1, j + 1], axis=1)
+    return ci * U.shape[1] + cj, U[ci, cj], V[ci, cj]
 
 
 def _quad_spread(verts: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
@@ -323,8 +365,8 @@ def _quad_spread(verts: np.ndarray, i: np.ndarray, j: np.ndarray) -> np.ndarray:
 
 
 def _four_corner_quads(
-    verts: np.ndarray, four: np.ndarray, pos1: F, position: F,
-    U: np.ndarray, V: np.ndarray, nv: int, base: int, extra: Extra,
+    verts: np.ndarray, four: np.ndarray, position: F,
+    U: np.ndarray, V: np.ndarray, half: np.ndarray, extra: _Extra,
     tris: list[np.ndarray], cancel: Callable[[], bool] | None,
 ) -> None:
     if not four.any():
@@ -347,6 +389,7 @@ def _four_corner_quads(
     plain = ok & (dev <= FLAT_DEV)
     fan = ok & (dev > FLAT_DEV) & (dev <= JUMP_DEV)
     if plain.any():
+        nv = U.shape[1]
         pi, pj = i[plain], j[plain]
         a = pi * nv + pj
         b = (pi + 1) * nv + pj
@@ -357,145 +400,101 @@ def _four_corner_quads(
     fan_sel = np.flatnonzero(fan)
     if fan_sel.size > MAX_SPECIAL_QUADS:
         fan_sel = fan_sel[:MAX_SPECIAL_QUADS]
-    for n, k in enumerate(fan_sel):
-        if cancel is not None and (n & 63) == 0 and cancel():
+    if fan_sel.size:
+        if cancel is not None and cancel():
             raise SurfaceCancelled()
-        ii, jj = int(i[k]), int(j[k])
-        ids = [ii * nv + jj, (ii + 1) * nv + jj, (ii + 1) * nv + jj + 1, ii * nv + jj + 1]
-        _emit_fan(ii, jj, ids, U, V, pos1, nv, base, extra, tris)
+        _fans(i[fan_sel], j[fan_sel], position, U, V, half, extra, tris)
 
 
-def _emit_fan(
-    i: int, j: int, ids: list[int], U: np.ndarray,
-    V: np.ndarray, pos1: F, nv: int, base: int, extra: Extra,
-    tris: list[np.ndarray],
+def _fans(
+    i: np.ndarray, j: np.ndarray, position: F, U: np.ndarray, V: np.ndarray,
+    half: np.ndarray, extra: _Extra, tris: list[np.ndarray],
 ) -> None:
-    """Eight triangles around the quad center, through the edge midpoints."""
-    um = 0.25 * (U[i, j] + U[i + 1, j] + U[i + 1, j + 1] + U[i, j + 1])
-    vm = 0.25 * (V[i, j] + V[i + 1, j] + V[i + 1, j + 1] + V[i, j + 1])
-    du = abs(U[i + 1, j] - U[i, j]) * 0.5 or 1e-9
-    dv = abs(V[i, j + 1] - V[i, j]) * 0.5 or 1e-9
-    mid_params = [
-        (0.5 * (U[i, j] + U[i + 1, j]), V[i, j]),
-        (U[i + 1, j], 0.5 * (V[i + 1, j] + V[i + 1, j + 1])),
-        (0.5 * (U[i + 1, j + 1] + U[i, j + 1]), V[i + 1, j + 1]),
-        (U[i, j], 0.5 * (V[i, j] + V[i, j + 1])),
+    """Eight triangles around each quad center, through the edge midpoints."""
+    ids, u4, v4 = _quad_corners(i, j, U, V)
+    du = 0.5 * np.abs(u4[:, 1] - u4[:, 0])
+    dv = 0.5 * np.abs(v4[:, 3] - v4[:, 0])
+    ok = np.ones(i.size, dtype=bool)
+
+    def add(u: np.ndarray, v: np.ndarray) -> np.ndarray:
+        nonlocal ok
+        pts = _points(position, u, v)
+        ok = ok & np.isfinite(pts).all(axis=1)
+        return extra.add(pts, _normals_at(position, pts, u, v, du, dv, half), u, v)
+
+    # ``mids[k]`` lies between the corners ``k`` and ``k + 1``.
+    mids = [
+        add(0.5 * (u4[:, k] + u4[:, (k + 1) % 4]), 0.5 * (v4[:, k] + v4[:, (k + 1) % 4]))
+        for k in range(4)
     ]
-    mids: list[int] = []
-    for (uu, vv) in mid_params:
-        pid = _add_point((uu, vv), pos1, base, extra, du, dv)
-        if pid is None:
-            return  # a midpoint is undefined: keep the whole quad out
-        mids.append(pid)
-    c_id = _add_point((um, vm), pos1, base, extra, du, dv)
-    if c_id is None:
-        return
-    t = []
+    center = add(u4.mean(axis=1), v4.mean(axis=1))
     for k in range(4):
-        nxt = ids[(k + 1) % 4]
-        t.append([c_id, mids[k], nxt])
-        t.append([c_id, nxt, mids[(k + 1) % 4]])
-    tris.append(np.asarray(t, dtype=np.int64))
+        corner = ids[:, (k + 1) % 4]
+        tris.append(np.stack([center, mids[k], corner], axis=1)[ok])
+        tris.append(np.stack([center, corner, mids[(k + 1) % 4]], axis=1)[ok])
 
 
 def _border_quads(
-    verts: np.ndarray, U: np.ndarray, V: np.ndarray, c00: np.ndarray,
-    c10: np.ndarray, c11: np.ndarray, c01: np.ndarray, border: np.ndarray,
-    pos1: F, nv: int, base: int, extra: Extra, tris: list[np.ndarray],
-    cancel: Callable[[], bool] | None,
+    valid: np.ndarray, border: np.ndarray, position: F,
+    U: np.ndarray, V: np.ndarray, half: np.ndarray, extra: _Extra,
+    tris: list[np.ndarray], cancel: Callable[[], bool] | None,
 ) -> None:
-    ij = np.argwhere(border)
-    if ij.shape[0] > MAX_SPECIAL_QUADS:
-        ij = ij[:MAX_SPECIAL_QUADS]
-    ok_stack = np.stack([c00, c10, c11, c01], axis=0)  # (4, nu-1, nv-1)
-    for n, (i, j) in enumerate(ij):
-        if cancel is not None and (n & 255) == 0 and cancel():
+    """Quads crossed by the domain border: the invalid corners are replaced
+    by points bisected along the edges that lead to them.
+
+    One invalid corner gives the pentagon ``q0, q1, q2, Q, P`` (``P`` on
+    ``q0 -> nan``, ``Q`` on ``q2 -> nan``); two adjacent ones, ``ka`` and
+    ``kb`` counterclockwise, give the quad ``q1, q0, P, Q`` (``P`` on
+    ``q0 -> ka``, ``Q`` on ``q1 -> kb``).
+    """
+    i, j = np.nonzero(border)
+    i, j = i[:MAX_SPECIAL_QUADS], j[:MAX_SPECIAL_QUADS]
+    ids, u4, v4 = _quad_corners(i, j, U, V)
+    bad = ~valid.reshape(-1)[ids]
+    single = bad.sum(axis=1) == 1
+    rows = np.arange(i.size)
+    # First invalid corner, counterclockwise, and the one after it.
+    first = np.where(
+        single, np.argmax(bad, axis=1), np.argmax(bad & np.roll(bad, -1, axis=1), axis=1)
+    )
+    last = np.where(single, first, (first + 1) % 4)
+    before, after = (first - 1) % 4, (last + 1) % 4
+    # Thousandth of a cell: small, but meaningful at any zoom.
+    du = 1e-3 * np.abs(u4[:, 1] - u4[:, 0])
+    dv = 1e-3 * np.abs(v4[:, 3] - v4[:, 0])
+
+    def border_point(good: np.ndarray, nan: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        if cancel is not None and cancel():
             raise SurfaceCancelled()
-        i, j = int(i), int(j)
-        corners = [verts[i, j], verts[i + 1, j], verts[i + 1, j + 1], verts[i, j + 1]]
-        ids = [i * nv + j, (i + 1) * nv + j, (i + 1) * nv + j + 1, i * nv + j + 1]
-        params = [(float(U[i, j]), float(V[i, j])), (float(U[i + 1, j]), float(V[i + 1, j])),
-                  (float(U[i + 1, j + 1]), float(V[i + 1, j + 1])), (float(U[i, j + 1]), float(V[i, j + 1]))]
-        bad = [k for k in range(4) if not ok_stack[k, i, j]]
-        if len(bad) == 1:
-            _three_corner_fill(ids, params, bad[0], pos1, base, extra, tris)
-        elif len(bad) == 2:
-            if (bad[1] - bad[0]) % 4 != 1:
-                bad = [bad[1], bad[0]]
-            _two_corner_fill(ids, params, bad, pos1, base, extra, tris)
+        u, v = _bisect_params(
+            position, u4[rows, good], v4[rows, good], u4[rows, nan], v4[rows, nan]
+        )
+        pts = _points(position, u, v)
+        norms = _normals_at(position, pts, u, v, du, dv, half)
+        return extra.add(pts, norms, u, v), np.isfinite(pts).all(axis=1)
+
+    after_id, after_ok = border_point(after, last)
+    before_id, before_ok = border_point(before, first)
+    ok = after_ok & before_ok
+    a, b = ids[rows, after], ids[rows, before]
+    middle = ids[rows, (first + 2) % 4]  # the corner opposite to a single one
+    # The polygon is ``after, (middle), before, before_id, after_id``.
+    tris.append(np.stack([a, middle, b], axis=1)[single])
+    tris.append(np.stack([a, b, before_id], axis=1)[ok])
+    tris.append(np.stack([a, before_id, after_id], axis=1)[ok])
 
 
-def _add_point(
-    param: tuple[float, float], pos1: F, base: int, extra: Extra,
-    du: float = 0.0, dv: float = 0.0,
-) -> int | None:
-    u, v = param
-    p = pos1(u, v)
-    if not np.isfinite(p).all():
-        return None
-    nrm = _normal_at(pos1, u, v, du or 1e-6, dv or 1e-6)
-    extra.append((p, nrm, np.array([u, v], dtype=np.float64)))
-    return base + len(extra) - 1
-
-
-def _bisect_param(pa: tuple[float, float], pb: tuple[float, float], pos1: F
-                  ) -> tuple[float, float]:
-    """Parameter of the last valid point on the segment pa (valid) -> pb."""
-    lo, hi = 0.0, 1.0
+def _bisect_params(
+    position: F, ua: np.ndarray, va: np.ndarray, ub: np.ndarray, vb: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Last valid parameters on each segment ``a`` (valid) -> ``b``."""
+    lo, hi = np.zeros(ua.shape), np.ones(ua.shape)
     for _ in range(BISECTIONS):
         mid = 0.5 * (lo + hi)
-        u = pa[0] + (pb[0] - pa[0]) * mid
-        v = pa[1] + (pb[1] - pa[1]) * mid
-        if np.isfinite(pos1(u, v)).all():
-            lo = mid
-        else:
-            hi = mid
-    return (pa[0] + (pb[0] - pa[0]) * lo, pa[1] + (pb[1] - pa[1]) * lo)
-
-
-def _three_corner_fill(
-    ids: list[int], params: list[tuple[float, float]], k_nan: int, pos1: F,
-    base: int, extra: Extra, tris: list[np.ndarray],
-) -> None:
-    """Pentagon ``q0,q1,q2,Q,P`` replacing the invalid corner ``q3``.
-
-    ``q0,q1,q2`` are the valid corners in counterclockwise order; ``P``
-    bisects the edge ``q0 -> nan`` and ``Q`` the edge ``q2 -> nan``.
-    """
-    order = [(k_nan + 1) % 4, (k_nan + 2) % 4, (k_nan + 3) % 4]
-    i0, i1, i2 = (ids[k] for k in order)
-    p0, p2 = params[order[0]], params[order[2]]
-    pn = params[k_nan]
-    tri = [[i0, i1, i2]]
-    qp = _add_point(_bisect_param(p2, pn, pos1), pos1, base, extra)
-    pp = _add_point(_bisect_param(p0, pn, pos1), pos1, base, extra)
-    if qp is not None and pp is not None:
-        tri.append([i0, i2, qp])
-        tri.append([i0, qp, pp])
-    elif qp is not None:
-        tri.append([i0, i2, qp])
-    elif pp is not None:
-        tri.append([i0, pp, i2])
-    tris.append(np.asarray(tri, dtype=np.int64))
-
-
-def _two_corner_fill(
-    ids: list[int], params: list[tuple[float, float]], bad: list[int], pos1: F,
-    base: int, extra: Extra, tris: list[np.ndarray],
-) -> None:
-    """Quad ``q0,q1,Q,P`` stretching the valid edge to the domain border.
-
-    ``bad = [ka, kb]`` with ``kb`` counterclockwise after ``ka``; the
-    valid corners are ``q0 = ka - 1`` and ``q1 = kb + 1``; ``Q`` bisects
-    ``q1 -> kb`` and ``P`` bisects ``q0 -> ka``.
-    """
-    ka, kb = bad
-    q0, q1 = (ka - 1) % 4, (kb + 1) % 4
-    pn = _add_point(_bisect_param(params[q0], params[ka], pos1), pos1, base, extra)
-    qn = _add_point(_bisect_param(params[q1], params[kb], pos1), pos1, base, extra)
-    if pn is None or qn is None:
-        return
-    tris.append(np.asarray([[ids[q0], ids[q1], pn], [ids[q1], qn, pn]], dtype=np.int64))
+        pts = _points(position, ua + (ub - ua) * mid, va + (vb - va) * mid)
+        ok = np.isfinite(pts).all(axis=1)
+        lo, hi = np.where(ok, mid, lo), np.where(ok, hi, mid)
+    return ua + (ub - ua) * lo, va + (vb - va) * lo
 
 
 # -- adaptive 3D curves -------------------------------------------------------------
@@ -531,7 +530,7 @@ def sample_curve3d(
         split = both & (d > tol_px)
         if not split.any():
             break
-        mids = (ts[:-1] + ts[1:])[split]
+        mids = 0.5 * (ts[:-1] + ts[1:])[split]
         ts = np.unique(np.concatenate([ts, mids]))
         if ts.size > CURVE_MAX_POINTS:
             break
@@ -547,5 +546,5 @@ def sample_curve3d(
     kept_idx = np.flatnonzero(keep)
     starts = np.ones(kept_idx.size, dtype=np.int64)
     starts[1:] = np.diff(kept_idx) > 1
-    groups = np.cumsum(starts, dtype=np.int32)[keep] - 1
+    groups = np.cumsum(starts, dtype=np.int32) - 1  # one per kept segment
     return segs, groups

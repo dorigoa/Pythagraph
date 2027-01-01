@@ -1118,7 +1118,7 @@ class ComputeWorker(QtCore.QThread):
             payload = job.compute(lambda: self._superseded(job))
         except SamplingCancelled:
             return
-        except (MathError, ValueError, ZeroDivisionError, OverflowError):
+        except (MathError, ZeroDivisionError, OverflowError):
             payload = None
         except Exception:  # a broken row must never kill the worker thread
             import traceback

@@ -107,6 +107,11 @@
   `SamplingCancelled`; ogni altro errore della GPU ripiega sulla CPU.
 - Vertici, bisezioni e raffinamenti restano su CPU in `float64`: la GPU
   vede solo la griglia (≥ 100.000 punti, precisione `> 1e-5`).
+- Superfici con bordo del dominio (`sqrt(4-x^2-y^2)`): vertici aggiunti a
+  blocchi in `sampling/surfaces.py`; prima (dalla fase 10) un `ValueError`
+  taciuto cancellava la riga. Le normali mancanti sono la media delle facce.
+- Il lavoratore stampa la traccia dei `ValueError`: sono errori del codice,
+  quelli dell'utente sono `MathError`.
 - (12b) Bordi continui per `<=`/`>=`, tratteggiati 9/6 per `<`/`>`;
   `chain_segments` rimette in ordine i segmenti; fill GPU solo per
   disequazioni generali non log, con `region_precision_ok` a ogni frame;
