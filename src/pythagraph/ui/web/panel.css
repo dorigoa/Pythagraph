@@ -1,0 +1,119 @@
+/* Pythagraph visual editor (phase 13b).
+   The two themes mirror ui/theme.py: light window #f0f0f2 / base white
+   / black text, dark window #2b2b30 / base #1e1e22 / text #e8e8ec. */
+
+:root, [data-theme="light"] {
+  --pg-window: #f0f0f2;
+  --pg-base: #ffffff;
+  --pg-text: #000000;
+  --pg-muted: #555555;
+  --pg-error: #c0392b;
+  --pg-accent: #508cdc;
+  --pg-border: #d0d0d4;
+  --pg-hover: #e2e2e6;
+}
+
+[data-theme="dark"] {
+  --pg-window: #2b2b30;
+  --pg-base: #1e1e22;
+  --pg-text: #e8e8ec;
+  --pg-muted: #9a9aa2;
+  --pg-error: #e0705f;
+  --pg-accent: #508cdc;
+  --pg-border: #45454c;
+  --pg-hover: #35353b;
+}
+
+html, body {
+  margin: 0;
+  padding: 0;
+  background: var(--pg-window);
+  color: var(--pg-text);
+  font-family: system-ui, sans-serif;
+  font-size: 14px;
+}
+
+#rows {
+  padding: 6px 8px 6px 4px;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  gap: 4px;
+  padding: 3px 2px;
+}
+
+.row.hidden-row .mf,
+.row.hidden-row .plain {
+  opacity: 0.4;
+}
+
+/* The show/hide dot, like the color pill of the text panel. */
+.eye {
+  flex: 0 0 auto;
+  width: 16px;
+  height: 16px;
+  margin-top: 4px;
+  border: 1px solid #888;
+  border-radius: 8px;
+  padding: 0;
+  cursor: pointer;
+}
+
+.mf {
+  flex: 1 1 120px;
+  min-width: 120px;
+  min-height: 1.8em;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 15px;
+}
+
+.mf:has(+ .info:not(:empty)) {
+  margin-bottom: 0;
+}
+
+/* MathLive's own keyboard and menu buttons stay hidden. */
+math-field::part(menu-toggle) {
+  display: none;
+}
+math-field::part(virtual-keyboard-toggle) {
+  display: none;
+}
+
+/* Rows whose text does not parse as LaTeX: a plain text input. */
+.plain {
+  flex: 1 1 120px;
+  min-width: 120px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-family: ui-monospace, monospace;
+  font-size: 13px;
+  padding: 3px 5px;
+}
+
+.info {
+  flex: 1 1 100%;
+  margin-left: 20px;
+  color: var(--pg-muted);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.info.error {
+  color: var(--pg-error);
+}
+
+/* Tables: a locked row, edited with the text editor (phase 13c). */
+.locked {
+  flex: 1 1 auto;
+  color: var(--pg-muted);
+  font-style: italic;
+  padding: 4px 2px;
+}
