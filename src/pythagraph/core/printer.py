@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from . import ast as A
 from .names import FUNCTIONS
+from .parser import _ARC_BASE, _is_minus_one
 
 # Precedence levels (low = needs parentheses sooner).
 _LINE = 0
@@ -136,6 +137,10 @@ def _callee(func: A.Node) -> str:
 def _format_binary(node: A.Binary) -> tuple[str, int]:
     if node.op == "^" and _function_power_candidate(node):
         assert isinstance(node.left, A.Call) and isinstance(node.left.func, A.Name)
+        if node.left.func.name in _ARC_BASE and _is_minus_one(node.right):
+            # "sin^-1(x)" would read back as asin(x): keep the power apart.
+            args = _join(node.left.args)
+            return f"({node.left.func.name}({args})) ^ (-1)", _ATOM
         args = _join(node.left.args)
         return f"{node.left.func.name}^{_emit(node.right, _POW)}({args})", _ATOM
     if node.op == "^":
@@ -145,7 +150,11 @@ def _format_binary(node: A.Binary) -> tuple[str, int]:
             f"{_emit(node.left, _ADD)} {node.op} {_emit(node.right, _MUL)}",
             _ADD,
         )
-    return f"{_emit(node.left, _MUL)} {node.op} {_emit(node.right, _UNARY)}", _MUL
+    left = _emit(node.left, _MUL)
+    if isinstance(node.left, A.Derivative):
+        # "d/dx x * 2" would read back as a derivative of "x * 2".
+        left = f"({left})"
+    return f"{left} {node.op} {_emit(node.right, _UNARY)}", _MUL
 
 
 def _function_power_candidate(node: A.Binary) -> bool:

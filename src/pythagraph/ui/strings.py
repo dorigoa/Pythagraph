@@ -253,3 +253,14 @@ ERROR_NO_GPU = (
     "disponibili.\n\nProva ad aggiornare i driver della scheda video, poi "
     "riavvia il programma."
 )
+
+# -- formula / LaTeX conversion (phase 13a) ----------------------------------
+HELP_LATEX = "Formula in LaTeX…"
+LATEX_TITLE = "Formula in LaTeX"
+LATEX_TEXT = "Testo"
+LATEX_LATEX = "LaTeX"
+LATEX_TO_LATEX = "Testo → LaTeX"
+LATEX_TO_TEXT = "LaTeX → Testo"
+LATEX_FIDEL = "Conversione fedele"
+LATEX_NOT_FIDEL = "Conversione NON fedele"
+LATEX_CLOSE = "Chiudi"

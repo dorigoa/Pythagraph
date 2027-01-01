@@ -1998,6 +1998,20 @@ class Controller(QtCore.QObject):
 
     # -- data for the export dialogs (phase 8) -----------------------------------
 
+    # -- formula / LaTeX conversion (phase 13a) ---------------------------------
+
+    def focused_row_text(self) -> str:
+        """Text of the row that last had focus; "" when there is none.
+
+        Aiuto → «Formula in LaTeX…» opens with this text; the dialog never
+        writes back to the document.
+        """
+        row_id = self.panel.last_focus()
+        if row_id is None:
+            return ""
+        item = self.doc.item(row_id)
+        return item.text if isinstance(item, ExpressionItem) else ""
+
     # -- GPU translation of the focused row (phase 12a) ------------------------
 
     def check_row_shader(self) -> None:

@@ -16,6 +16,7 @@ from .canvas2d import Canvas2D
 from .canvas3d import Canvas3D
 from .controller import Controller
 from .expression_panel import ExpressionPanel
+from .latex_dialog import LatexDialog
 from .settings_dialog import SettingsDialog
 
 _PANEL_WIDTH = 360
@@ -302,6 +303,15 @@ class MainWindow(QtWidgets.QMainWindow):
         help_menu = menu_bar.addMenu(strings.MENU_HELP)
         shader_action = help_menu.addAction(strings.HELP_ROW_SHADER)
         shader_action.triggered.connect(self.controller.check_row_shader)
+        latex_action = help_menu.addAction(strings.HELP_LATEX)
+        latex_action.triggered.connect(self._open_latex_dialog)
+
+    # -- formula / LaTeX conversion (phase 13a) ---------------------------------
+
+    def _open_latex_dialog(self) -> None:
+        """Aiuto → «Formula in LaTeX…»: opens with the last focused row."""
+        dialog = LatexDialog(self.controller.focused_row_text(), self)
+        dialog.exec()
 
     # -- plane / space mode ---------------------------------------------------------------
 

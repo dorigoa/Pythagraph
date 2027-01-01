@@ -158,13 +158,13 @@ def _lex_names(text: str, pos: int, tokens: list[Token]) -> int:
             head = GREEK_UPPER[ch]
             pos += 1
         else:
-            head = _longest_name(text, pos)
+            head = longest_name(text, pos)
             pos += len(head)
         pos = _consume_subscript(text, pos, head, tokens, start)
     return pos
 
 
-def _longest_name(text: str, pos: int) -> str:
+def longest_name(text: str, pos: int) -> str:
     """Longest reserved name at ``pos``, else a single letter."""
     for length in range(_MAX_NAME_LEN, 0, -1):
         piece = text[pos : pos + length]
