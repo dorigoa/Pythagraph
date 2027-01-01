@@ -22,6 +22,8 @@ from collections.abc import Callable
 
 import numpy as np
 
+from .chains import split_groups
+
 Cond = Callable[[np.ndarray], np.ndarray]
 Ffun = Callable[[np.ndarray, np.ndarray], np.ndarray]
 
@@ -120,7 +122,7 @@ def clip_segments(
 
     Segments fully outside are dropped; straddling ones are shortened
     with ``steps`` vectorized bisections.  Output preserves the input
-    order, so ``groups`` runs stay contiguous.
+    order and direction; a path cut in the middle becomes two groups.
     """
     n = int(segs.shape[0])
     if n == 0:
@@ -142,11 +144,15 @@ def clip_segments(
             pa = np.where(ok[:, None], m, pa)
             pb = np.where(ok[:, None], pb, m)
         clipped = segs.copy()
-        clipped[straddle] = np.stack([pa, m], axis=1)
+        clipped[straddle] = np.where(
+            left_ok[:, None, None],
+            np.stack([pa, m], axis=1),
+            np.stack([m, pa], axis=1),
+        )
     else:
         clipped = segs
     keep = both | straddle
-    return clipped[keep], groups[keep]
+    return clipped[keep], split_groups(groups, keep)
 
 
 def border_keep(

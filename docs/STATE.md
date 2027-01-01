@@ -67,13 +67,29 @@
 - `export_data()`: per le regioni shader produce una maschera 2 px solo
   all'esportazione SVG (`_export_region_mask`).
 
+### sampling/chains.py
+- `chain_segments(ends) -> (order, flip, groups)`: ordine lungo la curva
+  dalle chiavi intere dei lati; `split_groups(groups, keep)`: nuovo gruppo
+  dopo ogni segmento scartato.
+
 ### sampling/regions.py
 - `mask_grid(..., cell_px=2.0)`: celle più larghe per lo stato (8 px).
 
 ## Decisioni
 
-- `main` contiene le fasi 1-11; il branch `fase-12b` parte da `main` con
-  la 12a Unità (12a approvata dall'utente avviando la 12b).
+- `main` contiene le fasi 1-12a; la 12b è su `fase-12b`.
+- Bordi delle disequazioni: continui per `<=`/`>=`, tratteggiati 9/6 px per
+  `<`/`>` (PLAN-6). I segmenti delle implicite escono in ordine di cella:
+  `chain_segments` li rimette in ordine lungo la curva, altrimenti il
+  tratteggio è irregolare e i percorsi SVG vanno a zig-zag.
+- Tratteggio nello shader delle linee: la lunghezza d'arco prosegue oltre le
+  estremità del segmento, così le punte tonde non riempiono i vuoti.
+- Un vertice della griglia con `F = 0` esatto conta come negativo se intorno
+  ci sono entrambi i segni: `x^2 >= y^2` non perde più segmenti.
+- Lo shader si traduce dalla riga com'è scritta, non dalla copia con le
+  variabili sostituite: lì gli slider sono già numeri e ogni passo
+  ricompilerebbe.
+- Vista tutta dentro la regione («sempre vera»): si riempie, senza bordi.
 - Fill GPU solo per disequazioni generali lineari: fasce esplicite, assi
   log, zoom oltre `1e-5`, impostazione «Solo CPU» e shader rifiutato
   restano su CPU; la precisione è verificata a ogni fotogramma
@@ -92,8 +108,7 @@
 - Cache pipeline per `(testo, formato)` (l'export usa `rgba8unorm`); i
   rifiuti sono ricordati per solo testo, mai ritentati.
 - Stato «sempre vera/mai vera»: celle da 8 px (4 volte le celle da 2 px),
-  conferma a 2 px prima di dichiararlo; uno stato errato è possibile solo
-  per regioni più sottili di 8 px ovunque.
+  conferma a 2 px prima di dichiararlo.
 - Valori degli slider riletti dal workspace a ogni disegno (`param_fn`):
   zoom, pan e slider cambiano solo l'uniform, niente ricompilazione né
   lavoro in thread.
@@ -119,9 +134,9 @@
 - `compile_condition` gira al thread dell'interfaccia a ogni ricampionamento
   della riga (nessuna cache per testo): espressioni grandi possono
   costare qualcosina per ogni pan/zoom.
-- Stato «sempre vera/mai vera» con celle da 8 px: regioni più sottili di
-  8 px ovunque possono essere dichiarate vuote (confermata a 2 px solo se
-  lo stato grossolano è uniforme).
+- «sempre vera» vale per la sola vista corrente, non per tutto il piano.
+- I segmenti dei casi degeneri (`(x-y)^2 = 0`) non sono ordinati lungo la
+  curva: con un tratto tratteggiato il passo può essere irregolare.
 - I risultati oltre 1e30 sono non validi su GPU ma definiti su CPU.
 - `f'(x)` con `f` definita dall'utente: nel traduttore è `Unsupported`.
 - `check_shader` usa il formato `bgra8unorm` per la pipeline di controllo.

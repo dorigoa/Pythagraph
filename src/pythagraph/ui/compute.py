@@ -53,6 +53,7 @@ from ..sampling.features import (
 )
 from ..sampling.implicit import DRAG_CELL_PX, FINAL_CELL_PX, sample_implicit
 from ..sampling.parametric import polar_period, sample_parametric, sample_polar
+from ..sampling.chains import split_groups
 from ..sampling.regions import bands, border_keep, clip_segments, mask_grid
 
 MAX_INLINE_NODES = 30_000
@@ -818,7 +819,7 @@ def build_job(
                         continue
                     bs = _to_world_pts(bs, axes)
                     keep = border_keep(bs, cond, fn, sx, sy)
-                    out.append((bs[keep], bg[keep], op in ("<", ">")))
+                    out.append((bs[keep], split_groups(bg, keep), op in ("<", ">")))
                 return out
 
             if region_shader is not None:
@@ -838,7 +839,11 @@ def build_job(
                 elif bool(coarse_mask.all()):
                     fine = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
                     if bool(fine.all()):
-                        return RegionResult(None, None, None, [], "identity")
+                        # The whole view is inside the region: filled, no border.
+                        return RegionResult(
+                            None, None, None, [], "identity",
+                            shader=source, sliders=sliders,
+                        )
                 return RegionResult(
                     None, None, None, borders_now(), "ok",
                     shader=source, sliders=sliders,
@@ -846,9 +851,9 @@ def build_job(
             mask = mask_grid(cond, cx, cy, sx, sy, w_px, h_px, log_x, log_y)
             if not mask.any():
                 return RegionResult(None, None, None, [], "empty")
-            if bool(mask.all()):
-                return RegionResult(None, None, None, [], "identity")
             snap = (acx, acy, float(sx), float(sy), float(w_px), float(h_px))
+            if bool(mask.all()):
+                return RegionResult(None, mask, snap, [], "identity")
             return RegionResult(None, mask, snap, borders_now(), "ok")
 
     else:

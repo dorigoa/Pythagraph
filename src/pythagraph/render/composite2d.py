@@ -18,7 +18,9 @@ if TYPE_CHECKING:
     from wgpu.gpu import GPUEncoder, GPURenderPassEncoder
 
 WGSL = """
-struct Opacity { value: f32, pad: vec3f };
+// Four f32 and not ``vec3f``: its 16-byte alignment would make the struct 32
+// bytes long, twice the buffer.
+struct Opacity { value: f32, pad0: f32, pad1: f32, pad2: f32 };
 @group(0) @binding(0) var tex: texture_2d<f32>;
 @group(0) @binding(1) var samp: sampler;
 @group(0) @binding(2) var<uniform> o: Opacity;

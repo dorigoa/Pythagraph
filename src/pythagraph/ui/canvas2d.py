@@ -602,8 +602,11 @@ class Canvas2D(QRenderWidget):
         )
         self._fills.set_size(w_px, h_px)
         # Phase 12b: the per-pixel fill needs float32 precision; checked
-        # every frame, below the threshold the CPU mask takes over.
-        precise = region_precision_ok(view.sx, view.sy, view.bounds())
+        # every frame, below the threshold the CPU mask takes over.  The
+        # shader maps pixels linearly: never on a logarithmic axis.
+        precise = not (view.log_x or view.log_y) and region_precision_ok(
+            view.sx, view.sy, view.bounds()
+        )
         for index, spec in enumerate(self._regions):
             if spec.shader is not None and precise:
                 params = spec.param_fn() if spec.param_fn is not None else ()

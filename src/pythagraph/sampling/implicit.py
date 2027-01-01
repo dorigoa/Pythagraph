@@ -23,6 +23,11 @@ are found by ``GN_STEPS`` Gauss-Newton steps from the centers of the
 near-zero cells; accepted points in touching cells are joined into
 segments and isolated ones returned as dots.
 
+Segments are returned in path order (``chains.py``), one group per path,
+so dashes and exported paths follow the curve.  A corner where ``F`` is
+exactly zero counts as negative when both signs exist around it: a curve
+running through the lattice points (``x - y = 0``) stays whole.
+
 Everything is vectorized (no Python loop over cells) and vertex identity
 is decided by integer lattice keys, never by float comparison.  Cell and
 grid caps make extreme views fall back to larger cells instead of
@@ -38,6 +43,7 @@ import numpy as np
 from scipy import ndimage
 
 from .adaptive import SamplingCancelled
+from .chains import chain_segments
 
 CELL_PX0 = 8.0  # side of the initial grid cells, physical pixels
 FINAL_CELL_PX = 1.0  # target side at rest
@@ -48,6 +54,11 @@ FALSI_STEPS = 4  # linear interpolation + 3 regula falsi steps
 GN_STEPS = 12  # Gauss-Newton steps for degenerate cells (a double root
                # like (x-y)^2 only halves the distance each step)
 GN_TOL_REL = 1e-9  # accepted |F| relative to the scale of F
+# Crossing accepted when |F| is below this fraction of its jump on the edge,
+# even if an endpoint is closer to zero (rounding noise on a corner that
+# lies on the curve); at a pole |F| is never that small.
+CROSSING_TOL_REL = 1e-9
+ZERO_LENGTH_REL = 1e-9  # segments shorter than this part of a cell are dropped
 
 CancelCheck = Callable[[], bool]
 Ffun = Callable[[np.ndarray, np.ndarray], np.ndarray]
@@ -189,6 +200,31 @@ def _sample(
     )
 
 
+def _grow(cells: np.ndarray) -> np.ndarray:
+    """Cells plus their eight neighbours."""
+    pad = np.pad(cells, 1)
+    return (
+        pad[:-2, :-2] | pad[1:-1, :-2] | pad[2:, :-2]
+        | pad[:-2, 1:-1] | pad[1:-1, 1:-1] | pad[2:, 1:-1]
+        | pad[:-2, 2:] | pad[1:-1, 2:] | pad[2:, 2:]
+    )
+
+
+def _any_corner(corners: np.ndarray) -> np.ndarray:
+    """Cells with at least one true corner."""
+    return corners[:-1, :-1] | corners[1:, :-1] | corners[1:, 1:] | corners[:-1, 1:]
+
+
+def _edge_keys(
+    i: np.ndarray, j: np.ndarray, edges: np.ndarray, ny: int
+) -> np.ndarray:
+    """Integer identity of the lattice edges ``edges`` (``(n, 2)`` ids 0-3)
+    of the cells ``(i, j)``; the two cells sharing an edge agree on it."""
+    col = i[:, None] + (edges == 1)
+    row = j[:, None] + (edges == 2)
+    return 2 * (col.astype(np.int64) * ny + row) + (edges & 1)
+
+
 def _select(V: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """``(dilated cells, sign change, mixed, near zero)`` over cells."""
     c = np.stack([V[:-1, :-1], V[1:, :-1], V[1:, 1:], V[:-1, 1:]], axis=0)
@@ -267,29 +303,33 @@ def _extract(
     v01 = V[i, j + 1]
     vc = _evaluate(F, X + 0.5 * step_x, Y + 0.5 * step_y)
 
-    segs, cell_idx, used = _marching(
-        F, v00, v10, v11, v01, vc, X, Y, step_x, step_y
+    # Zero corners are crossings only where F really takes both signs
+    # nearby; a double root ((x - y)^2) is left to the degenerate search.
+    both_signs = _grow(_any_corner(V < 0.0)) & _grow(_any_corner(V > 0.0))
+    segs, cell_idx, edges, used = _marching(
+        F, v00, v10, v11, v01, vc, X, Y, step_x, step_y, both_signs[i, j]
     )
-    groups = np.zeros(segs.shape[0], dtype=np.int32)
+    crossed = np.zeros(sel.shape, dtype=bool)
+    crossed[sel] = used
+    groups = np.zeros(0, dtype=np.int32)
     if segs.shape[0]:
-        csd = np.zeros(sel.shape, dtype=bool)
-        csd[sel] = used
-        labels, _ = ndimage.label(csd, structure=np.ones((3, 3), dtype=int))
-        groups = labels[sel][cell_idx].astype(np.int32)
-        order = np.argsort(groups, kind="stable")
-        groups = groups[order]
+        order, flip, groups = chain_segments(
+            _edge_keys(i[cell_idx], j[cell_idx], edges, V.shape[1])
+        )
         segs = segs[order]
+        segs[flip] = segs[flip][:, ::-1]
+        # A curve through a corner leaves points there, useful only to
+        # link the path.
+        size = np.abs(segs[:, 1] - segs[:, 0])
+        long = (size[:, 0] > ZERO_LENGTH_REL * step_x) | (
+            size[:, 1] > ZERO_LENGTH_REL * step_y
+        )
+        segs, groups = segs[long], groups[long]
 
     # Degenerate search only where no sign-change cell touches: near-zero
     # cells on the edge of the marching-squares band would add stray dots
     # along an already-drawn curve.
-    sgm = sign | mixed
-    pad = np.pad(sgm, 1)
-    sgm = sgm | (
-        pad[:-2, :-2] | pad[1:-1, :-2] | pad[2:, :-2]
-        | pad[:-2, 1:-1] | pad[2:, 1:-1]
-        | pad[:-2, 2:] | pad[1:-1, 2:] | pad[2:, 2:]
-    )
+    sgm = _grow(sign | mixed | crossed)
     d_segs, d_groups, dots = _degenerate(
         F, near & ~sgm, anchor_x, anchor_y, step_x, step_y, tol
     )
@@ -308,12 +348,18 @@ def _refine_crossing(
     p1: np.ndarray,
     f0: np.ndarray,
     f1: np.ndarray,
+    zero_ok: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """For edges with a sign change: refined point and keep mask (poles
-    rejected).  Returns ``(positions, indices, keep)`` with ``keep`` over
-    ``indices``."""
+    rejected).  ``zero_ok`` marks the edges where an endpoint exactly on
+    the curve counts as negative.  Returns ``(positions, indices, keep)``
+    with ``keep`` over ``indices``."""
     with np.errstate(all="ignore"):
-        valid = np.isfinite(f0) & np.isfinite(f1) & (f0 * f1 < 0.0)
+        nonzero = (f0 != 0.0) & (f1 != 0.0)
+        valid = (
+            np.isfinite(f0) & np.isfinite(f1)
+            & ((f0 > 0.0) != (f1 > 0.0)) & (nonzero | zero_ok)
+        )
         idx = np.flatnonzero(valid)
         if idx.size == 0:
             return np.zeros((0, 2)), idx, np.zeros(0, dtype=bool)
@@ -325,7 +371,7 @@ def _refine_crossing(
         p = a0.copy()
         fv = fa.copy()
         for _ in range(FALSI_STEPS):
-            t = ta + (tb - ta) * fa / (fa - fb)
+            t = np.where(fa != fb, ta + (tb - ta) * fa / (fa - fb), tb)
             t = np.clip(t, 0.0, 1.0)
             p = a0 + (a1 - a0) * t[:, None]
             fv = _evaluate(F, p[:, 0], p[:, 1])
@@ -334,7 +380,8 @@ def _refine_crossing(
             ta = np.where(same, t, ta)
             fb = np.where(same, fb, fv)
             tb = np.where(same, tb, t)
-        keep = np.isfinite(fv) & (np.abs(fv) <= mag_min)
+        noise = CROSSING_TOL_REL * np.abs(f0[idx] - f1[idx])
+        keep = np.isfinite(fv) & (np.abs(fv) <= np.maximum(mag_min, noise))
     return p, idx, keep
 
 
@@ -349,10 +396,12 @@ def _marching(
     Y: np.ndarray,
     step_x: float,
     step_y: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    zero_ok: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Segments from the 16-case table.
 
-    Returns ``(segs, cell index per segment, cells that produced one)``.
+    Returns ``(segs, cell index per segment, cell edges of its two ends,
+    cells that produced one)``.
     """
     m = v00.size
     xs = (X, X + step_x, X + step_x, X)
@@ -364,7 +413,9 @@ def _marching(
         n = (e + 1) % 4
         p0 = np.stack([xs[e], ys[e]], axis=1)
         p1 = np.stack([xs[n], ys[n]], axis=1)
-        p, idx, k = _refine_crossing(F, p0, p1, corners[e], corners[n])
+        p, idx, k = _refine_crossing(
+            F, p0, p1, corners[e], corners[n], zero_ok
+        )
         if idx.size:
             pos[e, idx] = p
             keep[e, idx] = k
@@ -399,7 +450,8 @@ def _marching(
     valid_f = valid.reshape(-1)
     cell_idx = np.repeat(np.arange(m), 2)[valid_f]
     used = valid.any(axis=1)
-    return segs[valid_f], cell_idx, used
+    edges = np.stack([ea, eb], axis=2).reshape(-1, 2)[valid_f]
+    return segs[valid_f], cell_idx, edges, used
 
 
 def _shift(a: np.ndarray, di: int, dj: int) -> np.ndarray:

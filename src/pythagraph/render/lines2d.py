@@ -6,6 +6,8 @@ submit would also change the earlier draw.
 
 Each segment carries its cumulative arc length in pixels (``arc``, reset at
 the start of every polyline): the fragment shader uses it to cut dashes.
+The arc length is continued past both ends of the segment, so the round
+caps that hide the joints never fill the gaps between two dashes.
 """
 
 from __future__ import annotations
@@ -58,7 +60,7 @@ fn fs(i: VOut) -> @location(0) vec4f {
     var alpha = style.color.a * clamp(0.5 * style.width_px + 0.5 - dist, 0.0, 1.0);
     let period = style.dash_on + style.dash_off;
     if (period > 0.0) {
-        let s = mix(i.s.x, i.s.y, h);
+        let s = i.s.x + dot(i.p - i.a, ab) / max(length(ab), 1e-6);
         let m = s - period * floor(s / period);
         let fw = max(fwidth(s), 0.75);
         alpha *= clamp((min(m, style.dash_on - m) + 0.5 * fw) / fw, 0.0, 1.0);

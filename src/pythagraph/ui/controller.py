@@ -31,7 +31,17 @@ from ..codegen.wgsl import (
     compile_expr,
 )
 from ..core import builtins
-from ..core.ast import Equation, Name, Node, Num, Point, Regression, Restrict, Unary
+from ..core.ast import (
+    Equation,
+    Name,
+    Node,
+    Num,
+    Point,
+    Regression,
+    Restrict,
+    Unary,
+    walk,
+)
 from ..core.classify import LineKind
 from ..core.document import (
     Document,
@@ -431,16 +441,20 @@ class Controller(QtCore.QObject):
             return None, strings.SHADER_REASON_ZOOM
         if info.node is None:
             return None, strings.SHADER_CPU_ROW
-        # Explicit bands (``y < f(x)`` without restrictions) keep their
-        # triangle fill; only general conditions go through the shader.
-        top = info.node.expr if isinstance(info.node, Restrict) else info.node
-        if _explicit_form(top) is not None:
-            return None, strings.SHADER_REASON_EXPLICIT
         try:
             node = _inline_variables(info.node, _var_nodes(self.ws))
         except MathError as error:
             return None, error.message
-        atomics = _atomic_comparisons([node])
+        # Explicit bands (``y < f(x)`` without restrictions) keep their
+        # triangle fill, the same choice ``build_job`` makes; only general
+        # conditions go through the shader.
+        restricted = any(isinstance(n, Restrict) for n in walk(node))
+        if not restricted and _explicit_form(node) is not None:
+            return None, strings.SHADER_REASON_EXPLICIT
+        # The translator gets the row as written and expands the variables
+        # itself: in the inlined copy the sliders are already numbers, and
+        # every step of a slider would compile a new shader.
+        atomics = _atomic_comparisons([info.node])
         if not atomics:
             return None, strings.SHADER_CPU_ROW
         compiled = compile_condition(atomics, ("x", "y"), self.ws)

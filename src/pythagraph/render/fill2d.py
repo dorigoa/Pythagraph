@@ -242,11 +242,12 @@ fn _inside(px: vec2f) -> bool {
 @fragment
 fn fs(i: VOut) -> @location(0) vec4f {
     // Four fixed samples per pixel: the opacity is their true fraction.
+    // ``i.px`` is interpolated at the pixel center, hence the +-0.25.
     let hits =
-          select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, 0.25f)))
-        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.75f, 0.25f)))
-        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, 0.75f)))
-        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.75f, 0.75f)));
+          select(0.0f, 1.0f, _inside(i.px + vec2f(-0.25f, -0.25f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, -0.25f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(-0.25f, 0.25f)))
+        + select(0.0f, 1.0f, _inside(i.px + vec2f(0.25f, 0.25f)));
     let alpha = hits * 0.25f * u.color.a;
     return vec4f(u.color.rgb * alpha, alpha);
 }
