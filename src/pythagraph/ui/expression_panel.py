@@ -36,7 +36,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     create_slider = QtCore.Signal(int, object)  # id, name or None
     order_changed = QtCore.Signal(list)  # list[int]
     slider_value = QtCore.Signal(int, float)
-    slider_limits = QtCore.Signal(int)
+    #: (id, value): the limits were edited and the value is the one the
+    #: user left on the handle, so the controller never reads the widget.
+    slider_limits = QtCore.Signal(int, float)
     slider_play = QtCore.Signal(int, bool)
     slider_mode = QtCore.Signal(int, str)
     slider_speed = QtCore.Signal(int, float)
@@ -48,6 +50,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     point_options_changed = QtCore.Signal(int, str, bool, bool)
     table_changed = QtCore.Signal(int)
     regression_residuals = QtCore.Signal(int)
+    #: Declared for the :class:`~.panel_api.PanelApi` contract; the text
+    #: panel never emits it (only the visual web panel does, phase 13b).
+    latex_invalid = QtCore.Signal(int, str, str)
 
     def __init__(
         self, document: Document | None = None, parent: QtWidgets.QWidget | None = None
@@ -118,6 +123,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.changed.connect(lambda i=item.id: self.table_changed.emit(i))
         row.delete_clicked.connect(lambda i=item.id: self.line_delete.emit(i))
         row.drop_requested.connect(self._on_drop)
+        # Table cells count as row focus too (focused_id, last_focus).
+        self._watched[item.id] = row.view
+        row.view.installEventFilter(self)
         return row
 
     def _make_row(self, id: int) -> ExpressionRow:
@@ -134,7 +142,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row.move_up_pressed.connect(lambda i=id: self._move_focus(i, -1))
         row.move_down_pressed.connect(lambda i=id: self._move_focus(i, +1))
         row.slider_value.connect(lambda v, i=id: self.slider_value.emit(i, v))
-        row.slider_limits.connect(lambda i=id: self.slider_limits.emit(i))
+        row.slider_limits.connect(lambda v, i=id: self.slider_limits.emit(i, v))
         row.slider_play.connect(lambda p, i=id: self.slider_play.emit(i, p))
         row.slider_mode.connect(lambda m, i=id: self.slider_mode.emit(i, m))
         row.slider_speed.connect(lambda s, i=id: self.slider_speed.emit(i, s))
@@ -249,6 +257,37 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         else:
             row.editor.focus_end()
         self.ensureWidgetVisible(row)
+
+    # -- PanelApi methods (phase 13b): the controllers never touch a widget ---
+
+    def focused_id(self) -> int | None:
+        """Id of the row that has focus right now (editor or table cells)."""
+        for row_id, widget in self._watched.items():
+            if widget is not None and widget.hasFocus():
+                return row_id
+        return None
+
+    def open_style(self, id: int, style: LineStyle) -> None:
+        row = self.row(id)
+        if row is not None:
+            row.open_style_popup(style)
+
+    def format_slider(self, id: int, value: float) -> str:
+        row = self.row(id)
+        if row is not None:
+            return row.slider_row().format_value(value)
+        return f"{value:g}"
+
+    def set_slider_playing(self, id: int, playing: bool) -> None:
+        row = self.row(id)
+        if row is not None:
+            row.slider_row().set_playing(playing)
+
+    def refresh_table(self, id: int) -> None:
+        """Repaint a table after the controller wrote cells from outside."""
+        row = self.table_row(id)
+        if row is not None:
+            row.refresh_cells()
 
     # -- drop on empty space: append at the end -------------------------------
 

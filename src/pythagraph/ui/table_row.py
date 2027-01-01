@@ -398,6 +398,16 @@ class TableRow(QtWidgets.QWidget):
         self.model.endResetModel()
         self._sync_toolbar()
 
+    def refresh_cells(self) -> None:
+        """Repaint every cell (the controller wrote some from outside)."""
+        self.model.dataChanged.emit(
+            self.model.index(0, 0),
+            self.model.index(
+                max(self.model.rowCount() - 1, 0),
+                max(self.model.columnCount() - 1, 0),
+            ),
+        )
+
     # -- paste ---------------------------------------------------------------
 
     def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802 - Qt method

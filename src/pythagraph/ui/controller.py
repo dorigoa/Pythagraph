@@ -105,8 +105,8 @@ from .compute import (
     eval_text,
 )
 from .compute3d import GRID_FINE, _grid3_fn, _unwrap_plot_node
-from .expression_panel import ExpressionPanel
 from .history import History
+from .panel_api import PanelApi
 from .style_popup import PALETTE, parse_hex
 
 DEBOUNCE_MS = 60
@@ -164,7 +164,7 @@ class Controller(QtCore.QObject):
         self,
         document: Document,
         workspace: Workspace,
-        panel: ExpressionPanel,
+        panel: PanelApi,
         canvas: Canvas2D,
         canvas3d: Canvas3D | None = None,
         parent: QtCore.QObject | None = None,
@@ -260,7 +260,7 @@ class Controller(QtCore.QObject):
         p.create_slider.connect(self._on_create_slider)
         p.order_changed.connect(self._on_order_changed)
         p.slider_value.connect(self._on_slider_value)
-        p.slider_limits.connect(self._on_slider_limits)
+        p.slider_limits.connect(self._on_slider_limits)  # (id, value)
         p.slider_play.connect(self._on_slider_play)
         p.slider_mode.connect(self._on_slider_mode)
         p.slider_speed.connect(self._on_slider_speed)
@@ -348,11 +348,7 @@ class Controller(QtCore.QObject):
 
     def _restore(self, snapshot: Document) -> None:
         self._sync_timer.stop()
-        focus_id = None
-        for item in self.doc.items:  # keep the focused row if it survives
-            widget = self.panel.row(item.id) or self.panel.table_row(item.id)
-            if widget is not None and widget.hasFocus():
-                focus_id = item.id
+        focus_id = self.panel.focused_id()  # keep it if the row survives
         self._hold_3d()
         self._restoring = True
         try:
@@ -906,10 +902,9 @@ class Controller(QtCore.QObject):
 
     def _on_style_requested(self, id: int) -> None:
         item = self.doc.item(id)
-        row = self.panel.row(id)
-        if item is None or row is None:
+        if item is None:
             return
-        row.open_style_popup(item.style)
+        self.panel.open_style(id, item.style)
 
     def _on_style_applied(self, id: int, style) -> None:
         item = self.doc.item(id)
@@ -992,10 +987,9 @@ class Controller(QtCore.QObject):
             self._touch()
         self.ws.set_number(id, value)
         name = self._slider_name(id)
-        row = self.panel.row(id)
         item = self.doc.item(id)
-        if name is not None and item is not None and row is not None:
-            formatted = row.slider_row().format_value(value)
+        if name is not None and item is not None:
+            formatted = self.panel.format_slider(id, value)
             item.text = f"{name} = {formatted}"
             self.panel.set_text(id, item.text)
         self._expand_limits(id)
@@ -1021,23 +1015,20 @@ class Controller(QtCore.QObject):
         if value > spec.max:
             spec.max, changed = value, True
         if changed:
-            slider_row = self.panel.slider_row(id)
-            if slider_row is not None:
-                slider_row.set_spec(spec, value)
+            self.panel.set_slider(id, spec, value)
 
-    def _on_slider_limits(self, id: int) -> None:
+    def _on_slider_limits(self, id: int, value: float) -> None:
+        """The limit fields were edited; ``value`` is the one the user left
+        on the handle (the panel sends it, the controller never reads the
+        widget)."""
         item = self.doc.item(id)
-        slider_row = self.panel.slider_row(id)
-        if item is None or item.slider is None or slider_row is None:
-            return
-        value = self._slider_value(id)
-        if value is None:
+        if item is None or item.slider is None:
             return
         spec = item.slider
         if value < spec.min or value > spec.max:
             value = min(max(value, spec.min), spec.max)
             self._on_slider_value(id, value)
-        slider_row.set_spec(spec, self._slider_value(id))
+        self.panel.set_slider(id, spec, self._slider_value(id))
         self._touch()
 
     def _on_slider_play(self, id: int, playing: bool) -> None:
@@ -1090,9 +1081,7 @@ class Controller(QtCore.QObject):
                 value = spec.max
                 if spec.mode == "once":
                     spec.playing = False
-                    slider_row = self.panel.slider_row(item.id)
-                    if slider_row is not None:
-                        slider_row.set_playing(False)
+                    self.panel.set_slider_playing(item.id, False)
                 else:
                     direction = -1
             elif value <= spec.min:
@@ -1725,11 +1714,8 @@ class Controller(QtCore.QObject):
         if allow_y and column_index is not None:
             table.set_cell(row, column_index, _number_text(wy))
             written.append(column_index)
-        widget = self.panel.table_row(table.id)
-        if widget is not None and written:
-            for col in written:
-                index = widget.model.index(row + 1, col)
-                widget.model.dataChanged.emit(index, index)
+        if written:
+            self.panel.refresh_table(table.id)
         self._sync_timer.start(DEBOUNCE_MS)
 
     def _replace_literal(self, id: int, index: int, value: float) -> None:
@@ -1765,9 +1751,7 @@ class Controller(QtCore.QObject):
         self._push_all()
         changed = self.ws.update()
         self._after_update(changed)
-        widget = self.panel.table_row(item.id)
-        if widget is not None:
-            widget.view.setFocus()
+        self.panel.focus_row(item.id)
 
     def randomize_numbers(self) -> None:
         """The ``random(dist, n)`` command draws again: raise the seed."""

@@ -45,7 +45,7 @@ from .compute3d import (
     build_job3d,
 )
 from .canvas3d import Canvas3D
-from .expression_panel import ExpressionPanel
+from .panel_api import PanelApi
 from .style_popup import parse_hex
 from . import theme
 
@@ -85,7 +85,7 @@ class Controller3D(QtCore.QObject):
         self,
         document: Document,
         workspace: Workspace,
-        panel: ExpressionPanel,
+        panel: PanelApi,
         canvas: Canvas3D,
         worker: ComputeWorker,
         parent: QtCore.QObject | None = None,
