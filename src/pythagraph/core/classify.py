@@ -33,7 +33,13 @@ from .ast import (
     Unary,
     With,
 )
-from .names import DIST_NAMES, FUNCTIONS, STAT_PLOT_NAMES, is_function_name
+from .names import (
+    DIST_NAMES,
+    FUNCTIONS,
+    GEOMETRY_NAMES,
+    STAT_PLOT_NAMES,
+    is_function_name,
+)
 
 LINE_SAMPLED = frozenset({"x", "y", "z", "t", "u", "v", "r", "theta", "rho", "phi"})
 _LINE_FLIP = {"<": ">", ">": "<", "<=": ">=", ">=": "<="}
@@ -71,6 +77,10 @@ class LineKind(str, Enum):
     SPH_RHO = "sph_rho"  # rho = f(theta, phi)
     SPHERE_3D = "sphere_3d"  # sphere(center, radius)
     TRIANGLE_3D = "triangle_3d"  # triangle(p, q, r)
+    # Phase 14a: a row whose right side (or the whole row) is a call to a
+    # geometric object, a construction or a transformation.  The value
+    # decides the drawing: a point or an object (measures stay values).
+    GEOMETRY = "geometry"
     ERROR = "error"
 
 # Top-level reserved calls that draw a segment or a vector in space.
@@ -195,6 +205,8 @@ def classify(node: Node, defined: Mapping[str, str] | None = None) -> ClassResul
         return ClassResult(LineKind.SPHERE_3D)
     if head == "triangle":
         return ClassResult(LineKind.TRIANGLE_3D)
+    if head in GEOMETRY_NAMES:
+        return ClassResult(LineKind.GEOMETRY)
     if _bare_function_name(node, defined or {}) is not None:
         params = tuple(a.name for a in node.args if isinstance(a, Name))
         plot = LineKind.EXPLICIT_Y if params == ("x",) else None
@@ -309,6 +321,9 @@ def _classify_named(name: str, rhs: Node) -> ClassResult:
                 return ClassResult(LineKind.CYL_Z)
             return ClassResult(LineKind.IMPLICIT_3D)
         return ClassResult(LineKind.SURFACE_Z)
+    if _reserved_call_head(rhs) in GEOMETRY_NAMES:
+        # ``c_1 = circle(P_1, P_2)``: a geometry row, point or object.
+        return ClassResult(LineKind.GEOMETRY)
     if _is_literal(rhs):
         return ClassResult(LineKind.NUMBER_DEF, slider=True)
     return ClassResult(LineKind.VALUE_DEF)

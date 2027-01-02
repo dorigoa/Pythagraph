@@ -79,6 +79,9 @@ ROW_NOT_DRAWN = "tipo non ancora disegnato"
 ROW_CALC_FAILED = "errore interno nel calcolo di questa riga"
 ROW_ALWAYS_TRUE = "sempre vera"
 ROW_UNDEFINED = "non definita"
+# -- geometric objects (phase 14a) ---------------------------------------------
+ROW_GEOMETRY_UNDEFINED = "non definito"
+ROW_GEOMETRY_3D = "si disegna solo nel piano"
 ROW_CREATE_SLIDER = "crea slider"
 ROW_CREATE_SLIDER_ALL = "tutti"
 # -- visual editor (phase 13b) ------------------------------------------------

@@ -26,109 +26,100 @@
   «Calcolo della riga…» con scarto GPU/CPU.
 - Fase 13a: `core/latex_out.py`, `core/latex_lexer.py`+`latex_in.py`,
   finestra «Formula in LaTeX…» (solo verifica).
-- Fase 13b: pannello visuale: `QWebEngineView` + MathLive
-  0.111.4 vendored, schema `pythagraph://`, ponte QWebChannel con
-  revisioni, formule incomplete (`ExpressionItem.latex`), `--present
-  bitmap`.
-- Fase 13c: pannello visuale completo e predefinito: slider, opzioni
-  della riga, stile (`StylePopup` Qt), riordino con eventi pointer,
-  tabelle (render virtualizzato), tastiera su schermo; `core/slider_math.py`
-  e `core/table_ops.py` condivisi dai due pannelli; annullamento della
-  prima modifica di una cella corretto in entrambi (`table_will_change`).
+- Fase 13b: pannello visuale: `QWebEngineView` + MathLive 0.111.4
+  vendored, schema `pythagraph://`, ponte QWebChannel con revisioni,
+  formule incomplete, `--present bitmap`.
+- Fase 13c: pannello visuale completo e predefinito: slider, opzioni,
+  stile (`StylePopup` Qt), riordino, tabelle virtualizzate, tastiera;
+  `core/slider_math.py` e `core/table_ops.py` condivisi.
+- Fase 14a: oggetti geometrici come righe: `KIND_GEOMETRY`,
+  `core/geometry.py` (oggetti, costruzioni, misure, trasformazioni,
+  intersezioni), `LineKind.GEOMETRY`, disegno diretto nel controller.
 
-## Interfacce pubbliche (principali; fase 13c in cima)
+## Interfacce pubbliche (principali; fase 14a in cima)
 
-### core/slider_math.py, core/table_ops.py
-- `slider_math`: `travel`, `divisions`, `suggest_decimals`,
-  `value_to_pos`, `pos_to_value`, `fmt`, `parse_number`,
-  `edit_limits(spec, field, text, decimals) -> (accettato, eco)`.
-- `table_ops`: `MAX_TABLE_ROWS`, `parse_paste`, `looks_numeric`,
-  `split_csv`, `is_expression_header`, `add_row`, `add_column`,
-  `remove_row(item, row)`, `remove_column(item, col)` (-1 = l'ultima),
-  `edit_cell(item, row, col, text, factory) -> (accettato, struttura)`,
-  `paste_grid`, `set_column_options`, `table_payload(...) -> dict`.
-  Row 0 = intestazione; una riga di dati `r` è `item.rows[r-1]`.
+### core/values.py
+- `KIND_GEOMETRY`; `GeometrySpec(shape, coords, extra)` immutabile:
+  `segment`/`line`/`ray`/`vector` → `(x1, y1, x2, y2)`; `circle` →
+  `(cx, cy)` + `extra=(r,)`; `arc` (da P a R per Q) →
+  `(px, py, qx, qy, rx, ry, cx, cy)` + `extra=(r,)`; `polygon` →
+  `(xs, ys)` (unica geometria a lista). Ogni `NaN` = oggetto non
+  definito. `geometry(shape, coords, extra) -> Value`,
+  `expect_geometry(v)`. `sample_count`/`combine`/`divide`/`power` su un
+  oggetto danno `MathError`.
 
-### ui/panel_api.py
-- `PanelApi`: come 13b più `table_will_change(id)`, emesso **prima**
-  della modifica (lo snapshot dell'annullamento vive lì; a
-  `table_changed` il gruppo si chiude: una cella = un annullamento), e
-  `move_slider(id, valore)`: la maniglia segue l'animazione.
+### core/geometry.py
+- `GEOMETRY_FNS: dict[str, BuiltinFn]` registrato in `BUILTINS` (dalla
+  fine di `builtins.py`; sovrascrive `segment`, `vector`, `midpoint`,
+  `length`). `LINE_LIKE`, `CIRCLE_LIKE`, `INTERSECTABLE`, `_TOL = 1e-12`
+  (tangenza/degenerazione, relative alla scala). Gli errori sono
+  `MathError`; gli input `NaN` producono oggetti non definiti.
 
-### ui/web_panel.py, ui/web/
-- `WebPanel(document=None)`: il documento genera gli id delle colonne
-  nuove. Tutti i metodi del contratto sono implementati.
-- Ponte (JS→Python): 13b (`ready`, `changed`, `changed_text`,
-  `blur_text`, `enter`, `backspace_empty`, `remove`, `move`, `focused`,
-  `toggle`, `command`, `paste`) più 13c:
-  - slider: `slider(id, valore, fase)` con fase `inizio` (al primo
-    movimento, non al clic)/`mossa` (la sola che porta il valore)/`fine`
-    (un trascinamento = un passo di annullamento via `slider_drag`; al
-    massimo un messaggio per `requestAnimationFrame`), `slider_limits(id,
-    campo, testo)`, `slider_play(id, playing)`, `slider_mode(id, modo)`,
-    `slider_speed(id, velocità)`;
-  - opzioni: `t_range`, `uv_range`, `surface_options`, `label`,
-    `point_options`, `residuals`, `create_slider(id, nome)`,
-    `create_slider_all(id)`;
-  - stile/ordine: `style_menu(id, x, y)` (apre lo `StylePopup` Qt lì),
-    `reorder(ids_json)` (un solo messaggio per trascinamento);
-  - tabelle: `table_cell(id, row, col, testo)`, `table_paste(id, row,
-    col, testo)` (testo grezzo: lo analizza `table_ops`), `table_add_row`,
-    `table_add_column`, `table_remove_row(id, row)`,
-    `table_remove_column(id, col)`, `table_column_options(id, col, plot,
-    lock)`.
-- Python→JS: `config`, `load`, `patch(id, campi)`, `focus`, `theme`.
-  Campi nuovi di un patch: `slider` (null nasconde), `options`,
-  `regression`, `missing`, `table` (intera, rev crescente), `tableErrors`.
-- JavaScript diviso: `panel.js` (nucleo, righe, campi, riordino),
-  `slider.js`, `options.js`, `table.js`, `keypad.js`; ogni modulo si
-  registra in `handlers`, `appliers`, `boxHooks`; il ponte parte a
-  `DOMContentLoaded`, quando tutti sono registrati. I campi piccoli
-  (limiti, opzioni, celle) si scrivono solo con `setInputValue`, che non
-  tocca quello in cui l'utente sta scrivendo.
+### core/names.py, core/classify.py, core/workspace.py
+- `GEOMETRY_NAMES` (nome nuovo per lexer/LaTeX/MathLive): oggetti
+  `segment vector line ray circle arc polygon`, costruzioni `midpoint
+  parallel perpendicular bisector intersection glider`, misure `angle
+  perimeter area radius slope` (numeri, restano valori), trasformazioni
+  `translate rotate reflect dilate`.
+- `LineKind.GEOMETRY`: RHS (o riga intera) = chiamata a un nome di
+  `GEOMETRY_NAMES`. `Workspace.geometry(id)`: il valore se è un oggetto;
+  per `angle(P, V, Q)` i tre punti in lista (il disegno arriva dopo).
 
-### ui/controller.py, ui/expression_panel.py, ui/main_window.py
-- `Controller._push_rows()`: dopo annulla/apri rimanda slider e opzioni
-  di ogni riga (gli oggetti del documento sono nuovi).
-- `ExpressionPanel.table_will_change`: collega `TableRow.about_to_change`.
-- `MainWindow._editor_mode`: senza voce salvata il predefinito è
-  «visuale» se Qt WebEngine c'è; «Testo» scelto resta.
+### sampling/geometry.py
+- `geometry_segments(spec, bounds) -> (segs (n,2,2), groups)`:
+  segmenti/lati così come sono (poligoni chiusi), rette e semirette
+  tagliate ai `bounds` (float64), circonferenze e archi a 256 segmenti.
+  `ARC_SEGMENTS = 256`.
+
+### ui/controller.py, ui/compute3d.py, ui/strings.py
+- `DRAWABLE` include `GEOMETRY` e `SEGMENT_3D`; `_GEOMETRY_KINDS`:
+  `_resample` calcola quelle righe in thread con `ws.value` (come
+  `STAT_PLOT`): `_geometry_payload` → `CurveResult` (oggetti) o
+  `PointResult` (punti, senza maniglia); `_geometry_text`: coordinate,
+  niente, «non definito». `strings.ROW_GEOMETRY_UNDEFINED`,
+  `ROW_GEOMETRY_3D` («si disegna solo nel piano»). `compute3d`:
+  `_geometry3_payload` disegna `segment`/`vector` su `z = 0`.
+
+### ui/panel_api.py, ui/web_panel.py (invariati dalla 13c)
+- `PanelApi` e il contratto del ponte sono quelli della 13c; le righe
+  geometriche viaggiano come espressioni normali (nessun campo nuovo).
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13c; la prossima è la 14a (fase 14 divisa
-  in 14a, 14b, 14c).
-- (13c) **Aggiungere un tipo di riga ai due pannelli**: 1) nuova classe
-  in `core/document.py` + chiavi in `core/serialize.py`; 2) il
-  controller sposta lo stato della riga nei metodi già del contratto
-  (`set_slider`, `set_options`, `set_regression`, …) o aggiunge un metodo
-  a `PanelApi` e lo implementa in entrambi i pannelli; 3) nel pannello
-  testuale: widget in `ExpressionRow`/`ExpressionPanel`; nel visuale:
-  campo nel payload di `_item_payload` + un applier in `panel.js`
-  (campo → funzione in `appliers`, chiamata in `applyItem`) + slot sul `_Bridge` se serve un
-  messaggio nuovo.
-- (13c) Slider: i calcoli puri stanno in `core/slider_math.py`;
-  l'arrotondamento al passo vive nella pista a `divisions` gradini,
-  come nel `QSlider` testuale. Durante il trascinamento la pagina
-  ignora il `value` dei patch.
-- (13c) Tabella: Python è l'unica fonte; ogni modifica passa da
-  `table_ops` e annuncia `table_will_change` prima, `table_changed`
-  dopo. La pagina renderizza solo le righe visibili (finestra around
-  scroll) e sostituisce la sua copia a ogni payload `table`.
-- (13c) Stile: clic destro/pressione lunga → `style_menu` con le
-  coordinate della pagina; lo `StylePopup` Qt esiste già e non è
-  riscritto in HTML.
-- (13b, invariate) Controller senza widget (`PanelApi`); `_synced`/`rev`
-  contro le riscritture; `latex_invalid` dopo 1 s; ponte a un solo
-  oggetto; MathLive montato prima di `menuItems`/`inlineShortcuts`;
-  schema registrato prima della QApplication.
+- `main` contiene le fasi 1-13c; la prossima è la 14b.
+- (14a) **Nessun motore separato**: ogni oggetto è una riga; il
+  risultato (punto o oggetto) decide il disegno, non la sintassi.
+  `segment`/`vector` senza nome restano `SEGMENT_3D` ma disegnabili
+  anche nel piano; con punti 3D restano l'elenco di due punti di prima.
+- (14a) **Intersezioni sul supporto**: soluzioni calcolate su retta o
+  circonferenza intera, ordinate (retta: lungo la sua direzione; due
+  circonferenze: a sinistra del vettore tra i centri), poi scelta la
+  `n` e solo dopo il controllo di appartenenza a segmento/semiretta/arco.
+- (14a) Le righe `GEOMETRY` si calcolano nel controller (sono veloci e
+  seguono il mouse); le figure si rifanno a ogni cambio di vista, con
+  le rette tagliate alla vista allargata di una schermata per lato.
+- (13c) Tabella: Python è l'unica fonte, `table_ops` + `table_will_change`
+  prima / `table_changed` dopo; slider: passo a `divisions` gradini.
+- (13b, invariate) Controller senza widget (`PanelApi`); `_synced`/`rev`;
+  `latex_invalid` dopo 1 s; ponte a un solo oggetto; schema registrato
+  prima della QApplication.
 
 ## Problemi noti
 
-- `web_panel.py` (~1060 righe), `controller.py` (~2620) e `panel.js`
+- Mancano la 14b (disegno fine degli oggetti e mouse: etichette,
+  trace, drag dei punti letterali dentro gli oggetti) e la 14c
+  (strumenti da disegno).
+- `angle` mostra solo il numero: `Workspace.geometry` restituisce i tre
+  punti ma il disegno dell'angolo non c'è ancora.
+- Nomi nuovi riservati: un documento vecchio con `area`, `slope`,
+  `angle`, `line`, `ray`, `arc`, `circle`, `polygon`, `radius`,
+  `perimeter`, `parallel`, `perpendicular`, `bisector`, `intersection`,
+  `glider`, `translate`, `rotate`, `reflect`, `dilate` letto come
+  prodotto (es. `a·r·e·a`) ora cambia significato.
+- `r`, `t`, `u`, `v` sono nomi riservati: per un raggio usare `R` o
+  `r_1`.
+- `web_panel.py` (~1060 righe), `controller.py` (~2700) e `panel.js`
   (~600): da dividere.
-- `distance`, `midpoint`, `segment`, `vector`, `triangle` sollevano
-  `AttributeError` (`core/builtins.py`): da correggere nella 14a.
 - I limiti degli slider non hanno un passo di annullamento proprio.
 - Incolla: una sola colonna con la virgola decimale ("1,5" per riga)
   viene letta come due colonne separate da virgola.

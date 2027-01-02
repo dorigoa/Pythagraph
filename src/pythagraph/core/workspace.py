@@ -45,9 +45,12 @@ from .parser import parse
 from .simplify import simplify
 from .tables import ColumnResult, TableEngine, split_header
 from .values import (
+    KIND_GEOMETRY,
     Value,
+    expect_point,
     function as function_value,
     number as number_value,
+    point as point_value,
 )
 
 RESERVED_FOR_DEFINITION = SAMPLED_SET | CONSTANTS | CONTROL_WORDS
@@ -436,6 +439,39 @@ class Workspace:
         if static:
             self._static[id] = out
         return out
+
+    def geometry(self, id: int) -> Value:
+        """The geometric value of a line (phase 14a).
+
+        A row whose value is an object returns it.  ``angle(P, V, Q)``
+        returns its three points stacked as a list of points, because the
+        number alone cannot be drawn (drawing the angles arrives later).
+        ``MathError`` for every other line."""
+        info = self._info.get(id)
+        if info is None:
+            raise MathError(f"riga inesistente: {id}")
+        if info.error is not None:
+            raise info.error
+        value = self.value(id)
+        if value.kind == KIND_GEOMETRY:
+            return value
+        node = self._value_node.get(id)
+        if (
+            isinstance(node, Call)
+            and isinstance(node.func, Name)
+            and node.func.name == "angle"
+            and len(node.args) == 3
+        ):
+            env = Env(globals=self._globals({}))
+            coords = [expect_point(evaluate(a, env)) for a in node.args]
+            stacked = tuple(
+                np.stack(
+                    [np.asarray(c, dtype=np.float64).reshape(-1) for c in axis]
+                )
+                for axis in zip(*coords)
+            )
+            return point_value(stacked, True)
+        raise MathError("questa riga non è un oggetto geometrico")
 
     def plot_value(self, id: int, samples: Mapping[str, np.ndarray]) -> Value:
         """Sampled value for plotting; a function definition evaluates its body."""

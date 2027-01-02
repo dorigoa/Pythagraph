@@ -63,6 +63,7 @@ from ..core.tables import split_header
 from ..core.values import (
     KIND_COLOR,
     KIND_FUNCTION,
+    KIND_GEOMETRY,
     KIND_NUMBER,
     KIND_POINT,
     StatPlotSpec,
@@ -79,6 +80,7 @@ from ..render.lines2d import CurveSpec
 from ..render.points2d import PointSpec
 from ..render.scene2d import SceneOptions
 from ..sampling.features import Feature
+from ..sampling.geometry import geometry_segments
 from ..sampling.implicit3d import COARSE_CELLS
 from ..sampling.regions import mask_grid
 from ..sampling.triangulate import triangulate_polygon
@@ -132,7 +134,14 @@ DRAWABLE = {
     LineKind.REGRESSION,
     LineKind.DISTRIBUTION,
     LineKind.STAT_PLOT,
+    # Phase 14a: geometric objects (also in the plane for the unnamed
+    # ``segment``/``vector`` rows, which classify as SEGMENT_3D).
+    LineKind.GEOMETRY,
+    LineKind.SEGMENT_3D,
 }
+# Rows computed on the interface thread with ``ws.value``: the geometry
+# of an object is cheap and must follow the mouse (phase 14a).
+_GEOMETRY_KINDS = {LineKind.GEOMETRY, LineKind.SEGMENT_3D}
 MAX_TABLE_HANDLES = 500  # draggable points per plotted table column
 # Rows whose sampling grids may run on the GPU (phase 12c): «Calcolo
 # della riga…» reports their real state, not just the translation.
@@ -1230,6 +1239,12 @@ class Controller(QtCore.QObject):
         kind = info.result.plot_as or info.kind
         if kind in (LineKind.VALUE, LineKind.VALUE_DEF):
             return self._value_text(id)
+        if kind is LineKind.GEOMETRY:
+            if self.doc.mode == "3d":
+                # Phase 14a: only ``segment``/``vector`` (SEGMENT_3D) are
+                # drawn in space, on the z = 0 plane.
+                return strings.ROW_GEOMETRY_3D, False
+            return self._geometry_text(id)
         if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
             payload = self._geoms.get(id)
             status = getattr(payload, "status", None)
@@ -1278,6 +1293,8 @@ class Controller(QtCore.QObject):
             return f"= colore ({', '.join(str(round(c, 3)) for c in value.data)})"
         if value.kind == KIND_FUNCTION:
             return "= funzione"
+        if value.kind == KIND_GEOMETRY:
+            return ""  # objects carry no text of their own (phase 14a)
         return ""
 
     @staticmethod
@@ -1324,6 +1341,13 @@ class Controller(QtCore.QObject):
             kind = info.result.plot_as or info.kind
             if kind not in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
                 self._forget_features(id)
+            if kind in _GEOMETRY_KINDS:
+                # Phase 14a: cheap geometry, computed here (not in the
+                # worker) so the figure follows the mouse; rebuilt on
+                # every view change.
+                self._geoms[id] = self._geometry_payload(id)
+                self._rebuild_drawable(id)
+                continue
             if kind is LineKind.STAT_PLOT:
                 # Cheap geometry: computed here, not in the worker.
                 try:
@@ -1441,6 +1465,62 @@ class Controller(QtCore.QObject):
         else:
             self._emit()
 
+    # -- geometry objects (phase 14a) ------------------------------------------------
+
+    def _geometry_bounds(self) -> tuple[float, float, float, float]:
+        """The view bounds extended by one screen per side: lines and
+        rays are cut here, in float64."""
+        xmin, ymin, xmax, ymax = self.canvas.view.bounds()
+        return (
+            xmin - (xmax - xmin),
+            ymin - (ymax - ymin),
+            xmax + (xmax - xmin),
+            ymax + (ymax - ymin),
+        )
+
+    def _geometry_payload(self, id: int) -> CurveResult | PointResult | None:
+        """The drawable payload of a geometry row: object segments, or a
+        computed point (``midpoint``, ``intersection``, ``glider`` ...).
+        ``None`` when undefined or not drawable in the plane."""
+        try:
+            value = self.ws.value(id)
+        except MathError:
+            return None
+        if value.kind == KIND_GEOMETRY:
+            segs, groups = geometry_segments(value.data, self._geometry_bounds())
+            return CurveResult(segs, groups, np.zeros(0, dtype=np.float64))
+        if value.kind == KIND_POINT and not value.is_list:
+            coords = value.data[:2]
+            cols = [np.asarray(c, dtype=np.float64).reshape(-1) for c in coords]
+            if not cols or min(c.size for c in cols) == 0:
+                return None
+            pts = np.stack(cols, axis=1)[:1]
+            keep = np.isfinite(pts).all(axis=1)
+            return PointResult(pts[keep])
+        return None
+
+    def _geometry_text(self, id: int) -> tuple[str, bool]:
+        """Text under a geometry row: coordinates for points, nothing
+        for objects, «non definito» when the solution is missing."""
+        try:
+            value = self.ws.value(id)
+        except MathError as error:
+            return error.message, True
+        except Exception:  # a bug of ours: never leave the old message
+            traceback.print_exc()
+            return strings.ROW_CALC_FAILED, True
+        if value.kind == KIND_GEOMETRY:
+            return "", False
+        if value.kind == KIND_POINT:
+            cols = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value.data[:2]]
+            if not cols or min(c.size for c in cols) == 0:
+                return "", False
+            x, y = float(cols[0][0]), float(cols[1][0])
+            if not (math.isfinite(x) and math.isfinite(y)):
+                return strings.ROW_GEOMETRY_UNDEFINED, False
+            return f"= ({self._format_number(x)}, {self._format_number(y)})", False
+        return "", False
+
     def _rebuild_drawable(self, id: int) -> None:
         item = self.doc.item(id)
         info = self.ws.info(id)
@@ -1486,7 +1566,9 @@ class Controller(QtCore.QObject):
                     )
                 ]
         elif isinstance(payload, CurveResult) and (
-            kind in _TRACE_KINDS or kind is LineKind.DISTRIBUTION
+            kind in _TRACE_KINDS
+            or kind is LineKind.DISTRIBUTION
+            or kind in _GEOMETRY_KINDS  # phase 14a: object outlines
         ):
             dash_on, dash_off = _dash_params(item.style)
             self._specs[id] = [
@@ -1760,6 +1842,9 @@ class Controller(QtCore.QObject):
     def _make_handle(
         self, id: int, item: ExpressionItem, info: LineInfo, result: PointResult
     ) -> Handle | None:
+        kind = info.result.plot_as or info.kind
+        if kind is LineKind.GEOMETRY:
+            return None  # computed points are drawn but not draggable
         node = self.ws.value_node(id)
         if not isinstance(node, Point) or len(node.coords) != 2:
             return None

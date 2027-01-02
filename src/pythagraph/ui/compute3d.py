@@ -23,7 +23,12 @@ from ..core.differentiate import differentiate
 from ..core.document import ExpressionItem
 from ..core.errors import MathError
 from ..core.evaluator import Env, evaluate
-from ..core.values import expect_number, expect_point
+from ..core.values import (
+    KIND_GEOMETRY,
+    GeometrySpec,
+    expect_number,
+    expect_point,
+)
 from ..core.workspace import LineInfo, Workspace
 from ..render.view3d import View3D
 from ..sampling.implicit3d import (
@@ -392,6 +397,24 @@ def _unwrap_plot_node(node: Node | None) -> Node | None:
     return node
 
 
+def _geometry3_payload(spec: GeometrySpec) -> Point3DPayload | Curve3DPayload:
+    """A phase-14a geometry object in space: ``segment`` and ``vector``
+    draw on the z = 0 plane; anything else draws nothing (the row says
+    it is plane-only)."""
+    empty_pts = Point3DPayload(pts=np.zeros((0, 3), np.float64))
+    empty_segs = Curve3DPayload(
+        segs=np.zeros((0, 2, 3)), groups=np.zeros(0, np.int32)
+    )
+    if spec.shape not in ("segment", "vector") or len(spec.coords) != 4:
+        return empty_pts
+    vals = [float(np.asarray(c, dtype=np.float64).reshape(-1)[0]) for c in spec.coords]
+    if not all(math.isfinite(v) for v in vals):
+        return empty_segs
+    x1, y1, x2, y2 = vals
+    segs = np.array([[[x1, y1, 0.0], [x2, y2, 0.0]]], dtype=np.float64)
+    return Curve3DPayload(segs=segs, groups=np.zeros(1, np.int32))
+
+
 def build_job3d(
     ws: Workspace,
     item: ExpressionItem,
@@ -504,7 +527,13 @@ def build_job3d(
         def compute_points(cancel: Callable[[], bool]) -> Point3DPayload | Curve3DPayload:
             del cancel
             with np.errstate(all="ignore"):
-                value = expect_point(evaluate(node, Env(globals=gsnap)))
+                value = evaluate(node, Env(globals=gsnap))
+            if value.kind == KIND_GEOMETRY:
+                # Phase 14a: a 2D segment or vector is an object; in space
+                # it keeps drawing on the z = 0 plane.  Every other
+                # object is plane-only (the row says so).
+                return _geometry3_payload(value.data)
+            value = expect_point(value)
             coords = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value][:3]
             if not coords:
                 return Point3DPayload(pts=np.zeros((0, 3), np.float64))
