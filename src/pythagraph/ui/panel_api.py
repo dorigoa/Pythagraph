@@ -48,6 +48,9 @@ class PanelApi(Protocol):
     label_changed: QtCore.SignalInstance  # (id, str)
     point_options_changed: QtCore.SignalInstance  # (id, str, bool, bool)
     table_changed: QtCore.SignalInstance  # (id)
+    #: Emitted *before* the table changes (phase 13c): the controller
+    #: records the undo snapshot here, not after the edit.
+    table_will_change: QtCore.SignalInstance  # (id)
     regression_residuals: QtCore.SignalInstance  # (id)
     #: An unfinished LaTeX formula (phase 13b): emitted only by the web
     #: panel, one second after the formula stopped parsing.

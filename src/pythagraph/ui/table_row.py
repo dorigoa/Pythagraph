@@ -13,80 +13,31 @@ the workspace computes the values and the controller draws them.
 
 from __future__ import annotations
 
-import re
 from typing import Callable
 
 from PySide6 import QtCore, QtGui, QtWidgets
 
+from ..core import table_ops
 from ..core.document import Document, TableItem, TableColumn
-from ..core.tables import split_header
+from ..core.table_ops import (  # re-exported: the controller imports them here
+    MAX_TABLE_ROWS,
+    looks_numeric,
+    parse_paste,
+    split_csv,
+)
 from . import strings
 
 DRAG_MIME = "application/x-pythagraph-row"
-MAX_TABLE_ROWS = 10_000
-
-_DECIMAL_COMMA = re.compile(r"^\s*[+-]?\d+([.,]\d+)?([eE][+-]?\d+)?\s*$")
-
-
-def parse_paste(text: str) -> list[list[str]]:
-    """Spreadsheet clipboard text to a grid of cell strings.
-
-    Separator: tab, else semicolon, else comma.  When the separator is
-    not a comma, a decimal comma inside a cell becomes a dot.
-    """
-    lines = [line for line in text.replace("\r\n", "\n").replace("\r", "\n").split("\n")]
-    while lines and not lines[-1].strip():
-        lines.pop()
-    if not lines:
-        return []
-    first = lines[0]
-    if "\t" in first:
-        sep = "\t"
-    elif ";" in first:
-        sep = ";"
-    elif "," in first:
-        sep = ","
-    else:
-        sep = "\t"
-    grid: list[list[str]] = []
-    for line in lines:
-        if not line.strip():
-            grid.append([])
-            continue
-        parts = line.split(sep)
-        if sep != ",":
-            parts = [
-                part.replace(",", ".") if _DECIMAL_COMMA.match(part) else part
-                for part in parts
-            ]
-        grid.append([part.strip() for part in parts])
-    return grid
-
-
-def looks_numeric(text: str) -> bool:
-    try:
-        float(text.replace(",", "."))
-    except ValueError:
-        return False
-    return True
-
-
-def split_csv(text: str) -> tuple[list[str], list[list[str]]]:
-    """CSV text to (headers, rows); the first line is a header unless all
-    its fields are numbers."""
-    grid = parse_paste(text)
-    if not grid:
-        return [], []
-    first = grid[0]
-    if first and all(field.strip() and looks_numeric(field) for field in first):
-        return [], grid
-    return first, grid[1:]
 
 
 class TableValueModel(QtCore.QAbstractTableModel):
     """Header row plus the stored cells; errors paint the cell red."""
 
     changed = QtCore.Signal()
+    #: Emitted *before* a cell, header or column changes (phase 13c):
+    #: the controller snapshots the document here, so the first edit of
+    #: a table can be undone.
+    about_to_change = QtCore.Signal()
 
     def __init__(
         self,
@@ -149,6 +100,7 @@ class TableValueModel(QtCore.QAbstractTableModel):
     ) -> bool:
         if role != QtCore.Qt.ItemDataRole.EditRole or not index.isValid():
             return False
+        self.about_to_change.emit()
         col, row = index.column(), index.row()
         text = str(value)
         if row == 0:
@@ -187,15 +139,12 @@ class TableValueModel(QtCore.QAbstractTableModel):
     # -- helpers ---------------------------------------------------------------
 
     def _is_expression(self, col: int) -> bool:
-        header = self.item.columns[col].header.strip()
-        if not header:
-            return False
-        kind, _error = split_header(header)
-        return kind is not None and kind[0] == "expr"
+        return table_ops.is_expression_header(self.item.columns[col].header)
 
     def append_column(self) -> None:
         if self._new_column_id is None:
             return
+        self.about_to_change.emit()
         self.item.add_column(TableColumn(id=self._new_column_id()))
         self.beginResetModel()
         self.endResetModel()
@@ -214,6 +163,9 @@ class TableRow(QtWidgets.QWidget):
     """The widget shown in the panel for one ``TableItem``."""
 
     changed = QtCore.Signal()
+    #: Emitted before a change reaches the document (phase 13c): the
+    #: panel forwards it so the controller can snapshot first.
+    about_to_change = QtCore.Signal()
     delete_clicked = QtCore.Signal()
     drop_requested = QtCore.Signal(int, int, bool)
     move_up_pressed = QtCore.Signal()
@@ -238,6 +190,7 @@ class TableRow(QtWidgets.QWidget):
 
         self.model = TableValueModel(item, document.new_column_id, self)
         self.model.changed.connect(self.changed)
+        self.model.about_to_change.connect(self.about_to_change)
         self.view = QtWidgets.QTableView(self)
         self.view.setModel(self.model)
         self.view.horizontalHeader().setVisible(False)
@@ -311,12 +264,14 @@ class TableRow(QtWidgets.QWidget):
     def _on_add_row(self) -> None:
         if len(self.item.rows) >= MAX_TABLE_ROWS:
             return
+        self.about_to_change.emit()
         self.item.rows.append([""] * len(self.item.columns))
         self.model.beginResetModel()
         self.model.endResetModel()
         self.changed.emit()
 
     def _on_add_column(self) -> None:
+        self.about_to_change.emit()
         self.model.append_column()
         self._sync_toolbar()
         self.changed.emit()
@@ -361,6 +316,7 @@ class TableRow(QtWidgets.QWidget):
             return
         if column.plot == str(plot) and column.lock == str(lock):
             return
+        self.about_to_change.emit()
         column.plot = str(plot)
         column.lock = str(lock)
         self.changed.emit()
@@ -434,6 +390,7 @@ class TableRow(QtWidgets.QWidget):
         return True
 
     def _apply_paste(self, grid: list[list[str]], row0: int, col0: int) -> None:
+        self.about_to_change.emit()
         if row0 == 0:  # pasting onto the header row: fill headers then data
             headers = grid[0]
             for offset, text in enumerate(headers):

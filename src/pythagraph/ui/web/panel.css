@@ -140,14 +140,6 @@ math-field::part(virtual-keyboard-toggle) {
   color: var(--pg-error);
 }
 
-/* Tables: a locked row, edited with the text editor (phase 13c). */
-.locked {
-  flex: 1 1 auto;
-  color: var(--pg-muted);
-  font-style: italic;
-  padding: 4px 2px;
-}
-
 /* -- phase 13c: drag handle, drop line, dragging row ------------------------ */
 
 .handle {
@@ -352,4 +344,111 @@ math-field::part(virtual-keyboard-toggle) {
 
 .regbtn:hover {
   background: var(--pg-hover);
+}
+
+/* -- phase 13c: table grid ---------------------------------------------------- */
+
+.tablerow {
+  flex-direction: column;
+  align-items: stretch;
+}
+
+.ttoolbar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  margin-left: 20px;
+}
+
+.tbtn,
+.tdel {
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  font-size: 12px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.tbtn:hover,
+.tdel:hover {
+  background: var(--pg-hover);
+}
+
+.tsel {
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 12px;
+  padding: 2px 4px;
+  max-width: 140px;
+}
+
+.tscroll {
+  flex: 0 0 auto;
+  height: 200px;
+  overflow: auto;
+  margin: 2px 0 2px 20px;
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  background: var(--pg-base);
+}
+
+.tsizer {
+  position: relative;
+}
+
+.trow {
+  position: absolute;
+  left: 0;
+  display: flex;
+  height: 24px;
+}
+
+.tcell {
+  width: 96px;
+  height: 24px;
+  box-sizing: border-box;
+  border: none;
+  border-right: 1px solid var(--pg-border);
+  border-bottom: 1px solid var(--pg-border);
+  background: transparent;
+  color: var(--pg-text);
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.tcell:focus {
+  outline: 2px solid var(--pg-accent);
+  outline-offset: -2px;
+}
+
+.trow-header .tcell {
+  font-weight: 600;
+}
+
+.tcomputed {
+  color: var(--pg-muted);
+}
+
+.tcell-err {
+  background: #fbd9d4;
+}
+
+[data-theme="dark"] .tcell-err {
+  background: #5a2b26;
+}
+
+.terrors {
+  margin-left: 20px;
+  color: var(--pg-error);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.terrors:empty {
+  display: none;
 }

@@ -47,6 +47,9 @@ class ExpressionPanel(QtWidgets.QScrollArea):
     label_changed = QtCore.Signal(int, str)
     point_options_changed = QtCore.Signal(int, str, bool, bool)
     table_changed = QtCore.Signal(int)
+    #: Emitted *before* a table cell changes (phase 13c): the controller
+    #: snapshots the document here, so the first edit can be undone.
+    table_will_change = QtCore.Signal(int)
     regression_residuals = QtCore.Signal(int)
     #: Declared for the :class:`~.panel_api.PanelApi` contract; the text
     #: panel never emits it (only the visual web panel does, phase 13b).
@@ -121,6 +124,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         assert document is not None  # created by the window before the rows
         row = TableRow(item.id, item, document)
         row.changed.connect(lambda i=item.id: self.table_changed.emit(i))
+        row.about_to_change.connect(lambda i=item.id: self.table_will_change.emit(i))
         row.delete_clicked.connect(lambda i=item.id: self.line_delete.emit(i))
         row.drop_requested.connect(self._on_drop)
         # Table cells count as row focus too (focused_id, last_focus).

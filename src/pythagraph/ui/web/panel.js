@@ -443,6 +443,7 @@ function domOrder() {
 function applyItem(state, item) {
   if (state.kind === "table") {
     if ("table" in item) appliers.table(state, item.table);
+    if ("tableErrors" in item) appliers.tableErrors(state, item.tableErrors);
     return;
   }
   if ("visible" in item) {
@@ -502,15 +503,8 @@ function doLoad(items) {
       if (state.mf) configureField(state.mf); // mounted again
     }
     if (item.kind === "table") {
-      if (appliers.tableBuild) {
-        buildTableRow(state);
-        appliers.table(state, item.table);
-      } else {
-        const locked = document.createElement("div"); // replaced in 13c block 4
-        locked.className = "locked";
-        locked.textContent = item.label;
-        state.el.replaceChildren(locked);
-      }
+      buildTableRow(state);
+      appliers.table(state, item.table);
       return;
     }
     if (state.kind !== "expr") buildExprRow(state);

@@ -83,7 +83,6 @@ ROW_CREATE_SLIDER = "crea slider"
 ROW_CREATE_SLIDER_ALL = "tutti"
 # -- visual editor (phase 13b) ------------------------------------------------
 ROW_INCOMPLETE = "Completa la formula"
-WEB_TABLE_ROW = "Tabella: usa l’editor di testo"
 WEB_FAILED_TITLE = "Editor visuale"
 WEB_FAILED_TEXT = (
     "L’editor visuale non ha risposto: si torna all’editor di testo.\n"
@@ -138,6 +137,10 @@ TRACE_FORMAT = "({x}, {y})"
 TABLE_DELETE = "Elimina la tabella"
 TABLE_ADD_ROW = "Aggiungi riga"
 TABLE_ADD_COLUMN = "Aggiungi colonna"
+# -- visual editor tables (phase 13c) ------------------------------------------
+TABLE_ROW_ADD = "+ riga"
+TABLE_COLUMN_ADD = "+ colonna"
+TABLE_ERRORS_COUNT = "{n} celle con errore"
 TABLE_COLUMN_CAPTION = "colonna:"
 TABLE_PLOT_CAPTION = "disegna:"
 TABLE_LOCK_CAPTION = "blocca:"

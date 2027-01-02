@@ -290,6 +290,7 @@ class Controller(QtCore.QObject):
             (p.label_changed, self._on_label),
             (p.point_options_changed, self._on_point_options),
             (p.table_changed, self._on_table_changed),
+            (p.table_will_change, self._on_table_will_change),
             (p.regression_residuals, self._on_residuals),
             (p.slider_drag, self._on_slider_drag),
             # Phase 13b: only the visual panel emits it, one second after
@@ -719,8 +720,14 @@ class Controller(QtCore.QObject):
                 else:
                     item.latex = None
 
-    def _on_table_changed(self, id: int) -> None:
+    def _on_table_will_change(self, id: int) -> None:
+        """Phase 13c: the snapshot goes *before* the edit, so the first
+        change of a cell can be undone (``_on_table_changed`` alone fired
+        after the document had already changed)."""
         self._before(("table", id))
+
+    def _on_table_changed(self, id: int) -> None:
+        self._before(("table", id))  # same key: grouped, records nothing twice
         self._touch()
         self._sync_timer.start(DEBOUNCE_MS)
 

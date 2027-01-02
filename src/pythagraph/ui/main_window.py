@@ -353,7 +353,9 @@ class MainWindow(QtWidgets.QMainWindow):
             try:
                 from .web_panel import WebPanel
 
-                panel = WebPanel()
+                # Phase 13c: the document generates the ids of the new
+                # table columns, exactly as the text panel does.
+                panel = WebPanel(document=self.document)
             except Exception:  # noqa: BLE001 - optional component
                 traceback.print_exc()
                 return None

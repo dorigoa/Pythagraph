@@ -45,11 +45,13 @@ message per animation frame.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 
 from PySide6 import QtCore, QtWebChannel, QtWebEngineCore, QtWebEngineWidgets, QtWidgets
 
-from ..core import names, slider_math
+from ..core import names, slider_math, table_ops
 from ..core.document import (
+    Document,
     ExpressionItem,
     Item,
     LineStyle,
@@ -140,6 +142,15 @@ def _config_labels() -> dict[str, object]:
         "point_fill": strings.POINT_FILL,
         "shapes": [list(pair) for pair in strings.POINT_SHAPES],
         "residuals": strings.REG_RESIDUALS_BUTTON,
+        # tables
+        "table_delete": strings.TABLE_DELETE,
+        "table_add_row": strings.TABLE_ROW_ADD,
+        "table_add_column": strings.TABLE_COLUMN_ADD,
+        "table_no_column": strings.TABLE_NO_COLUMN,
+        "table_column": strings.TABLE_COLUMN_CAPTION,
+        "plot_modes": [list(pair) for pair in strings.TABLE_PLOT_MODES],
+        "locks": [list(pair) for pair in strings.TABLE_LOCKS],
+        "cells_error": strings.TABLE_ERRORS_COUNT,
     }
 
 
@@ -276,6 +287,31 @@ class _Bridge(QtCore.QObject):
     def style_menu(self, id: int, x: int, y: int) -> None:
         self._panel._on_style_menu(int(id), int(x), int(y))
 
+    # -- phase 13c: tables ------------------------------------------------------
+
+    @QtCore.Slot(int, int, int, str)
+    def table_cell(self, id: int, row: int, col: int, text: str) -> None:
+        self._panel._on_table_cell(int(id), int(row), int(col), str(text))
+
+    @QtCore.Slot(int, int, int, str)
+    def table_paste(self, id: int, row: int, col: int, text: str) -> None:
+        self._panel._on_table_paste(int(id), int(row), int(col), str(text))
+
+    @QtCore.Slot(int)
+    def table_add_row(self, id: int) -> None:
+        self._panel._on_table_add_row(int(id))
+
+    @QtCore.Slot(int)
+    def table_add_column(self, id: int) -> None:
+        self._panel._on_table_add_column(int(id))
+
+    @QtCore.Slot(int, int, str, str)
+    def table_column_options(self, id: int, column_id: int,
+                             plot: str, lock: str) -> None:
+        self._panel._on_table_column_options(
+            int(id), int(column_id), str(plot), str(lock)
+        )
+
 
 class WebPanel(QtWidgets.QWidget):
     """The visual panel: signals and methods of :class:`PanelApi`."""
@@ -315,7 +351,11 @@ class WebPanel(QtWidgets.QWidget):
     #: The page never answered (timeout) or the web process died.
     web_failed = QtCore.Signal(str)
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    def __init__(
+        self,
+        document: Document | None = None,
+        parent: QtWidgets.QWidget | None = None,
+    ) -> None:
         super().__init__(parent)
         self._ready = False
         self._pending: list[str] = []
@@ -346,6 +386,15 @@ class WebPanel(QtWidgets.QWidget):
         #: Position (page pixels) the page asked for the style popup.
         self._style_pos: dict[int, tuple[int, int]] = {}
         self._popups: dict[int, StylePopup] = {}
+        #: Tables: the document items (edited through ``core.table_ops``),
+        #: the last errors and a revision bumped at every push.
+        self._document = document
+        self._table_items: dict[int, TableItem] = {}
+        self._table_errors: dict[
+            int, tuple[dict[int, str], dict[tuple[int, int], str]]
+        ] = {}
+        self._table_rev: dict[int, int] = {}
+        self._fallback_column_id = 1_000_000_000
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -461,6 +510,8 @@ class WebPanel(QtWidgets.QWidget):
             popup = self._popups.pop(gone, None)
             if popup is not None:
                 popup.deleteLater()
+            for store in (self._table_items, self._table_errors, self._table_rev):
+                store.pop(gone, None)
         if self._last_focus not in alive:
             self._last_focus = None
         if self._focused_id not in alive:
@@ -511,7 +562,12 @@ class WebPanel(QtWidgets.QWidget):
 
     def _item_payload(self, item: Item) -> dict[str, object]:
         if isinstance(item, TableItem):
-            return {"id": item.id, "kind": "table", "label": strings.WEB_TABLE_ROW}
+            self._table_items[item.id] = item
+            return {
+                "id": item.id,
+                "kind": "table",
+                "table": self._table_payload(item.id),
+            }
         assert isinstance(item, ExpressionItem)
         if self._synced.get(item.id) != (item.text, item.latex):
             self._rewrite(item.id, item.text, item.latex)
@@ -643,7 +699,30 @@ class WebPanel(QtWidgets.QWidget):
 
     def set_table_errors(self, id: int, header_errors: dict[int, str],
                          cell_errors: dict[tuple[int, int], str]) -> None:
-        pass  # tables: phase 13c
+        self._table_errors[id] = (dict(header_errors), dict(cell_errors))
+        self._send("patch", id, {"tableErrors": {
+            "header": {str(key): value for key, value in header_errors.items()},
+            "cells": {
+                f"{col}:{row}": value
+                for (col, row), value in cell_errors.items()
+            },
+        }})
+
+    def _table_payload(self, id: int) -> dict[str, object]:
+        """The whole table, revision bumped: the page replaces its copy."""
+        item = self._table_items[id]
+        self._table_rev[id] = self._table_rev.get(id, 0) + 1
+        header_errors, cell_errors = self._table_errors.get(id, ({}, {}))
+        return table_ops.table_payload(item, header_errors, cell_errors,
+                                       self._table_rev[id])
+
+    def _column_id(self) -> int:
+        """Ids of the new columns: the document generates them, so they
+        never clash with the ones it will hand out later."""
+        if self._document is not None:
+            return self._document.new_column_id()
+        self._fallback_column_id += 1
+        return self._fallback_column_id
 
     def open_style(self, id: int, style: LineStyle) -> None:
         """The existing Qt ``StylePopup`` (phase 13c), at the position the
@@ -668,7 +747,10 @@ class WebPanel(QtWidgets.QWidget):
         self._send("patch", id, {"slider": {"playing": playing}})
 
     def refresh_table(self, id: int) -> None:
-        pass  # tables: phase 13c
+        """Repaint a table row after cells were written from the outside
+        (a point dragged on the canvas lands in the cells)."""
+        if id in self._table_items:
+            self._send("patch", id, {"table": self._table_payload(id)})
 
     # -- JS → Python ------------------------------------------------------------------
 
@@ -848,6 +930,81 @@ class WebPanel(QtWidgets.QWidget):
         is, then ask the controller (it answers with ``open_style``)."""
         self._style_pos[id] = (x, y)
         self.style_requested.emit(id)
+
+    # -- phase 13c: table messages ---------------------------------------------
+    # Every edit goes through ``core.table_ops`` (the same functions the
+    # text panel uses) and announces itself with ``table_will_change``
+    # *before* the document changes, so the undo snapshot is the old one.
+
+    def _table_mutate(self, id: int, mutate: Callable[[], None]) -> None:
+        item = self._table_items.get(id)
+        if item is None:
+            return
+        self.table_will_change.emit(id)
+        mutate()
+        self.table_changed.emit(id)
+
+    def _on_table_cell(self, id: int, row: int, col: int, text: str) -> None:
+        item = self._table_items.get(id)
+        if item is None:
+            return
+
+        def mutate() -> None:
+            accepted, structure = table_ops.edit_cell(
+                item, row, col, text, self._column_id
+            )
+            if not accepted or structure:
+                # the page already shows what it sent, unless the edit
+                # was refused or a spare row/column became real
+                self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_paste(self, id: int, row: int, col: int, text: str) -> None:
+        grid = table_ops.parse_paste(text)
+        if not grid:
+            return
+        item = self._table_items[id]
+
+        def mutate() -> None:
+            table_ops.paste_grid(item, grid, row, col, self._column_id)
+            self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_add_row(self, id: int) -> None:
+        item = self._table_items.get(id)
+        if item is None:
+            return
+
+        def mutate() -> None:
+            if table_ops.add_row(item):
+                self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_add_column(self, id: int) -> None:
+        item = self._table_items.get(id)
+        if item is None:
+            return
+
+        def mutate() -> None:
+            table_ops.add_column(item, self._column_id)
+            self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_column_options(self, id: int, column_id: int,
+                                 plot: str, lock: str) -> None:
+        item = self._table_items.get(id)
+        if item is None:
+            return
+
+        def mutate() -> None:
+            if table_ops.set_column_options(item, column_id, plot, lock):
+                self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
 
     def _on_reorder(self, ids_json: str) -> None:
         """The page finished a drag: one message with the whole new order."""
