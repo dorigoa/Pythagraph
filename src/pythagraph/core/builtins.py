@@ -489,28 +489,6 @@ def _distance(args: list[Value], ctx: BuiltinCtx) -> Value:
     return numeric(out)
 
 
-def _midpoint(args: list[Value], ctx: BuiltinCtx) -> Value:
-    _arity(args, 2)
-    pa, pb = expect_point(args[0], "midpoint"), expect_point(args[1], "midpoint")
-    if len(pa) != len(pb):
-        raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple((ca + cb) / 2.0 for ca, cb in zip(pa, pb))
-    return point(coords, args[0].is_list or args[1].is_list)
-
-
-def _segment(args: list[Value], ctx: BuiltinCtx) -> Value:
-    """The segment from point A to point B: a list of two 2D or 3D points.
-
-    ``segment((1, 2), (4, 6))`` and ``vector((0, 0), (1, 1))`` evaluate the
-    same way; the difference is only how the UI draws them (phase 10)."""
-    _arity(args, 2)
-    pa, pb = expect_point(args[0], "segment"), expect_point(args[1], "segment")
-    if len(pa) != len(pb):
-        raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple(np.stack([ca, cb], axis=0) for ca, cb in zip(pa, pb))
-    return point(tuple(np.atleast_2d(c) for c in coords), True)
-
-
 def _sphere(args: list[Value], ctx: BuiltinCtx) -> Value:
     """``sphere(center, radius)``: the 3D sampler builds the mesh from
     the two arguments (phase 11); as a value the row keeps its center
@@ -563,10 +541,16 @@ def _hsv(args: list[Value], ctx: BuiltinCtx) -> Value:
 
 
 BUILTINS["distance"] = _distance
-BUILTINS["midpoint"] = _midpoint
-BUILTINS["segment"] = _segment
-BUILTINS["vector"] = _segment
 BUILTINS["sphere"] = _sphere
 BUILTINS["triangle"] = _triangle
 BUILTINS["rgb"] = _rgb
 BUILTINS["hsv"] = _hsv
+
+# Phase 14a: geometric objects, constructions, measures and
+# transformations.  Their implementations live in ``core/geometry.py``
+# (this module is already long); registering them here keeps a single
+# dispatch table.  The update overrides the plain point versions of
+# ``segment``, ``vector``, ``midpoint`` and ``length``.
+from .geometry import GEOMETRY_FNS  # noqa: E402
+
+BUILTINS.update(GEOMETRY_FNS)

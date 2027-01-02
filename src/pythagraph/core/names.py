@@ -51,6 +51,31 @@ STAT_PLOT_NAMES: frozenset[str] = frozenset(_STAT_FUNCTIONS)
 
 _POINT_FUNCTIONS = tuple("distance midpoint segment vector rgb hsv".split())
 
+# Phase 14a: geometric objects (implemented in ``core/geometry.py``).
+# ``GEOMETRY_NAMES`` are the constructors, constructions and
+# transformations, whose result is a point or an object: a row built with
+# one of them classifies as ``LineKind.GEOMETRY``.  The measures return
+# plain numbers and stay values.
+_GEOMETRY_FUNCTIONS = tuple(
+    (
+        "line ray circle arc polygon angle parallel perpendicular bisector "
+        "intersection glider perimeter area radius slope translate rotate "
+        "reflect dilate"
+    ).split()
+)
+
+GEOMETRY_NAMES: frozenset[str] = frozenset(
+    {
+        # objects
+        "segment", "vector", "line", "ray", "circle", "arc", "polygon",
+        # constructions (a point or an object comes out)
+        "midpoint", "parallel", "perpendicular", "bisector",
+        "intersection", "glider",
+        # transformations (same shape as the argument)
+        "translate", "rotate", "reflect", "dilate",
+    }
+)
+
 # Phase 11: solid primitives (3D only).
 _SOLID_NAMES = tuple("sphere triangle".split())
 
@@ -62,6 +87,7 @@ FUNCTIONS: frozenset[str] = (
         + _OTHER_FUNCTIONS
         + _LIST_FUNCTIONS
         + _POINT_FUNCTIONS
+        + _GEOMETRY_FUNCTIONS
         + _SOLID_NAMES
         + _STAT_FUNCTIONS
         + _DISTRIBUTIONS

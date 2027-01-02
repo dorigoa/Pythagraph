@@ -442,6 +442,12 @@ _NOT_DIFFERENTIABLE = frozenset(
         "normal", "uniform", "binomial", "poisson", "tdist",
         "histogram", "dotplot", "boxplot", "distance", "midpoint",
         "rgb", "hsv",
+        # phase 14a: geometric objects, constructions, measures,
+        # transformations (the numeric derivative takes over)
+        "segment", "vector", "line", "ray", "circle", "arc", "polygon",
+        "angle", "parallel", "perpendicular", "bisector", "intersection",
+        "glider", "perimeter", "area", "radius", "slope",
+        "translate", "rotate", "reflect", "dilate",
     }
 )
 
