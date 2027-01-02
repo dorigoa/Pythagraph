@@ -91,7 +91,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13a; il branch `fase-13b` aggiunge la 13b.
+- `main` contiene le fasi 1-13b.
 - (13b) Il controller non vede mai i widget del pannello: contratto
   `PanelApi` in `ui/panel_api.py`; i widget restano dentro i pannelli.
 - (13b) Le formule incomplete vivono in `ExpressionItem.latex` (salvata
