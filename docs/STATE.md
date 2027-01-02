@@ -2,150 +2,135 @@
 
 ## Fasi completate
 
-- Fase 1: progetto impacchettato (`src/`), finestra con pannello e piano
-  cartesiano 2D: griglia, assi, etichette, pan, zoom, vista iniziale.
-- Fase 2: linguaggio in `core/`: lexer con posizioni, parser a discesa
-  ricorsiva, AST, nomi riservati, printer AST→testo.
-- Fase 3: valutazione vettoriale su NumPy, workspace con simboli, dipendenze,
-  cache, classificazione di ogni riga.
-- Fase 4: pannello espressioni, documento `core/document.py`, disegno curve.
+- Fase 1: pacchetto `src/`, finestra, pannello e piano cartesiano 2D.
+- Fase 2: `core/`: lexer con posizioni, parser, AST, nomi riservati, printer.
+- Fase 3: valutazione vettoriale NumPy, workspace, cache, classificazione.
+- Fase 4: pannello espressioni, `core/document.py`, disegno curve.
 - Fase 5: campionamento adattivo, parametriche/polari, punti, maniglie,
-  trace, calcolo in thread con snapshot per riga.
-- Fase 6: implicite (marching squares + regula falsi) e disequazioni.
+  trace, calcolo in thread.
+- Fase 6: implicite (marching squares + regula falsi), disequazioni.
 - Fase 7: tabelle, regressioni R²/RMSE, istogrammi/dotplot/boxplot,
-  distribuzioni `.pdf`/`.cdf`, `random(dist, n)`.
-- Fase 8: `.pygraph` (salva/apri/recenti/autosave), undo/redo, export
-  PNG/SVG/CSV/appunti, impostazioni, tema.
-- Fase 9: derivate simboliche con ripiego numerico, integrali Gauss-Kronrod
-  7-15, punti notevoli con etichette fissabili.
-- Fase 10: spazio 3D: telecamera orbitale, scatole, superfici `z=…`/`x=…`/
-  `y=…`, parametriche `u,v`, curve 3D, punti 3D, segmenti, maglia OKLab,
-  inerzia, PNG, modalità 2D/3D nel menu Vista.
-- Fase 11: superfici implicite 3D (marching tetrahedra), disequazioni 3D
-  con coperchi, trasparenza WBOIT con MSAA, `sphere`/`triangle`, coordinate
-  cilindriche/sferiche, restrizioni `{...}` con taglio delle triangoli,
-  piano di sezione trascinabile, export STL binario.
-- Fase 12a: traduttore AST→WGSL in `codegen/` (SSA valore+validità, slider
-  dall'uniform, costanti in float64), controllo di compilazione in
-  `render/shader_check.py`, menu Aiuto → «Calcolo della riga…».
-- Fase 12b: disequazioni 2D generali colmate da uno shader per pixel
-  (`render/fill2d.ShaderFillRenderer` + cache pipeline LRU), stato e bordi
-  ancora su CPU, menu Impostazioni → «Accelerazione del calcolo».
-- Fase 12c: griglie di calcolo su GPU: `render/compute.py`, ponte
-  `ui/gpu_bridge.py`, griglie di implicite 2D/3D e superfici esplicite
-  accelerate con ricontrollo CPU dei punti vicini allo zero, «Calcolo della
-  riga…» con scarto GPU/CPU su 10.000 punti della vista.
-- Fase 13a: conversione AST↔LaTeX: `core/latex_out.py` (AST→LaTeX) e
-  `core/latex_lexer.py`+`core/latex_in.py` (LaTeX→AST), correzioni di
-  fedeltà a `core/printer.py`, finestra «Formula in LaTeX…» nel menu Aiuto
-  (solo verifica: non tocca mai il documento).
-- Fase 13b: pannello visuale (in prova): un solo `QWebEngineView` con
-  MathLive 0.111.4 vendored, schema locale `pythagraph://` con blocco
-  della rete, ponte QWebChannel con revisioni, formule incomplete
-  (`ExpressionItem.latex`), menu Impostazioni → «Editor», `--present
-  bitmap`. Il testo resta l'editor predefinito fino alla 13c.
+  distribuzioni, `random(dist, n)`.
+- Fase 8: `.pygraph`, undo/redo, export PNG/SVG/CSV/appunti, tema.
+- Fase 9: derivate simboliche, integrali Gauss-Kronrod, punti notevoli.
+- Fase 10: spazio 3D: telecamera orbitale, superfici, parametriche `u,v`,
+  curve 3D, punti 3D, segmenti, maglia OKLab, modalità 2D/3D.
+- Fase 11: implicite 3D (marching tetrahedra), disequazioni 3D, WBOIT,
+  `sphere`/`triangle`, cilindriche/sferiche, restrizioni `{...}`, piano
+  di sezione, export STL.
+- Fase 12a: AST→WGSL in `codegen/`, controllo in `render/shader_check.py`,
+  menu Aiuto → «Calcolo della riga…».
+- Fase 12b: disequazioni 2D colmate per pixel (`render/fill2d`), menu
+  Impostazioni → «Accelerazione del calcolo».
+- Fase 12c: griglie su GPU (`render/compute.py`, `ui/gpu_bridge.py`),
+  «Calcolo della riga…» con scarto GPU/CPU.
+- Fase 13a: `core/latex_out.py`, `core/latex_lexer.py`+`latex_in.py`,
+  finestra «Formula in LaTeX…» (solo verifica).
+- Fase 13b: pannello visuale (in prova): `QWebEngineView` + MathLive
+  0.111.4 vendored, schema `pythagraph://`, ponte QWebChannel con
+  revisioni, formule incomplete (`ExpressionItem.latex`), `--present
+  bitmap`.
+- Fase 13c: pannello visuale completo e predefinito: slider, opzioni
+  della riga, stile (`StylePopup` Qt), riordino con eventi pointer,
+  tabelle (render virtualizzato), tastiera su schermo; `core/slider_math.py`
+  e `core/table_ops.py` condivisi dai due pannelli; annullamento della
+  prima modifica di una cella corretto in entrambi (`table_will_change`).
 
-## Interfacce pubbliche (principali; fase 13b in cima)
+## Interfacce pubbliche (principali; fase 13c in cima)
 
-### ui/panel_api.py, ui/web_panel.py, ui/web_scheme.py
-- `PanelApi` (Protocol): tutti i segnali e i metodi che `Controller` e
-  `Controller3D` usano del pannello. `edits_latex`: se è falso il
-  controller scarta le formule incomplete e vale l'ultimo testo valido.
-- `WebPanel(parent)`: sostituisce `ExpressionPanel` (contratto
-  `PanelApi`). Segnali extra: `command(str)` («undo»/«redo» digitati in
-  un campo) e `web_failed(str)`. Metodi: `theme(nome)`, `flush()`
-  (consegna subito le formule incomplete: salvataggio, annulla). Metodi di
-  slider, tabelle, intervalli, etichette, opzioni, regressioni, stile e
-  trascinamento: esistono ma non fanno nulla (13c).
-- `web_scheme`: `register_scheme()` (prima della QApplication),
-  `webengine_available()`, `make_scheme_handler()`,
-  `make_network_blocker()`; blocca ogni schema tranne `pythagraph`,
-  `data`, `blob`. `qwebchannel.js` è servito dallo stesso schema, letto
-  dalla risorsa Qt.
+### core/slider_math.py, core/table_ops.py
+- `slider_math`: `travel`, `divisions`, `suggest_decimals`,
+  `value_to_pos`, `pos_to_value`, `fmt`, `parse_number`,
+  `edit_limits(spec, field, text, decimals) -> (accettato, eco)`.
+- `table_ops`: `MAX_TABLE_ROWS`, `parse_paste`, `looks_numeric`,
+  `split_csv`, `is_expression_header`, `add_row`, `add_column`,
+  `edit_cell(item, row, col, text, factory) -> (accettato, struttura)`,
+  `paste_grid`, `set_column_options`, `table_payload(...) -> dict`.
+  Row 0 = intestazione; una riga di dati `r` è `item.rows[r-1]`.
 
-### core/document.py, core/serialize.py, core/workspace.py
-- `ExpressionItem.latex: str | None`: LaTeX presente solo quando
-  `parse_latex` fallisce; `text` conserva l'ultima formula valida.
-- `serialize`: chiave `latex` scritta solo se presente, in
-  `_EXPRESSION_KEYS`; i file vecchi si aprono come prima.
-- `Workspace.set_line_error(id, error)`: riga in errore senza `parse`;
-  `set_line` lo cancella.
+### ui/panel_api.py
+- `PanelApi`: come 13b più `table_will_change(id)`, emesso **prima**
+  della modifica (lo snapshot dell'annullamento vive lì).
 
-### ui/controller.py, ui/expression_panel.py
-- `Controller.switch_panel(panel)`: scollega il vecchio pannello, collega
-  il nuovo (`_connect_panel`) e gli rimanda ogni riga, senza toccare
-  documento e cronologia.
-- `Controller._on_latex_invalid(id, latex, messaggio)`: `item.latex =
-  latex`; `_push_all` sceglie tra `set_line` e `set_line_error`, con il
-  messaggio di `parse_latex`.
-- «Riga vuota» = `text == ""` e `latex is None` (`_is_blank`).
-- `ExpressionPanel`: `focused_id`, `open_style`, `format_slider`,
-  `set_slider_playing`, `refresh_table`; tabelle seguite da
-  `focused_id`/`last_focus` come gli editor.
-- `MainWindow(present_method)`: `_set_editor("text"|"visual")`,
-  `_editor_mode()` in QSettings (`ui/editor`), `_on_web_failed`.
-- `Canvas2D`/`Canvas3D(parent, present_method)`: `--present bitmap`.
+### ui/web_panel.py, ui/web/
+- `WebPanel(document=None)`: il documento genera gli id delle colonne
+  nuove. Tutti i metodi del contratto sono implementati.
+- Ponte (JS→Python): 13b (`ready`, `changed`, `changed_text`,
+  `blur_text`, `enter`, `backspace_empty`, `remove`, `move`, `focused`,
+  `toggle`, `command`, `paste`) più 13c:
+  - slider: `slider(id, valore, fase)` con fase `inizio`/`mossa`/`fine`
+    (un trascinamento = un passo di annullamento via `slider_drag`; al
+    massimo un messaggio per `requestAnimationFrame`), `slider_limits(id,
+    campo, testo)`, `slider_play(id, playing)`, `slider_mode(id, modo)`,
+    `slider_speed(id, velocità)`;
+  - opzioni: `t_range`, `uv_range`, `surface_options`, `label`,
+    `point_options`, `residuals`, `create_slider(id, nome)`,
+    `create_slider_all(id)`;
+  - stile/ordine: `style_menu(id, x, y)` (apre lo `StylePopup` Qt lì),
+    `reorder(ids_json)` (un solo messaggio per trascinamento);
+  - tabelle: `table_cell(id, row, col, testo)`, `table_paste(id, row,
+    col, testo)` (testo grezzo: lo analizza `table_ops`), `table_add_row`,
+    `table_add_column`, `table_column_options(id, col, plot, lock)`.
+- Python→JS: `config`, `load`, `patch(id, campi)`, `focus`, `theme`.
+  Campi nuovi di un patch: `slider` (null nasconde), `options`,
+  `regression`, `missing`, `table` (intera, rev crescente), `tableErrors`.
+- JavaScript diviso: `panel.js` (nucleo, righe, campi, riordino),
+  `slider.js`, `options.js`, `table.js`, `keypad.js`; ogni modulo si
+  registra in `handlers`, `appliers`, `boxHooks`.
 
-### render/compute.py, ui/gpu_bridge.py, codegen/, ui/latex_*.py
-- Invariati dalla 12c/13a (vedi commit precedenti).
+### ui/controller.py, ui/expression_panel.py, ui/main_window.py
+- `Controller._on_table_will_change(id)`: snapshot prima della modifica.
+- `ExpressionPanel.table_will_change`: collega `TableRow.about_to_change`.
+- `MainWindow._editor_mode`: senza voce salvata il predefinito è
+  «visuale» se Qt WebEngine c'è; «Testo» scelto resta.
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13b.
-- (13b) Il controller non vede mai i widget del pannello: contratto
-  `PanelApi` in `ui/panel_api.py`; i widget restano dentro i pannelli.
-- (13b) Le formule incomplete vivono in `ExpressionItem.latex` (salvata
-  e annullata con il documento). Il pannello web emette
-  `latex_invalid` **dopo 1 secondo**, così la curva precedente resta.
-- (13b) Ponte: un solo oggetto QWebChannel (`bridge`). I suoi metodi
-  devono avere `@Slot`, o la pagina non li vede. Python→JS con
-  `runJavaScript`; ciò che precede `ready()` va in coda. Una `patch`
-  tocca solo i campi che contiene.
-- (13b) `_synced[id]` = `(text, latex)` del documento che il campo già
-  mostra: Python riscrive il campo solo se il documento ne differisce.
-  Ogni riscrittura alza `rev`; JS ignora quelle non più nuove dell'ultima
-  modifica locale, Python ignora le modifiche precedenti la riscrittura.
-- (13b) MathLive: script in fondo a `<body>` (i font usano
-  `document.body`); `menuItems` e `inlineShortcuts` solo **dopo** aver
-  inserito il campo nella pagina; l'evento delle modifiche è `input`
-  (`change` scatta solo con Invio o perdendo il fuoco).
-- (13b) Incollato: se `parse` lo legge, il suo LaTeX entra al cursore;
-  altrimenti lo inserisce MathLive. Testo non valido: riga `<input>`, che
-  torna MathLive se è valida quando perde il fuoco (`blur_text`).
-- (13b) `int`, `sum`, `prod` inseriscono un modello completo di caselle:
-  estremi, corpo e, per l'integrale, `\mathrm{d}x`.
-- (9, corretto in 13b) Integrali: intervalli in lista piatta con colonna;
-  dopo 24 dimezzamenti il resto passa a tanh-sinh, altrimenti `NaN`.
-- (13b) Undo/redo dei campi: intercettati in JS in fase di cattura e
-  inviati come `command`, mai la cronologia interna di MathLive.
-- (13b) Schema `pythagraph://` registrato prima della QApplication;
-  percorso normalizzato senza `..`, MIME espliciti; profilo off-the-
-  record (niente disco), download ignorati, menu contestuale disattivato.
-- (13a) e precedenti: vedi commit; regola di fedeltà
-  `parse_latex(to_latex(n)) == n` ed errori `MathError` in italiano.
+- `main` contiene le fasi 1-13b; il branch `fase-13c` completa il 13c.
+- (13c) **Aggiungere un tipo di riga ai due pannelli**: 1) nuova classe
+  in `core/document.py` + chiavi in `core/serialize.py`; 2) il
+  controller sposta lo stato della riga nei metodi già del contratto
+  (`set_slider`, `set_options`, `set_regression`, …) o aggiunge un metodo
+  a `PanelApi` e lo implementa in entrambi i pannelli; 3) nel pannello
+  testuale: widget in `ExpressionRow`/`ExpressionPanel`; nel visuale:
+  campo nel payload di `_item_payload` + un applier in `panel.js`
+  (campo → funzione in `appliers`) + slot sul `_Bridge` se serve un
+  messaggio nuovo.
+- (13c) Slider: i calcoli puri stanno in `core/slider_math.py`;
+  l'arrotondamento al passo vive nella pista a `divisions` gradini,
+  come nel `QSlider` testuale. Durante il trascinamento la pagina
+  ignora il `value` dei patch; Python non rimanda la maniglia.
+- (13c) Tabella: Python è l'unica fonte; ogni modifica passa da
+  `table_ops` e annuncia `table_will_change` prima, `table_changed`
+  dopo. La pagina renderizza solo le righe visibili (finestra around
+  scroll) e sostituisce la sua copia a ogni payload `table`.
+- (13c) Stile: clic destro/pressione lunga → `style_menu` con le
+  coordinate della pagina; lo `StylePopup` Qt esiste già e non è
+  riscritto in HTML.
+- (13b, invariate) Controller senza widget (`PanelApi`); `_synced`/`rev`
+  contro le riscritture; `latex_invalid` dopo 1 s; ponte a un solo
+  oggetto; MathLive montato prima di `menuItems`/`inlineShortcuts`;
+  schema registrato prima della QApplication.
 
 ## Problemi noti
 
-- La 13b è «in prova»: nel pannello visuale mancano slider, tabelle
-  (riga bloccata «Tabella: usa l'editor di testo»), intervalli,
-  etichette, opzioni, regressioni, pulsanti «crea slider», stile,
-  trascinamento — arrivano con la 13c. `latex_in.py` (~970 righe)
-  ripete la grammatica di `parser.py`.
+- La maniglia dello slider non si muove durante l'animazione (come nel
+  pannello testuale: il controller aggiorna il testo, non la maniglia).
+- `web_panel.py` (~1040 righe) e `controller.py` (~2590): da dividere.
+- `latex_in.py` (~970 righe) ripete la grammatica di `parser.py`.
 - Se la pagina non arriva a `ready()` in 10 s o il processo web muore,
   si torna al testo con un avviso (l'impostazione resta «visuale»).
-- Le curve 2D/3D restano su CPU: solo griglie e riempimenti passano da GPU.
-- Parametriche e coordinate cilindriche/sferiche non si traducono in WGSL;
-  `compile_expr` gira al thread dell'interfaccia a ogni ricampionamento.
-- Lo scarto GPU/CPU del menu Aiuto usa una griglia di confronto 100×100;
-  con «Automatica», uno zoom sotto la soglia fa sparire il riempimento
-  per i ~60 ms del debounce.
-- «sempre vera» vale per la sola vista corrente; i risultati oltre 1e30
-  sono non validi su GPU ma definiti su CPU.
-- `f'(x)` con `f` definita dall'utente: nel traduttore è `Unsupported`.
-  `check_shader` usa il formato `bgra8unorm`. Nessun test automatico
-  (regola del progetto): tutto da provare a mano.
-- WBOIT non ha sorting esatto; `compose` somma `accum` senza dividerlo.
-  Le equazioni implicite usano sempre opacità 0,55. Coperchi delle
-  disequazioni 3D a griglia fissa: bordi un po' rugosi. STL senza verifica
-  di manifold; funzioni con `z` in liste restano `IMPLICIT_3D`.
-  `controller.py` ~2560 righe e `compute.py` ~1110: da dividere.
+- Le curve 2D/3D restano su CPU: solo griglie e riempimenti passano da
+  GPU. Parametriche e coordinate cilindriche/sferiche non si traducono
+  in WGSL; `compile_expr` gira al thread dell'interfaccia.
+- Lo scarto GPU/CPU del menu Aiuto usa una griglia 100×100; con
+  «Automatica», uno zoom sotto la soglia fa sparire il riempimento per
+  i ~60 ms del debounce.
+- «sempre vera» vale per la sola vista corrente; risultati oltre 1e30
+  non validi su GPU ma definiti su CPU. `f'(x)` con `f` definita
+  dall'utente: nel traduttore è `Unsupported`. `check_shader` usa
+  `bgra8unorm`.
+- WBOIT senza sorting esatto; implicite sempre opacità 0,55; coperchi
+  3D a griglia fissa; STL senza verifica di manifold; `z` in liste resta
+  `IMPLICIT_3D`.
+- Nessun test automatico (regola del progetto): tutto da provare a mano.
