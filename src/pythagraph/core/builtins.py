@@ -475,11 +475,13 @@ BUILTINS["boxplot"] = _stat_plot("boxplot", False)
 
 def _distance(args: list[Value], ctx: BuiltinCtx) -> Value:
     _arity(args, 2)
+    # expect_point returns the coordinate tuple itself: no ``.data`` here
+    # (phase 14a fix: the old ``pa.data`` raised AttributeError).
     pa, pb = expect_point(args[0], "distance"), expect_point(args[1], "distance")
-    if len(pa.data) != len(pb.data):
+    if len(pa) != len(pb):
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    total = np.zeros(np.broadcast(*[c for c in pa.data + pb.data]).shape)
-    for ca, cb in zip(pa.data, pb.data):
+    total = np.zeros(np.broadcast(*[c for c in pa + pb]).shape)
+    for ca, cb in zip(pa, pb):
         with np.errstate(all="ignore"):
             total = total + (ca - cb) ** 2
     with np.errstate(all="ignore"):
@@ -490,10 +492,10 @@ def _distance(args: list[Value], ctx: BuiltinCtx) -> Value:
 def _midpoint(args: list[Value], ctx: BuiltinCtx) -> Value:
     _arity(args, 2)
     pa, pb = expect_point(args[0], "midpoint"), expect_point(args[1], "midpoint")
-    if len(pa.data) != len(pb.data):
+    if len(pa) != len(pb):
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple((ca + cb) / 2.0 for ca, cb in zip(pa.data, pb.data))
-    return point(coords, pa.is_list or pb.is_list)
+    coords = tuple((ca + cb) / 2.0 for ca, cb in zip(pa, pb))
+    return point(coords, args[0].is_list or args[1].is_list)
 
 
 def _segment(args: list[Value], ctx: BuiltinCtx) -> Value:
@@ -503,9 +505,9 @@ def _segment(args: list[Value], ctx: BuiltinCtx) -> Value:
     same way; the difference is only how the UI draws them (phase 10)."""
     _arity(args, 2)
     pa, pb = expect_point(args[0], "segment"), expect_point(args[1], "segment")
-    if len(pa.data) != len(pb.data):
+    if len(pa) != len(pb):
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple(np.stack([ca, cb], axis=0) for ca, cb in zip(pa.data, pb.data))
+    coords = tuple(np.stack([ca, cb], axis=0) for ca, cb in zip(pa, pb))
     return point(tuple(np.atleast_2d(c) for c in coords), True)
 
 
@@ -524,13 +526,13 @@ def _triangle(args: list[Value], ctx: BuiltinCtx) -> Value:
     sampler draws the single triangle between them (phase 11)."""
     _arity(args, 3)
     pts = [expect_point(a, "triangle") for a in args]
-    if len({len(p.data) for p in pts}) != 1:
+    if len({len(p) for p in pts}) != 1:
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple(
-        np.stack([p.data[k] for p in pts], axis=0)
-        for k in range(len(pts[0].data))
+    coords = tuple(np.stack([p[k] for p in pts], axis=0) for k in range(len(pts[0])))
+    return point(
+        tuple(np.atleast_2d(c) for c in coords), args[0].is_list or args[1].is_list
+        or args[2].is_list
     )
-    return point(tuple(np.atleast_2d(c) for c in coords), True)
 
 
 def _channel(x: np.ndarray, name: str) -> float:
