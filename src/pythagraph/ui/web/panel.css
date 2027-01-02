@@ -270,3 +270,86 @@ math-field::part(virtual-keyboard-toggle) {
   margin: 2px 0;
   accent-color: var(--pg-accent);
 }
+
+/* -- phase 13c: row options and regression ----------------------------------- */
+
+.optionsbox {
+  flex: 1 1 100%;
+  margin-left: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--pg-muted);
+}
+
+.optgroup {
+  display: inline-flex;
+  gap: 4px;
+  align-items: center;
+}
+
+.optcap {
+  white-space: nowrap;
+}
+
+.optinput {
+  width: 64px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.optcheck {
+  display: inline-flex;
+  gap: 3px;
+  align-items: center;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pshape {
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.regbox {
+  flex: 1 1 100%;
+  margin-left: 20px;
+  display: flex;
+  gap: 6px;
+  align-items: baseline;
+  font-size: 12px;
+  color: var(--pg-muted);
+}
+
+.regtxt {
+  overflow-wrap: anywhere;
+}
+
+.regtxt.error {
+  color: var(--pg-error);
+}
+
+.regbtn {
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  font-size: 12px;
+  padding: 1px 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.regbtn:hover {
+  background: var(--pg-hover);
+}

@@ -128,6 +128,17 @@ def _config_labels() -> dict[str, object]:
             "loop": strings.MODE_LOOP,
             "once": strings.MODE_ONCE,
         },
+        # row options and regression
+        "t_range": strings.ROW_T_RANGE,
+        "u_range": strings.ROW_U_RANGE,
+        "v_range": strings.ROW_V_RANGE,
+        "mesh": strings.SURFACE_MESH,
+        "colormap": strings.SURFACE_COLORMAP,
+        "label": strings.ROW_LABEL,
+        "point_join": strings.POINT_JOIN,
+        "point_fill": strings.POINT_FILL,
+        "shapes": [list(pair) for pair in strings.POINT_SHAPES],
+        "residuals": strings.REG_RESIDUALS_BUTTON,
     }
 
 
@@ -223,6 +234,42 @@ class _Bridge(QtCore.QObject):
     @QtCore.Slot(str)
     def reorder(self, ids: str) -> None:
         self._panel._on_reorder(str(ids))
+
+    # -- phase 13c: row options, residuals, create-slider ---------------------
+
+    @QtCore.Slot(int, str, str)
+    def t_range(self, id: int, lo: str, hi: str) -> None:
+        self._panel._on_t_range(int(id), str(lo), str(hi))
+
+    @QtCore.Slot(int, str, str, str, str)
+    def uv_range(self, id: int, u_min: str, u_max: str,
+                 v_min: str, v_max: str) -> None:
+        self._panel._on_uv_range(int(id), str(u_min), str(u_max),
+                                 str(v_min), str(v_max))
+
+    @QtCore.Slot(int, bool, bool)
+    def surface_options(self, id: int, mesh: bool, colormap: bool) -> None:
+        self._panel._on_surface_options(int(id), bool(mesh), bool(colormap))
+
+    @QtCore.Slot(int, str)
+    def label(self, id: int, text: str) -> None:
+        self._panel._on_label(int(id), str(text))
+
+    @QtCore.Slot(int, str, bool, bool)
+    def point_options(self, id: int, shape: str, join: bool, fill: bool) -> None:
+        self._panel._on_point_options(int(id), str(shape), bool(join), bool(fill))
+
+    @QtCore.Slot(int)
+    def residuals(self, id: int) -> None:
+        self._panel._on_residuals(int(id))
+
+    @QtCore.Slot(int, str)
+    def create_slider(self, id: int, name: str) -> None:
+        self._panel.create_slider.emit(int(id), str(name))
+
+    @QtCore.Slot(int)
+    def create_slider_all(self, id: int) -> None:
+        self._panel.create_slider.emit(int(id), None)
 
 
 class WebPanel(QtWidgets.QWidget):
@@ -490,10 +537,16 @@ class WebPanel(QtWidgets.QWidget):
 
     def set_info(self, id: int, text: str, is_error: bool,
                  missing: tuple[str, ...]) -> None:
-        # The "create slider" buttons of ``missing`` come with 13c.
-        del missing
         self._info[id] = (text, is_error)
-        self._send("patch", id, {"info": text, "error": is_error})
+        if missing:
+            self._missing[id] = missing
+        else:
+            self._missing.pop(id, None)
+        self._send("patch", id, {
+            "info": text,
+            "error": is_error,
+            "missing": list(missing),
+        })
 
     def set_style(self, id: int, style: LineStyle) -> None:
         # Only what the phase shows: the show/hide dot and its color.
@@ -542,16 +595,40 @@ class WebPanel(QtWidgets.QWidget):
                     point: tuple[str, bool, bool] | None = None,
                     t_hint: tuple[str, str] = ("0", "1"),
                     surface: tuple[str, str, str, str, bool, bool] | None = None) -> None:
-        pass  # intervals, labels, point options: phase 13c
+        """Same groups and conditions as ``ExpressionRow.set_options``: a
+        group arrives as ``None`` when it must hide (phase 13c)."""
+        state: dict[str, object] = {
+            "t": list(t_range) if t_range is not None else None,
+            "t_hint": list(t_hint),
+            "label": label,
+            "point": (
+                {"shape": point[0], "join": point[1], "fill": point[2]}
+                if point is not None else None
+            ),
+            "surface": None,
+        }
+        self._options_state[id] = state
+        self._send("patch", id, {"options": state})
 
     def set_surface_options(self, id: int, u_min: str, u_max: str,
                             v_min: str, v_max: str,
                             mesh: bool, colormap: bool) -> None:
-        pass  # phase 13c
+        state = self._options_state.setdefault(id, {})
+        surface = {
+            "umin": u_min, "umax": u_max, "vmin": v_min, "vmax": v_max,
+            "mesh": mesh, "colormap": colormap,
+        }
+        state["surface"] = surface
+        self._send("patch", id, {"options": {"surface": surface}})
 
     def set_regression(self, id: int, text: str, is_error: bool,
                        show_button: bool) -> None:
-        pass  # phase 13c
+        state = (
+            None if not text else
+            {"text": text, "error": is_error, "button": show_button}
+        )
+        self._reg_state[id] = state
+        self._send("patch", id, {"regression": state})
 
     def set_table_errors(self, id: int, header_errors: dict[int, str],
                          cell_errors: dict[tuple[int, int], str]) -> None:
@@ -724,6 +801,26 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_slider_speed(self, id: int, speed: float) -> None:
         self.slider_speed.emit(id, min(max(speed, 0.1), 20.0))
+
+    def _on_t_range(self, id: int, lo: str, hi: str) -> None:
+        self.t_range_changed.emit(id, lo, hi)
+
+    def _on_uv_range(self, id: int, u_min: str, u_max: str,
+                     v_min: str, v_max: str) -> None:
+        self.uv_range_changed.emit(id, u_min, u_max, v_min, v_max)
+
+    def _on_surface_options(self, id: int, mesh: bool, colormap: bool) -> None:
+        self.surface_options_changed.emit(id, mesh, colormap)
+
+    def _on_label(self, id: int, text: str) -> None:
+        self.label_changed.emit(id, text)
+
+    def _on_point_options(self, id: int, shape: str,
+                          join: bool, fill: bool) -> None:
+        self.point_options_changed.emit(id, shape, join, fill)
+
+    def _on_residuals(self, id: int) -> None:
+        self.regression_residuals.emit(id)
 
     def _on_reorder(self, ids_json: str) -> None:
         """The page finished a drag: one message with the whole new order."""
