@@ -26,7 +26,7 @@
   «Calcolo della riga…» con scarto GPU/CPU.
 - Fase 13a: `core/latex_out.py`, `core/latex_lexer.py`+`latex_in.py`,
   finestra «Formula in LaTeX…» (solo verifica).
-- Fase 13b: pannello visuale (in prova): `QWebEngineView` + MathLive
+- Fase 13b: pannello visuale: `QWebEngineView` + MathLive
   0.111.4 vendored, schema `pythagraph://`, ponte QWebChannel con
   revisioni, formule incomplete (`ExpressionItem.latex`), `--present
   bitmap`.
@@ -96,7 +96,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13b; il branch `fase-13c` completa il 13c.
+- `main` contiene le fasi 1-13c; la prossima è la 14.
 - (13c) **Aggiungere un tipo di riga ai due pannelli**: 1) nuova classe
   in `core/document.py` + chiavi in `core/serialize.py`; 2) il
   controller sposta lo stato della riga nei metodi già del contratto
