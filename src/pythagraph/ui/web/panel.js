@@ -176,6 +176,7 @@ function wireStyleMenu(state, button) {
 
 function buildTableRow(state) {
   state.kind = "table";
+  removeEditor(state);
   state.el.replaceChildren();
   appliers.tableBuild(state);
 }

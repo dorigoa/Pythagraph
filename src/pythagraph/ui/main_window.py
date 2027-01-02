@@ -61,8 +61,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.document = Document()
 
-        # Phase 13b: Impostazioni → «Editor»: the text panel is the
-        # default; the visual one needs Qt WebEngine.
+        # Phase 13b: Impostazioni → «Editor»; phase 13c: the visual panel
+        # is the default when Qt WebEngine is available.
         self._editor = self._editor_mode()
         panel = self._make_panel(self._editor)
         if panel is None:  # the saved choice must never stop the start
@@ -280,7 +280,8 @@ class MainWindow(QtWidgets.QMainWindow):
         clipboard_action.triggered.connect(self._copy_image)
 
         settings_menu = menu_bar.addMenu(strings.MENU_SETTINGS)
-        # Phase 13b: «Editor»: testo (predefinito) o visuale (in prova).
+        # Phase 13b: «Editor»: testo o visuale; dalla 13c il visuale è
+        # il predefinito quando Qt WebEngine è disponibile.
         editor_menu = settings_menu.addMenu(strings.MENU_EDITOR)
         editor_group = QtGui.QActionGroup(self)
         self._editor_actions: dict[str, QtGui.QAction] = {}
@@ -339,9 +340,15 @@ class MainWindow(QtWidgets.QMainWindow):
     # -- expression panel: text / visual (phase 13b) -----------------------------
 
     def _editor_mode(self) -> str:
-        """«Editor» salvata in QSettings; «visuale» senza Qt WebEngine
-        diventa «testo»."""
-        mode = str(self._settings.value("ui/editor", "text"))
+        """«Editor» salvata in QSettings.  Dalla 13c il predefinito è
+        «visuale» quando Qt WebEngine c'è; chi aveva scelto «Testo» lo
+        conserva.  Senza Qt WebEngine (o con un valore sconosciuto) vale
+        «testo»."""
+        stored = self._settings.value("ui/editor")
+        if stored is None:
+            mode = "visual" if web_scheme.webengine_available() else "text"
+        else:
+            mode = str(stored)
         if mode == "visual" and not web_scheme.webengine_available():
             return "text"
         return mode if mode in ("text", "visual") else "text"

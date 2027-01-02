@@ -31,15 +31,30 @@ Rules (phase 13b):
   ``changed_text``; when the text parses again and the field loses focus,
   it turns back into a MathLive field.
 
-Tables, sliders, intervals, labels, options, regressions, the style
-popup and dragging come with phase 13c.
+Phase 13c completed the panel: sliders, the row options, the style
+popup, the drag reorder and the tables.  JS → Python adds:
 
-Phase 13c messages (JS → Python, more on the bridge below):
-``slider(id, value, phase)`` with phase ``"inizio"|"mossa"|"fine"``,
-``slider_limits(id, field, text)``, ``slider_play(id, playing)``,
-``slider_mode(id, mode)``, ``slider_speed(id, speed)``; one drag is a
-single undo step (``slider_drag``), and the page sends at most one
-message per animation frame.
+- sliders: ``slider(id, value, phase)`` (phase ``"inizio"|"mossa"|"fine"``,
+  one drag is one undo step through ``slider_drag``, at most one message
+  per animation frame), ``slider_limits(id, field, text)``,
+  ``slider_play(id, playing)``, ``slider_mode(id, mode)``,
+  ``slider_speed(id, speed)``;
+- options: ``t_range(id, lo, hi)``, ``uv_range(id, ...)`` ,
+  ``surface_options(id, mesh, colormap)``, ``label(id, text)``,
+  ``point_options(id, shape, join, fill)``, ``residuals(id)``,
+  ``create_slider(id, name)``, ``create_slider_all(id)``;
+- style and order: ``style_menu(id, x, y)`` (the Qt ``StylePopup`` opens
+  at that position), ``reorder(ids_json)`` (one message per drag);
+- tables: ``table_cell(id, row, col, text)``, ``table_paste(id, row, col,
+  text)`` (the raw spreadsheet text; ``core.table_ops`` parses it),
+  ``table_add_row(id)``, ``table_add_column(id)``,
+  ``table_column_options(id, column_id, plot, lock)``.  Every edit goes
+  through ``core.table_ops`` and announces ``table_will_change`` before
+  the document changes, so the first edit can be undone.
+
+Python → JS adds, inside a patch: ``slider`` (null hides it),
+``options``, ``regression``, ``missing`` (the "create slider" names),
+``table`` (the whole table, revision bumped) and ``tableErrors``.
 """
 
 from __future__ import annotations
@@ -345,6 +360,9 @@ class WebPanel(QtWidgets.QWidget):
     label_changed = QtCore.Signal(int, str)
     point_options_changed = QtCore.Signal(int, str, bool, bool)
     table_changed = QtCore.Signal(int)
+    #: Emitted *before* a table cell changes (phase 13c): the controller
+    #: snapshots the document here, so the first edit can be undone.
+    table_will_change = QtCore.Signal(int)
     regression_residuals = QtCore.Signal(int)
     latex_invalid = QtCore.Signal(int, str, str)  # (id, latex, message)
 
@@ -366,7 +384,6 @@ class WebPanel(QtWidgets.QWidget):
         self._ready = False
         self._pending: list[str] = []
         self._order: list[int] = []
-        self._tables: set[int] = set()
         self._rev: dict[int, int] = {}
         #: Per row, the document state ``(text, latex)`` its field shows.
         self._synced: dict[int, tuple[str, str | None]] = {}
@@ -503,9 +520,10 @@ class WebPanel(QtWidgets.QWidget):
 
     def sync_rows(self, items: list[Item]) -> None:
         self._order = [item.id for item in items]
-        self._tables = {item.id for item in items if isinstance(item, TableItem)}
         alive = set(self._order)
-        for gone in [i for i in self._rev if i not in alive]:
+        # Tables never touch ``_rev``: the cleanup walks every store.
+        known = set(self._rev) | set(self._table_items) | set(self._specs)
+        for gone in [i for i in known if i not in alive]:
             self._cancel_invalid(gone)
             for store in (self._rev, self._synced, self._content,
                           self._plain, self._info, self._specs,
@@ -856,11 +874,9 @@ class WebPanel(QtWidgets.QWidget):
             return
         delta = -1 if direction == "up" else 1
         index = self._order.index(id) + delta
-        while 0 <= index < len(self._order):
-            if self._order[index] not in self._tables:  # tables are locked
-                self.focus_row(self._order[index])
-                return
-            index += delta
+        if 0 <= index < len(self._order):
+            # A table has no editor field: the focus only scrolls to it.
+            self.focus_row(self._order[index])
 
     def _on_focused(self, id: int) -> None:
         if id >= 0:
@@ -891,7 +907,7 @@ class WebPanel(QtWidgets.QWidget):
         if spec is None:
             return
         decimals = self._decimals.get(id, 3)
-        accepted, echo = slider_math.edit_limits(spec, field, text, decimals)
+        accepted, _echo = slider_math.edit_limits(spec, field, text, decimals)
         self._decimals[id] = slider_math.suggest_decimals(
             slider_math.travel(spec), spec.step
         )
@@ -980,8 +996,8 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_table_add_row(self, id: int) -> None:
         item = self._table_items.get(id)
-        if item is None:
-            return
+        if item is None or len(item.rows) >= table_ops.MAX_TABLE_ROWS:
+            return  # the limit: no snapshot for a change that cannot happen
 
         def mutate() -> None:
             if table_ops.add_row(item):
@@ -1005,6 +1021,9 @@ class WebPanel(QtWidgets.QWidget):
         item = self._table_items.get(id)
         if item is None:
             return
+        column = next((c for c in item.columns if c.id == column_id), None)
+        if column is None or (column.plot == plot and column.lock == lock):
+            return  # nothing changes: no undo step
 
         def mutate() -> None:
             if table_ops.set_column_options(item, column_id, plot, lock):

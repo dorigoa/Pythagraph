@@ -91,7 +91,7 @@ WEB_FAILED_TEXT = (
 WEB_CANNOT_START = "L’editor visuale non si avvia: resta l’editor di testo."
 MENU_EDITOR = "&Editor"
 EDITOR_TEXT = "&Testo"
-EDITOR_VISUAL = "&Visuale (in prova)"
+EDITOR_VISUAL = "&Visuale"
 ROW_T_RANGE = "intervallo di t"
 ROW_LABEL = "etichetta"
 # -- on-screen keyboard (phase 13c) --------------------------------------------

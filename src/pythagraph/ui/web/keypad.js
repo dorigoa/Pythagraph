@@ -4,10 +4,12 @@
  * Page 1: digits, operators, x y z t θ π e, fraction, power, root,
  * absolute value, parentheses, comparisons.  Page 2: functions, sum,
  * product, integral, derivative, piecewise ("a tratti").  The keys go
- * into the field that had the focus last, with MathLive's insert() and
- * without ever taking the focus away (the buttons swallow mousedown);
- * into a plain <input> they insert text at the caret.  The layout is
- * original: no product's keyboard is copied (see «Originalità»).
+ * into the field that had the focus last, through MathLive's insert()
+ * (templates with #? placeholders, the same mechanism as the inline
+ * shortcuts) and without ever taking the focus away — the buttons
+ * swallow mousedown.  Into a plain <input> they insert text at the
+ * caret.  The layout is original: no product's keyboard is copied
+ * (see «Originalità» in CLAUDE.md).
  */
 
 /* Built when the startup config arrives: the Italian texts of the keys
@@ -40,8 +42,7 @@ function buildKeypad() {
   });
   swap.textContent = labels.keypad_page2;
 
-  // One button at the bottom of the panel: it opens the keyboard and
-  // closes it again.
+  // One button at the bottom of the panel: it opens and closes it.
   const close = makeButton("kbclose", () => {
     panel.hidden = !panel.hidden;
     close.title = panel.hidden ? labels.keypad : labels.keypad_close;
