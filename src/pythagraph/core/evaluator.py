@@ -180,7 +180,13 @@ class Env:
 
 
 def _size(v: Value) -> int:
-    """Number of scalar entries in a value (point data is a tuple)."""
+    """Number of scalar entries in a value (point data is a tuple).
+
+    A geometry object counts as one entry: it is built by a builtin and
+    ``env.spend(_size(out))`` runs right after, so raising here would
+    break every geometry call (phase 14a)."""
+    if v.kind == "geometry":
+        return 1
     if isinstance(v.data, tuple):
         return sum(int(np.size(c)) for c in v.data)
     return int(np.size(v.data))

@@ -27,6 +27,7 @@ KIND_COLOR = "color"
 KIND_FUNCTION = "function"
 KIND_DIST = "dist"  # probability distribution (phase 7)
 KIND_STATPLOT = "statplot"  # histogram / dotplot / boxplot geometry
+KIND_GEOMETRY = "geometry"  # a single 2D geometric object (phase 14a)
 
 POINT_ERROR = "con i punti puoi solo sommare, sottrarre o moltiplicare per un numero"
 
@@ -69,6 +70,52 @@ class StatPlotSpec:
     segs: np.ndarray  # (n, 2, 2) float64
     groups: np.ndarray  # (n,) int32
     kind: str  # "histogram" | "dotplot" | "boxplot"
+
+
+@dataclass(frozen=True, slots=True)
+class GeometrySpec:
+    """A single 2D geometric object (phase 14a).
+
+    ``shape`` is one of ``segment line ray vector circle arc polygon``.
+    ``coords`` holds the float64 coordinate arrays of the defining points,
+    one entry per coordinate; ``extra`` holds the other numbers the shape
+    needs (the circle radius).  Layouts:
+
+    - ``segment``/``line``/``ray``/``vector``: ``(x1, y1, x2, y2)``;
+    - ``circle``: ``(cx, cy)`` plus ``extra = (r,)``;
+    - ``arc`` (from P to R through Q): ``(px, py, qx, qy, rx, ry, cx, cy)``
+      plus ``extra = (r,)``;
+    - ``polygon``: ``(xs, ys)``, one array of the vertices (the only
+      list-shaped geometry).
+
+    An object is never a list and its coordinates are always scalars:
+    the constructors raise ``MathError`` otherwise.  ``NaN`` in any
+    coordinate makes the whole object undefined (the figure vanishes).
+    """
+
+    shape: str
+    coords: tuple[np.ndarray, ...]
+    extra: tuple[np.ndarray, ...] = ()
+
+
+def geometry(
+    shape: str, coords: tuple[np.ndarray, ...], extra: tuple[np.ndarray, ...] = ()
+) -> Value:
+    return Value(
+        KIND_GEOMETRY,
+        GeometrySpec(
+            shape,
+            tuple(np.asarray(c, dtype=np.float64) for c in coords),
+            tuple(np.asarray(e, dtype=np.float64) for e in extra),
+        ),
+        False,
+    )
+
+
+def expect_geometry(v: Value, what: str = "il valore") -> GeometrySpec:
+    if v.kind != KIND_GEOMETRY:
+        raise MathError(f"{what} non è un oggetto geometrico")
+    return v.data
 
 
 def distribution(name: str, params: dict[str, np.ndarray]) -> Value:
@@ -156,6 +203,8 @@ def truth(v: Value) -> np.ndarray:
 
 def sample_count(v: Value) -> int:
     """Length ``S`` of the sample axis."""
+    if v.kind == KIND_GEOMETRY:
+        raise MathError("gli oggetti geometrici non hanno un asse di campioni")
     if v.kind == KIND_POINT:
         return int(v.data[0].shape[-1])
     return int(np.asarray(v.data).shape[-1])
@@ -179,6 +228,10 @@ def combine(
     a: Value, b: Value, op: str, func: Callable[[np.ndarray, np.ndarray], np.ndarray]
 ) -> Value:
     """Elementwise binary operation with broadcasting and truncation."""
+    if KIND_GEOMETRY in (a.kind, b.kind):
+        raise MathError(
+            "gli oggetti geometrici non partecipano alle operazioni aritmetiche"
+        )
     if KIND_POINT in (a.kind, b.kind):
         return _combine_points(a, b, op, func)
     if KIND_COLOR in (a.kind, b.kind):
@@ -190,6 +243,10 @@ def combine(
 
 
 def divide(a: Value, b: Value) -> Value:
+    if KIND_GEOMETRY in (a.kind, b.kind):
+        raise MathError(
+            "gli oggetti geometrici non partecipano alle operazioni aritmetiche"
+        )
     if KIND_COLOR in (a.kind, b.kind):
         raise MathError("i colori non partecipano alle operazioni aritmetiche")
     A, B = align(expect_number(a), expect_number(b))
@@ -203,6 +260,10 @@ def power(a: Value, b: Value, fraction: tuple[int, int] | None) -> Value:
     """``a^b``: a negative base is defined when the exponent is an integer
     or ``fraction`` is a constant odd-denominator fraction ``(p, q)``.
     ``0^0`` is 1; everything else undefined stays ``NaN``."""
+    if KIND_GEOMETRY in (a.kind, b.kind):
+        raise MathError(
+            "gli oggetti geometrici non partecipano alle operazioni aritmetiche"
+        )
     if KIND_COLOR in (a.kind, b.kind):
         raise MathError("i colori non partecipano alle operazioni aritmetiche")
     A, B = align(expect_number(a), expect_number(b))
