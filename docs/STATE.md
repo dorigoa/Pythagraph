@@ -96,7 +96,8 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13c; la prossima è la 14.
+- `main` contiene le fasi 1-13c; la prossima è la 14a (fase 14 divisa
+  in 14a, 14b, 14c).
 - (13c) **Aggiungere un tipo di riga ai due pannelli**: 1) nuova classe
   in `core/document.py` + chiavi in `core/serialize.py`; 2) il
   controller sposta lo stato della riga nei metodi già del contratto
@@ -126,6 +127,8 @@
 
 - `web_panel.py` (~1060 righe), `controller.py` (~2620) e `panel.js`
   (~600): da dividere.
+- `distance`, `midpoint`, `segment`, `vector`, `triangle` sollevano
+  `AttributeError` (`core/builtins.py`): da correggere nella 14a.
 - I limiti degli slider non hanno un passo di annullamento proprio.
 - Incolla: una sola colonna con la virgola decimale ("1,5" per riga)
   viene letta come due colonne separate da virgola.
