@@ -525,10 +525,10 @@ def _intersection(args: list[Value], ctx: BuiltinCtx) -> Value:
     """``intersection(a, b)`` and ``intersection(a, b, n)``: the nth point
     where the two supports meet, if it lies inside both objects."""
     _arity_in(args, 2, 3)
-    for a in args[:2]:
-        if a.kind != KIND_GEOMETRY or a.data.shape not in INTERSECTABLE:
+    for arg in args[:2]:
+        if arg.kind != KIND_GEOMETRY or arg.data.shape not in INTERSECTABLE:
             raise MathError(f"intersection richiede {_what_list(INTERSECTABLE)}")
-    a, b = a.data, b.data
+    a, b = args[0].data, args[1].data
     n = 1
     if len(args) == 3:
         nv = _scalar(args[2], "n dell'intersezione")
