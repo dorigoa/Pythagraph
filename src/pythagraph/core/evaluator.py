@@ -240,8 +240,8 @@ def evaluate(node: Node, env: Env) -> Value:
     if isinstance(node, Reduce):
         return _reduce(node, env)
     if isinstance(node, Integral):
-        low = evaluate(node.low, env)
-        high = evaluate(node.high, env)
+        low = _limit(node.low, env)
+        high = _limit(node.high, env)
         return kronrod_integral(evaluate, node.body, node.variable.name, env, low, high)
     if isinstance(node, Derivative):
         return _derive(node.variable.name, node.expr, 1, env)
@@ -258,6 +258,19 @@ def evaluate(node: Node, env: Env) -> Value:
     if isinstance(node, (Equation, Regression, Action, ActionList)):
         raise MathError("questa riga non è un valore da calcolare")
     raise MathError("espressione non supportata")
+
+
+def _limit(node: Node, env: Env) -> Value:
+    """A limit of integration: here "-infinity" is a value, while in any
+    other expression an infinite result means undefined."""
+    if (
+        isinstance(node, Unary)
+        and node.op == "-"
+        and isinstance(node.operand, Name)
+        and node.operand.name == "infinity"
+    ):
+        return number(np.full(env.size, -np.inf))
+    return evaluate(node, env)
 
 
 def _derive(var: str, expr: Node, order: int, env: Env) -> Value:

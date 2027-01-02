@@ -114,6 +114,8 @@
   torna MathLive se è valida quando perde il fuoco (`blur_text`).
 - (13b) `int`, `sum`, `prod` inseriscono un modello completo di caselle:
   estremi, corpo e, per l'integrale, `\mathrm{d}x`.
+- (9, corretto in 13b) Integrali: intervalli in lista piatta con colonna;
+  dopo 24 dimezzamenti il resto passa a tanh-sinh, altrimenti `NaN`.
 - (13b) Undo/redo dei campi: intercettati in JS in fase di cattura e
   inviati come `command`, mai la cronologia interna di MathLive.
 - (13b) Schema `pythagraph://` registrato prima della QApplication;

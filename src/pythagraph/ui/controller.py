@@ -19,6 +19,7 @@ import math
 import re
 import sys
 import time
+import traceback
 from collections.abc import Callable
 
 import numpy as np
@@ -1215,6 +1216,9 @@ class Controller(QtCore.QObject):
             value = self.ws.value(id)
         except MathError as error:
             return error.message, True
+        except Exception:  # a bug of ours: never leave the old message
+            traceback.print_exc()
+            return strings.ROW_CALC_FAILED, True
         return self._format_value(value), False
 
     def _format_value(self, value: Value) -> str:
