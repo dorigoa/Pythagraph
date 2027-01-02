@@ -32,8 +32,14 @@ Rules (phase 13b):
   it turns back into a MathLive field.
 
 Tables, sliders, intervals, labels, options, regressions, the style
-popup and dragging come with phase 13c: the methods below exist (the
-contract requires them) but do nothing for now.
+popup and dragging come with phase 13c.
+
+Phase 13c messages (JS → Python, more on the bridge below):
+``slider(id, value, phase)`` with phase ``"inizio"|"mossa"|"fine"``,
+``slider_limits(id, field, text)``, ``slider_play(id, playing)``,
+``slider_mode(id, mode)``, ``slider_speed(id, speed)``; one drag is a
+single undo step (``slider_drag``), and the page sends at most one
+message per animation frame.
 """
 
 from __future__ import annotations
@@ -42,7 +48,7 @@ import json
 
 from PySide6 import QtCore, QtWebChannel, QtWebEngineCore, QtWebEngineWidgets, QtWidgets
 
-from ..core import names
+from ..core import names, slider_math
 from ..core.document import (
     ExpressionItem,
     Item,
@@ -97,6 +103,32 @@ def inline_shortcuts() -> dict[str, str]:
     out["*"] = "\\cdot"
     out["~"] = "\\sim"
     return out
+
+
+def _config_labels() -> dict[str, object]:
+    """Every Italian text of the page, sent once at startup (phase 13c):
+    the JavaScript never holds a user-visible string of its own."""
+    return {
+        "show": strings.ROW_PILL_SHOW,
+        "hide": strings.ROW_PILL_HIDE,
+        "remove": strings.ROW_DELETE,
+        "handle": strings.ROW_HANDLE,
+        "style": strings.ROW_PILL_STYLE,
+        "create_slider": strings.ROW_CREATE_SLIDER,
+        "create_slider_all": strings.ROW_CREATE_SLIDER_ALL,
+        # sliders
+        "slider_min": strings.SLIDER_MIN,
+        "slider_max": strings.SLIDER_MAX,
+        "slider_step": strings.SLIDER_STEP,
+        "slider_play": strings.SLIDER_PLAY,
+        "slider_pause": strings.SLIDER_PAUSE,
+        "slider_speed": strings.SLIDER_SPEED,
+        "modes": {
+            "bounce": strings.MODE_BOUNCE,
+            "loop": strings.MODE_LOOP,
+            "once": strings.MODE_ONCE,
+        },
+    }
 
 
 class _Page(QtWebEngineCore.QWebEnginePage):
@@ -166,6 +198,32 @@ class _Bridge(QtCore.QObject):
     def paste(self, id: int, text: str) -> None:
         self._panel._on_paste(int(id), str(text))
 
+    # -- phase 13c: sliders -----------------------------------------------------
+
+    @QtCore.Slot(int, float, str)
+    def slider(self, id: int, value: float, phase: str) -> None:
+        self._panel._on_slider(int(id), float(value), str(phase))
+
+    @QtCore.Slot(int, str, str)
+    def slider_limits(self, id: int, field: str, text: str) -> None:
+        self._panel._on_slider_limits(int(id), str(field), str(text))
+
+    @QtCore.Slot(int, bool)
+    def slider_play(self, id: int, playing: bool) -> None:
+        self._panel._on_slider_play(int(id), bool(playing))
+
+    @QtCore.Slot(int, str)
+    def slider_mode(self, id: int, mode: str) -> None:
+        self._panel._on_slider_mode(int(id), str(mode))
+
+    @QtCore.Slot(int, float)
+    def slider_speed(self, id: int, speed: float) -> None:
+        self._panel._on_slider_speed(int(id), float(speed))
+
+    @QtCore.Slot(str)
+    def reorder(self, ids: str) -> None:
+        self._panel._on_reorder(str(ids))
+
 
 class WebPanel(QtWidgets.QWidget):
     """The visual panel: signals and methods of :class:`PanelApi`."""
@@ -223,6 +281,16 @@ class WebPanel(QtWidgets.QWidget):
         self._last_focus: int | None = None
         self._focused_id: int | None = None
         self._theme = "light"
+        # -- phase 13c ---------------------------------------------------------
+        #: Per row, the document ``SliderSpec`` (the object itself: the
+        #: limits edited on the page are written into it, like the text panel).
+        self._specs: dict[int, SliderSpec] = {}
+        self._decimals: dict[int, int] = {}
+        self._slider_values: dict[int, float | None] = {}
+        #: Cached row state, so ``sync_rows`` can push everything back.
+        self._options_state: dict[int, dict[str, object]] = {}
+        self._reg_state: dict[int, dict[str, object] | None] = {}
+        self._missing: dict[int, tuple[str, ...]] = {}
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -300,11 +368,7 @@ class WebPanel(QtWidgets.QWidget):
         self._send("config", {
             "shortcuts": inline_shortcuts(),
             "theme": self._theme,
-            "labels": {
-                "show": strings.ROW_PILL_SHOW,
-                "hide": strings.ROW_PILL_HIDE,
-                "remove": strings.ROW_DELETE,
-            },
+            "labels": _config_labels(),
         })
         for script in self._pending:
             self._page.runJavaScript(script)
@@ -334,7 +398,10 @@ class WebPanel(QtWidgets.QWidget):
         for gone in [i for i in self._rev if i not in alive]:
             self._cancel_invalid(gone)
             for store in (self._rev, self._synced, self._content,
-                          self._plain, self._info):
+                          self._plain, self._info, self._specs,
+                          self._decimals, self._slider_values,
+                          self._options_state, self._reg_state,
+                          self._missing):
                 store.pop(gone, None)
         if self._last_focus not in alive:
             self._last_focus = None
@@ -391,7 +458,7 @@ class WebPanel(QtWidgets.QWidget):
         if self._synced.get(item.id) != (item.text, item.latex):
             self._rewrite(item.id, item.text, item.latex)
         info, is_error = self._info.get(item.id, ("", False))
-        return {
+        payload: dict[str, object] = {
             "id": item.id,
             "kind": "expr",
             **self._content_fields(item.id),
@@ -400,6 +467,18 @@ class WebPanel(QtWidgets.QWidget):
             "info": info,
             "error": is_error,
         }
+        # Everything the controller pushes row by row is cached, so a
+        # full sync (undo, file, switching panels) carries it all back.
+        slider = self._slider_payload(item.id)
+        if slider is not None:
+            payload["slider"] = slider
+        if item.id in self._options_state:
+            payload["options"] = self._options_state[item.id]
+        if item.id in self._reg_state:
+            payload["regression"] = self._reg_state[item.id]
+        if item.id in self._missing:
+            payload["missing"] = list(self._missing[item.id])
+        return payload
 
     # -- PanelApi: per-row updates ---------------------------------------------------
 
@@ -422,7 +501,41 @@ class WebPanel(QtWidgets.QWidget):
 
     def set_slider(self, id: int, spec: SliderSpec | None,
                    value: float | None = None) -> None:
-        pass  # sliders: phase 13c
+        if spec is None:
+            self._specs.pop(id, None)
+            self._decimals.pop(id, None)
+            self._slider_values.pop(id, None)
+            self._send("patch", id, {"slider": None})
+            return
+        self._specs[id] = spec
+        self._decimals[id] = slider_math.suggest_decimals(
+            slider_math.travel(spec), spec.step
+        )
+        if value is not None:
+            self._slider_values[id] = value
+        self._send("patch", id, {"slider": self._slider_payload(id)})
+
+    def _slider_payload(self, id: int) -> dict[str, object] | None:
+        """The slider block of a row: the page draws the track from these
+        numbers with the same functions the text panel uses."""
+        spec = self._specs.get(id)
+        if spec is None:
+            return None
+        decimals = self._decimals.get(id, 3)
+        payload: dict[str, object] = {
+            "min": spec.min,
+            "max": spec.max,
+            "step": spec.step,
+            "mode": spec.mode,
+            "speed": spec.speed,
+            "playing": spec.playing,
+            "decimals": decimals,
+            "divisions": slider_math.divisions(spec),
+        }
+        value = self._slider_values.get(id)
+        if value is not None:
+            payload["value"] = value
+        return payload
 
     def set_options(self, id: int, t_range: tuple[str, str] | None = None,
                     label: str | None = None,
@@ -448,10 +561,13 @@ class WebPanel(QtWidgets.QWidget):
         pass  # the style popup: phase 13c
 
     def format_slider(self, id: int, value: float) -> str:
-        return f"{value:g}"
+        return slider_math.fmt(value, self._decimals.get(id, 3))
 
     def set_slider_playing(self, id: int, playing: bool) -> None:
-        pass  # phase 13c
+        spec = self._specs.get(id)
+        if spec is not None:
+            spec.playing = playing
+        self._send("patch", id, {"slider": {"playing": playing}})
 
     def refresh_table(self, id: int) -> None:
         pass  # tables: phase 13c
@@ -570,3 +686,52 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_toggle(self, id: int) -> None:
         self.visibility_toggled.emit(id)
+
+    # -- phase 13c: slider messages -------------------------------------------
+
+    def _on_slider(self, id: int, value: float, phase: str) -> None:
+        """One drag is one undo step: ``inizio`` grabs the handle (the
+        controller snapshots), ``mossa`` moves it, ``fine`` releases."""
+        if phase == "inizio":
+            self.slider_drag.emit(id, True)
+        if phase != "fine":
+            self.slider_value.emit(id, value)
+        if phase == "fine":
+            self.slider_value.emit(id, value)
+            self.slider_drag.emit(id, False)
+
+    def _on_slider_limits(self, id: int, field: str, text: str) -> None:
+        spec = self._specs.get(id)
+        if spec is None:
+            return
+        decimals = self._decimals.get(id, 3)
+        accepted, echo = slider_math.edit_limits(spec, field, text, decimals)
+        self._decimals[id] = slider_math.suggest_decimals(
+            slider_math.travel(spec), spec.step
+        )
+        # The canonical payload carries the echoed text and the new
+        # decimals back to the page.
+        self._send("patch", id, {"slider": self._slider_payload(id)})
+        if field == "step" and not accepted:
+            return
+        self.slider_limits.emit(id)
+
+    def _on_slider_play(self, id: int, playing: bool) -> None:
+        self.slider_play.emit(id, playing)
+
+    def _on_slider_mode(self, id: int, mode: str) -> None:
+        self.slider_mode.emit(id, mode)
+
+    def _on_slider_speed(self, id: int, speed: float) -> None:
+        self.slider_speed.emit(id, min(max(speed, 0.1), 20.0))
+
+    def _on_reorder(self, ids_json: str) -> None:
+        """The page finished a drag: one message with the whole new order."""
+        try:
+            ids = [int(one) for one in json.loads(ids_json)]
+        except (ValueError, TypeError):
+            return
+        if not ids or sorted(ids) != sorted(self._order):
+            return  # not the rows of this document: ignore
+        self._order = ids
+        self.order_changed.emit(ids)

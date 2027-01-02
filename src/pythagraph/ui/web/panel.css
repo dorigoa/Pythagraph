@@ -147,3 +147,126 @@ math-field::part(virtual-keyboard-toggle) {
   font-style: italic;
   padding: 4px 2px;
 }
+
+/* -- phase 13c: drag handle, drop line, dragging row ------------------------ */
+
+.handle {
+  flex: 0 0 auto;
+  border: none;
+  background: none;
+  padding: 2px 3px;
+  margin-top: 3px;
+  color: var(--pg-muted);
+  font-size: 12px;
+  line-height: 1;
+  cursor: grab;
+  visibility: hidden;
+}
+
+.row:hover .handle {
+  visibility: visible;
+}
+
+.row.dragging {
+  opacity: 0.45;
+}
+
+.drop-line {
+  position: absolute;
+  height: 0;
+  border-top: 2px solid var(--pg-accent);
+  z-index: 10;
+  pointer-events: none;
+}
+
+/* -- phase 13c: "create slider" buttons -------------------------------------- */
+
+.missing {
+  flex: 1 1 100%;
+  margin-left: 20px;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+  font-size: 12px;
+  color: var(--pg-muted);
+}
+
+.missing:empty {
+  display: none;
+}
+
+.missing button {
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  font-size: 12px;
+  padding: 1px 7px;
+  cursor: pointer;
+}
+
+.missing button:hover {
+  background: var(--pg-hover);
+}
+
+/* -- phase 13c: slider block -------------------------------------------------- */
+
+.sliderbox {
+  flex: 1 1 100%;
+  margin-left: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.sline {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  align-items: center;
+}
+
+.slimit {
+  width: 56px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.splay {
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  font-size: 12px;
+  padding: 2px 8px;
+  cursor: pointer;
+}
+
+.splay:hover {
+  background: var(--pg-hover);
+}
+
+.smode,
+.sspeed {
+  background: var(--pg-base);
+  color: var(--pg-text);
+  border: 1px solid var(--pg-border);
+  border-radius: 3px;
+  font-size: 12px;
+  padding: 2px 4px;
+}
+
+.sspeed {
+  width: 64px;
+}
+
+.strack {
+  width: 100%;
+  margin: 2px 0;
+  accent-color: var(--pg-accent);
+}

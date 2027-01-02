@@ -1,21 +1,15 @@
-"""Slider under a NUMBER_DEF line: limits, step, playback controls."""
+"""Slider under a NUMBER_DEF line: limits, step, playback controls.
+
+The arithmetic (track, step rounding, decimals) lives in
+:mod:`core.slider_math`, shared with the visual panel (phase 13c)."""
 
 from __future__ import annotations
 
-import math
-
 from PySide6 import QtCore, QtWidgets
 
+from ..core import slider_math
 from ..core.document import SliderSpec
 from . import strings
-
-
-def suggest_decimals(run: float, step: float | None) -> int:
-    """Digits meaningful for the slider travel."""
-    unit = step if step and step > 0.0 else run / 1000.0
-    if unit <= 0.0 or not math.isfinite(unit):
-        return 4
-    return max(0, min(10, int(math.ceil(-math.log10(unit)))))
 
 
 class SliderRow(QtWidgets.QWidget):
@@ -96,7 +90,9 @@ class SliderRow(QtWidgets.QWidget):
     def set_spec(self, spec: SliderSpec, value: float | None = None) -> None:
         """Push the model into the widgets (no signals emitted)."""
         self._spec = spec
-        self._decimals = suggest_decimals(self._travel(), spec.step)
+        self._decimals = slider_math.suggest_decimals(
+            slider_math.travel(spec), spec.step
+        )
         self._programmatic = True
         self._min_edit.setText(_fmt(spec.min, self._decimals))
         self._max_edit.setText(_fmt(spec.max, self._decimals))
@@ -122,25 +118,18 @@ class SliderRow(QtWidgets.QWidget):
         self._play_button.setToolTip(strings.SLIDER_PAUSE if playing else strings.SLIDER_PLAY)
 
     def format_value(self, value: float) -> str:
-        return _fmt(value, self._decimals)
+        return slider_math.fmt(value, self._decimals)
 
     # -- internals ------------------------------------------------------------
 
-    def _travel(self) -> float:
-        return max(self._spec.max - self._spec.min, 1e-12)
-
     def _divisions(self) -> int:
-        if self._spec.step and self._spec.step > 0.0:
-            return max(1, min(100000, int(round(self._travel() / self._spec.step))))
-        return 1000
+        return slider_math.divisions(self._spec)
 
     def _value_to_pos(self, value: float) -> int:
-        frac = (value - self._spec.min) / self._travel()
-        return int(round(min(max(frac, 0.0), 1.0) * self._slider.maximum()))
+        return slider_math.value_to_pos(value, self._spec, self._slider.maximum())
 
     def _pos_to_value(self, pos: int) -> float:
-        maximum = max(self._slider.maximum(), 1)
-        return self._spec.min + pos / maximum * self._travel()
+        return slider_math.pos_to_value(pos, self._spec, self._slider.maximum())
 
     def _on_moved(self, pos: int) -> None:
         if not self._programmatic:
@@ -171,37 +160,19 @@ class SliderRow(QtWidgets.QWidget):
     def _on_limits_edited(self) -> None:
         edit = self.sender()
         assert isinstance(edit, QtWidgets.QLineEdit)
-        value, ok = _parse(edit.text())
         if edit is self._step_edit:
-            if edit.text().strip() == "":
-                self._spec.step = None
-            elif ok and value > 0.0:
-                self._spec.step = value
-            else:
-                self._step_edit.setText("" if self._spec.step is None else _fmt(self._spec.step, self._decimals))
-                return
-        elif ok and edit is self._min_edit:
-            if value < self._spec.max:
-                self._spec.min = value
-            self._min_edit.setText(_fmt(self._spec.min, self._decimals))
-        elif ok and edit is self._max_edit:
-            if value > self._spec.min:
-                self._spec.max = value
-            self._max_edit.setText(_fmt(self._spec.max, self._decimals))
+            field = "step"
+        elif edit is self._min_edit:
+            field = "min"
         else:
-            edit.setText(_fmt(self._spec.max if edit is self._max_edit else self._spec.min, self._decimals))
-        self._decimals = suggest_decimals(self._travel(), self._spec.step)
+            field = "max"
+        accepted, echo = slider_math.edit_limits(
+            self._spec, field, edit.text(), self._decimals
+        )
+        edit.setText(echo)
+        if field == "step" and not accepted:
+            return  # a wrong step changes nothing, not even the limits
+        self._decimals = slider_math.suggest_decimals(
+            slider_math.travel(self._spec), self._spec.step
+        )
         self.limits_edited.emit()
-
-
-def _fmt(value: float, decimals: int) -> str:
-    if abs(value) >= 1e6 or (value != 0.0 and abs(value) < 1e-6):
-        return f"{value:.4g}"
-    return f"{value:.{decimals}f}".rstrip("0").rstrip(".") or "0"
-
-
-def _parse(text: str) -> tuple[float, bool]:
-    try:
-        return float(text.replace(",", ".")), True
-    except ValueError:
-        return 0.0, False

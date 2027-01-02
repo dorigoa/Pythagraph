@@ -1,5 +1,5 @@
 "use strict";
-/* Pythagraph visual editor (phase 13b).
+/* Pythagraph visual editor (phase 13b, completed in 13c).
  *
  * One page, one QWebChannel object ("bridge").  Python owns the data;
  * this script only renders rows and reports edits.  User data always
@@ -10,6 +10,11 @@
  * sent as changed(id, rev, latex).  Python raises it too when it rewrites
  * a row (undo, slider, file), and a content that is not newer than the
  * last local edit is ignored: fast typing never moves the cursor.
+ *
+ * Split (phase 13c): this file is the core — rows, fields, focus, the
+ * drag reorder.  slider.js, options.js, table.js and keypad.js register
+ * themselves in `handlers`, `appliers` and `boxHooks` below; every Italian
+ * text comes from ui/strings.py through the startup `config`.
  */
 
 // MathLive globals: local fonts, no sounds.
@@ -24,19 +29,25 @@ let labels = { show: "", hide: "", remove: "" }; // from ui/strings.py
 const container = document.getElementById("rows");
 const rows = new Map(); // id -> row state
 
+/* Python → JS dispatch: each module adds its methods here. */
+const handlers = {};
+/* Patch-field appliers, registered by the modules ("slider", "options",
+ * "regression", "missing", "table"). */
+const appliers = {};
+/* Builders of the sub-boxes under a row (slider, options, regression). */
+const boxHooks = [];
+
 function send(method, ...args) {
   if (bridge) bridge[method](...args);
 }
 
 // ---------------------------------------------------------------- dispatch
 
-const handlers = {
-  config: applyConfig,
-  load: doLoad,
-  patch: doPatch,
-  focus: doFocus,
-  theme: applyTheme,
-};
+handlers.config = applyConfig;
+handlers.load = doLoad;
+handlers.patch = doPatch;
+handlers.focus = doFocus;
+handlers.theme = applyTheme;
 
 window.pygraphDispatch = function (payload) {
   const [method, ...args] = JSON.parse(payload);
@@ -65,9 +76,11 @@ function makeRow(id) {
     kind: null, // "expr" or "table"
     mf: null, // the MathLive field, or
     input: null, // the plain text input
+    handle: null,
     eye: null,
     removeButton: null,
     infoEl: null,
+    missingEl: null,
     rev: -1,
     content: "", // last value known to Python (or sent by it)
   };
@@ -90,21 +103,81 @@ function buildExprRow(state) {
   state.kind = "expr";
   state.el.textContent = "";
 
-  state.eye = makeButton("eye", () => send("toggle", state.id));
+  state.handle = makeButton("handle", () => {});
+  state.handle.textContent = "⋮⋮";
+  state.handle.title = labels.handle;
+  state.handle.addEventListener("pointerdown", (event) => startDrag(state, event));
+
+  state.eye = makeButton("eye", () => {
+    if (state.eyeLongFired) {
+      state.eyeLongFired = false;
+      return;
+    }
+    send("toggle", state.id);
+  });
+  wireStyleMenu(state, state.eye);
+
   state.removeButton = makeButton("remove", () => send("remove", state.id));
   state.removeButton.textContent = "×";
   state.removeButton.title = labels.remove;
+
   state.infoEl = document.createElement("div");
   state.infoEl.className = "info";
-  state.el.append(state.eye, state.removeButton, state.infoEl);
+  state.missingEl = document.createElement("div");
+  state.missingEl.className = "missing";
+  state.el.append(
+    state.handle,
+    state.eye,
+    state.removeButton,
+    state.infoEl,
+    state.missingEl
+  );
+  for (const hook of boxHooks) hook(state);
 }
 
-function buildTableRow(state, label) {
+/* Right click or a long press on the dot: the Qt StylePopup opens at the
+ * position the page reports (phase 13c).  Not rewritten in HTML. */
+function wireStyleMenu(state, button) {
+  let timer = null;
+  button.addEventListener("contextmenu", (event) => {
+    event.preventDefault();
+    send("style_menu", state.id, event.clientX, event.clientY);
+  });
+  button.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0) return;
+    state.eyeLongFired = false;
+    const startX = event.clientX;
+    const startY = event.clientY;
+    timer = window.setTimeout(() => {
+      timer = null;
+      state.eyeLongFired = true;
+      send("style_menu", state.id, startX, startY);
+    }, 600);
+    const cancel = () => {
+      if (timer !== null) window.clearTimeout(timer);
+      timer = null;
+      button.removeEventListener("pointerup", cancel);
+      button.removeEventListener("pointerleave", cancel);
+      button.removeEventListener("pointermove", onMove);
+    };
+    const onMove = (event2) => {
+      if (
+        Math.abs(event2.clientX - startX) > 6 ||
+        Math.abs(event2.clientY - startY) > 6
+      ) {
+        cancel();
+      }
+    };
+    button.addEventListener("pointerup", cancel);
+    button.addEventListener("pointerleave", cancel);
+    button.addEventListener("pointermove", onMove);
+  });
+}
+
+function buildTableRow(state) {
   state.kind = "table";
-  const locked = document.createElement("div");
-  locked.className = "locked";
-  locked.textContent = label;
-  state.el.replaceChildren(locked);
+  state.el.replaceChildren();
+  appliers.tableBuild(state);
 }
 
 function removeEditor(state) {
@@ -148,6 +221,14 @@ function buildPlainInput(state) {
 
 // ---------------------------------------------------------------- events
 
+/* The field that had the focus last: the on-screen keyboard inserts into
+ * it (keypad.js). */
+let lastField = null;
+
+function rememberField(state) {
+  lastField = state;
+}
+
 /* Undo and redo are the application's, never the field's own.  Returns
  * true when the key was handled. */
 function handleCommonKey(state, event) {
@@ -165,7 +246,10 @@ function handleCommonKey(state, event) {
 }
 
 function wireFocus(state, field) {
-  field.addEventListener("focus", () => send("focused", state.id));
+  field.addEventListener("focus", () => {
+    rememberField(state);
+    send("focused", state.id);
+  });
   field.addEventListener("blur", () => send("focused", -1));
 }
 
@@ -247,11 +331,120 @@ for (const name of ["contextmenu", "dragover", "drop"]) {
   document.addEventListener(name, (event) => event.preventDefault());
 }
 
+// ---------------------------------------------------------------- drag reorder
+/* Pointer events, not the browser drag and drop (phase 13c): a line shows
+ * where the row will land, the view scrolls at the edges, and a single
+ * reorder(ids) message leaves the page. */
+
+let drag = null;
+
+function startDrag(state, event) {
+  if (event.pointerType === "mouse" && event.button !== 0) return;
+  event.preventDefault();
+  drag = {
+    state,
+    pointerId: event.pointerId,
+    startY: event.clientY,
+    clientY: event.clientY,
+    moved: false,
+    line: null,
+    targetEl: null,
+    scrollFrame: 0,
+  };
+  state.handle.setPointerCapture(event.pointerId);
+  state.handle.addEventListener("pointermove", onDragMove);
+  state.handle.addEventListener("pointerup", onDragEnd);
+  state.handle.addEventListener("pointercancel", onDragEnd);
+}
+
+function onDragMove(event) {
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  drag.clientY = event.clientY;
+  if (!drag.moved) {
+    if (Math.abs(event.clientY - drag.startY) < 5) return;
+    drag.moved = true;
+    drag.state.el.classList.add("dragging");
+    drag.line = document.createElement("div");
+    drag.line.className = "drop-line";
+    document.body.appendChild(drag.line);
+    autoScroll();
+  }
+  updateDropLine();
+}
+
+function autoScroll() {
+  if (!drag || !drag.moved) return;
+  const margin = 48;
+  const height = window.innerHeight;
+  if (drag.clientY < margin) window.scrollBy(0, -14);
+  else if (drag.clientY > height - margin) window.scrollBy(0, 14);
+  updateDropLine();
+  drag.scrollFrame = window.requestAnimationFrame(autoScroll);
+}
+
+function updateDropLine() {
+  if (!drag || !drag.line) return;
+  let before = null;
+  for (const el of container.children) {
+    if (el === drag.state.el) continue;
+    const rect = el.getBoundingClientRect();
+    if (drag.clientY < rect.top + rect.height / 2) {
+      before = el;
+      break;
+    }
+  }
+  drag.targetEl = before;
+  const box = container.getBoundingClientRect();
+  let y;
+  if (before) {
+    y = before.getBoundingClientRect().top - 1;
+  } else {
+    const kids = Array.from(container.children);
+    const last = kids[kids.length - 1];
+    y = last ? last.getBoundingClientRect().bottom + 1 : box.top;
+  }
+  drag.line.style.left = `${box.left + window.scrollX}px`;
+  drag.line.style.width = `${box.width}px`;
+  drag.line.style.top = `${y + window.scrollY}px`;
+}
+
+function onDragEnd(event) {
+  if (!drag || event.pointerId !== drag.pointerId) return;
+  const { state, moved, targetEl, line, scrollFrame } = drag;
+  state.handle.removeEventListener("pointermove", onDragMove);
+  state.handle.removeEventListener("pointerup", onDragEnd);
+  state.handle.removeEventListener("pointercancel", onDragEnd);
+  if (line) line.remove();
+  if (scrollFrame) window.cancelAnimationFrame(scrollFrame);
+  state.el.classList.remove("dragging");
+  drag = null;
+  if (!moved) return;
+  const el = state.el;
+  if (targetEl) container.insertBefore(el, targetEl);
+  else container.appendChild(el);
+  send("reorder", JSON.stringify(domOrder()));
+}
+
+function domOrder() {
+  const byElement = new Map();
+  for (const [id, state] of rows) byElement.set(state.el, id);
+  const order = [];
+  for (const el of container.children) {
+    const id = byElement.get(el);
+    if (id !== undefined) order.push(id);
+  }
+  return order;
+}
+
 // ---------------------------------------------------------------- updates
 
 /* Applies only the fields that are present: a patch may carry just the
- * value line, just the style or just the content. */
+ * value line, just the style, the slider, the options or the table. */
 function applyItem(state, item) {
+  if (state.kind === "table") {
+    if ("table" in item) appliers.table(state, item.table);
+    return;
+  }
   if ("visible" in item) {
     state.eye.style.background = item.visible ? item.color : "transparent";
     state.eye.title = item.visible ? labels.hide : labels.show;
@@ -269,6 +462,12 @@ function applyItem(state, item) {
       selectionMode: "after",
     });
   }
+  if ("slider" in item && appliers.slider) appliers.slider(state, item.slider);
+  if ("options" in item && appliers.options) appliers.options(state, item.options);
+  if ("regression" in item && appliers.regression) {
+    appliers.regression(state, item.regression);
+  }
+  if ("missing" in item && appliers.missing) appliers.missing(state, item.missing);
 }
 
 function applyContent(state, item) {
@@ -303,7 +502,15 @@ function doLoad(items) {
       if (state.mf) configureField(state.mf); // mounted again
     }
     if (item.kind === "table") {
-      buildTableRow(state, item.label);
+      if (appliers.tableBuild) {
+        buildTableRow(state);
+        appliers.table(state, item.table);
+      } else {
+        const locked = document.createElement("div"); // replaced in 13c block 4
+        locked.className = "locked";
+        locked.textContent = item.label;
+        state.el.replaceChildren(locked);
+      }
       return;
     }
     if (state.kind !== "expr") buildExprRow(state);
@@ -313,7 +520,7 @@ function doLoad(items) {
 
 function doPatch(id, fields) {
   const state = rows.get(id);
-  if (state && state.kind === "expr") applyItem(state, fields);
+  if (state) applyItem(state, fields);
 }
 
 function doFocus(id) {
