@@ -375,6 +375,16 @@ function wirePlainInput(state) {
       send("move", state.id, event.key === "ArrowUp" ? "up" : "down");
     }
   });
+  // Several lines become several rows, and only Python can add them; a
+  // single line is pasted by the browser.
+  input.addEventListener("paste", (event) => {
+    const text = event.clipboardData
+      ? event.clipboardData.getData("text/plain")
+      : "";
+    if (!/[\r\n]/.test(text)) return;
+    event.preventDefault();
+    send("paste", state.id, text);
+  });
   wireFocus(state, input);
   // If the text is valid now, Python turns the row into a MathLive field.
   input.addEventListener("blur", () => send("blur_text", state.id));
@@ -523,6 +533,12 @@ function applyItem(state, item) {
       insertionMode: "replaceSelection",
       selectionMode: "after",
     });
+  } else if ("insert" in item && state.input) {
+    const input = state.input;
+    input.setRangeText(
+      item.insert, input.selectionStart, input.selectionEnd, "end"
+    );
+    input.dispatchEvent(new Event("input"));
   }
   if ("slider" in item && appliers.slider) appliers.slider(state, item.slider);
   if ("options" in item && appliers.options) appliers.options(state, item.options);

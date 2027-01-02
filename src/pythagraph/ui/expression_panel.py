@@ -28,6 +28,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
 
     text_changed = QtCore.Signal(int, str)
     line_enter = QtCore.Signal(int)
+    lines_pasted = QtCore.Signal(int, list)  # id, list[str]
     line_backspace_empty = QtCore.Signal(int)
     line_delete = QtCore.Signal(int)
     visibility_toggled = QtCore.Signal(int)
@@ -136,6 +137,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row = ExpressionRow(id)
         row.changed.connect(lambda text, i=id: self.text_changed.emit(i, text))
         row.enter_pressed.connect(lambda i=id: self.line_enter.emit(i))
+        row.lines_pasted.connect(lambda ls, i=id: self.lines_pasted.emit(i, ls))
         row.backspace_empty_pressed.connect(lambda i=id: self.line_backspace_empty.emit(i))
         row.delete_clicked.connect(lambda i=id: self.line_delete.emit(i))
         row.visibility_clicked.connect(lambda i=id: self.visibility_toggled.emit(i))

@@ -19,6 +19,11 @@ from PySide6 import QtCore
 from ..core.document import Item, LineStyle, SliderSpec
 
 
+def pasted_lines(text: str) -> list[str]:
+    """The lines of a pasted text, without the blank ones."""
+    return [line.strip() for line in text.splitlines() if line.strip()]
+
+
 @runtime_checkable
 class PanelApi(Protocol):
     """Everything the controllers use from an expression panel."""
@@ -27,6 +32,9 @@ class PanelApi(Protocol):
 
     text_changed: QtCore.SignalInstance  # (id, text)
     line_enter: QtCore.SignalInstance  # (id)
+    #: Several lines were pasted into a row: the panel inserts the first
+    #: one, the others become new rows below it.
+    lines_pasted: QtCore.SignalInstance  # (id, list[str])
     line_backspace_empty: QtCore.SignalInstance  # (id)
     line_delete: QtCore.SignalInstance  # (id)
     visibility_toggled: QtCore.SignalInstance  # (id)

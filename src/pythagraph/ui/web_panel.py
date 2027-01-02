@@ -81,6 +81,7 @@ from ..core.latex_out import _FUNC_COMMANDS, to_latex  # noqa: PLC2701
 from ..core.parser import parse
 from ..core.printer import to_text
 from . import strings, web_scheme
+from .panel_api import pasted_lines
 from .style_popup import StylePopup
 
 #: Milliseconds without a ``ready()`` before the window falls back to
@@ -355,6 +356,7 @@ class WebPanel(QtWidgets.QWidget):
 
     text_changed = QtCore.Signal(int, str)
     line_enter = QtCore.Signal(int)
+    lines_pasted = QtCore.Signal(int, list)  # id, list[str]
     line_backspace_empty = QtCore.Signal(int)
     line_delete = QtCore.Signal(int)
     visibility_toggled = QtCore.Signal(int)
@@ -873,12 +875,24 @@ class WebPanel(QtWidgets.QWidget):
     def _on_paste(self, id: int, text: str) -> None:
         """Plain text pasted into a field: when the text parser reads it,
         the page inserts its LaTeX at the cursor; when it does not, MathLive
-        inserts the text as it is.  The field then reports the change."""
-        try:
-            fields = {"insert": to_latex(parse(text)), "format": "latex"}
-        except MathError:
-            fields = {"insert": text, "format": "auto"}
+        inserts the text as it is.  The field then reports the change.
+        Of several lines only the first one goes into the field: the
+        controller makes a new row for each of the others."""
+        lines = pasted_lines(text)
+        if not lines:
+            return
+        first = lines[0]
+        if self._plain.get(id):
+            fields = {"insert": first}
+        else:
+            try:
+                fields = {"insert": to_latex(parse(first)), "format": "latex"}
+            except MathError:
+                fields = {"insert": first, "format": "auto"}
         self._send("patch", id, fields)
+        if len(lines) > 1:
+            self.flush()
+            self.lines_pasted.emit(id, lines[1:])
 
     def _on_enter(self, id: int) -> None:
         self.flush()

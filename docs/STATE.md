@@ -108,6 +108,8 @@
 - (13b, invariate) Controller senza widget (`PanelApi`); `_synced`/`rev`;
   `latex_invalid` dopo 1 s; ponte a un solo oggetto; schema registrato
   prima della QApplication.
+- Incolla di più righe: `lines_pasted(id, righe)` in `PanelApi`, una riga
+  del pannello per ogni riga del testo (la prima va nella riga attiva).
 
 ## Problemi noti
 

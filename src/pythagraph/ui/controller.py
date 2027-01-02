@@ -281,6 +281,7 @@ class Controller(QtCore.QObject):
         self._panel_links: list[tuple[object, Callable]] = [
             (p.text_changed, self._on_text),
             (p.line_enter, self._on_enter),
+            (p.lines_pasted, self._on_lines_pasted),
             (p.line_backspace_empty, self._on_delete),
             (p.line_delete, self._on_delete),
             (p.visibility_toggled, self._on_visibility),
@@ -911,10 +912,23 @@ class Controller(QtCore.QObject):
 
     def _on_enter(self, id: int) -> None:
         self._before()
+        self._insert_rows(id, [""])
+
+    def _on_lines_pasted(self, id: int, lines: list[str]) -> None:
+        """Several formulas pasted at once: the panel puts the first one in
+        the row ``id``, the others get a row each.  The history key is the
+        one of ``_on_text``, so a single undo removes the whole paste."""
+        if lines and self.doc.item(id) is not None:
+            self._before(("text", id))
+            self._insert_rows(id, lines)
+
+    def _insert_rows(self, id: int, texts: list[str]) -> None:
+        """Add a row per text below the row ``id`` and focus the last one."""
         self._touch()
         self._sync_workspace()
         index = self.doc.index(id)
-        item = self._new_item(index=index + 1)
+        for offset, text in enumerate(texts, start=1):
+            item = self._new_item(index=index + offset, text=text)
         self._ensure_trailing_blank()
         self._push_all()
         changed = self.ws.update()

@@ -17,6 +17,7 @@ from PySide6 import QtCore, QtGui, QtWidgets
 
 from ..core.document import LineStyle, SliderSpec
 from . import strings
+from .panel_api import pasted_lines
 from .regression_view import RegressionView
 from .slider_row import SliderRow
 from .style_popup import StylePopup
@@ -28,7 +29,8 @@ class FormulaEditor(Protocol):
     """Interface expected from the line editor (implementation in ``_Editor``).
 
     Signals it must expose: ``changed()``, ``enter()``,
-    ``backspace_empty()``, ``move_up()``, ``move_down()``.
+    ``lines_pasted(list[str])``, ``backspace_empty()``, ``move_up()``,
+    ``move_down()``.
     """
 
     def text(self) -> str: ...
@@ -41,6 +43,7 @@ class _Editor(QtWidgets.QPlainTextEdit):
 
     changed = QtCore.Signal()
     enter = QtCore.Signal()
+    lines_pasted = QtCore.Signal(list)  # the lines after the first one
     backspace_empty = QtCore.Signal()
     move_up = QtCore.Signal()
     move_down = QtCore.Signal()
@@ -99,6 +102,20 @@ class _Editor(QtWidgets.QPlainTextEdit):
             self.move_down.emit()
             return
         super().keyPressEvent(event)
+
+    def insertFromMimeData(self, source: QtCore.QMimeData) -> None:  # noqa: N802
+        """Paste: a row is one formula, so the first line goes at the
+        cursor and each of the others asks for a row of its own."""
+        text = source.text()
+        if "\n" not in text and "\r" not in text:
+            super().insertFromMimeData(source)
+            return
+        lines = pasted_lines(text)
+        if not lines:
+            return
+        self.textCursor().insertText(lines[0])
+        if len(lines) > 1:
+            self.lines_pasted.emit(lines[1:])
 
 
 def make_editor() -> FormulaEditor:
@@ -185,6 +202,7 @@ class ExpressionRow(QtWidgets.QWidget):
 
     changed = QtCore.Signal(str)
     enter_pressed = QtCore.Signal()
+    lines_pasted = QtCore.Signal(list)  # list[str]
     backspace_empty_pressed = QtCore.Signal()
     move_up_pressed = QtCore.Signal()
     move_down_pressed = QtCore.Signal()
@@ -228,6 +246,7 @@ class ExpressionRow(QtWidgets.QWidget):
         editor = self._editor
         editor.changed.connect(lambda: self.changed.emit(editor.text()))
         editor.enter.connect(self.enter_pressed)
+        editor.lines_pasted.connect(self.lines_pasted)
         editor.backspace_empty.connect(self.backspace_empty_pressed)
         editor.move_up.connect(self.move_up_pressed)
         editor.move_down.connect(self.move_down_pressed)
