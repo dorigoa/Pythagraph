@@ -44,6 +44,7 @@
   `edit_limits(spec, field, text, decimals) -> (accettato, eco)`.
 - `table_ops`: `MAX_TABLE_ROWS`, `parse_paste`, `looks_numeric`,
   `split_csv`, `is_expression_header`, `add_row`, `add_column`,
+  `remove_row(item, row)`, `remove_column(item, col)` (-1 = l'ultima),
   `edit_cell(item, row, col, text, factory) -> (accettato, struttura)`,
   `paste_grid`, `set_column_options`, `table_payload(...) -> dict`.
   Row 0 = intestazione; una riga di dati `r` è `item.rows[r-1]`.
@@ -73,7 +74,9 @@
     `reorder(ids_json)` (un solo messaggio per trascinamento);
   - tabelle: `table_cell(id, row, col, testo)`, `table_paste(id, row,
     col, testo)` (testo grezzo: lo analizza `table_ops`), `table_add_row`,
-    `table_add_column`, `table_column_options(id, col, plot, lock)`.
+    `table_add_column`, `table_remove_row(id, row)`,
+    `table_remove_column(id, col)`, `table_column_options(id, col, plot,
+    lock)`.
 - Python→JS: `config`, `load`, `patch(id, campi)`, `focus`, `theme`.
   Campi nuovi di un patch: `slider` (null nasconde), `options`,
   `regression`, `missing`, `table` (intera, rev crescente), `tableErrors`.

@@ -382,6 +382,11 @@ math-field::part(virtual-keyboard-toggle) {
   background: var(--pg-hover);
 }
 
+.tbtn:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .tsel {
   background: var(--pg-base);
   color: var(--pg-text);

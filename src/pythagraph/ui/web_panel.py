@@ -48,6 +48,8 @@ popup, the drag reorder and the tables.  JS → Python adds:
 - tables: ``table_cell(id, row, col, text)``, ``table_paste(id, row, col,
   text)`` (the raw spreadsheet text; ``core.table_ops`` parses it),
   ``table_add_row(id)``, ``table_add_column(id)``,
+  ``table_remove_row(id, row)``, ``table_remove_column(id, col)`` (grid
+  indexes, -1 is the last one),
   ``table_column_options(id, column_id, plot, lock)``.  Every edit goes
   through ``core.table_ops`` and announces ``table_will_change`` before
   the document changes, so the first edit can be undone.
@@ -161,6 +163,10 @@ def _config_labels() -> dict[str, object]:
         "table_delete": strings.TABLE_DELETE,
         "table_add_row": strings.TABLE_ROW_ADD,
         "table_add_column": strings.TABLE_COLUMN_ADD,
+        "table_remove_row": strings.TABLE_ROW_REMOVE,
+        "table_remove_column": strings.TABLE_COLUMN_REMOVE,
+        "table_remove_row_tip": strings.TABLE_ROW_REMOVE_TIP,
+        "table_remove_column_tip": strings.TABLE_COLUMN_REMOVE_TIP,
         "table_no_column": strings.TABLE_NO_COLUMN,
         "table_column": strings.TABLE_COLUMN_CAPTION,
         "plot_modes": [list(pair) for pair in strings.TABLE_PLOT_MODES],
@@ -325,6 +331,14 @@ class _Bridge(QtCore.QObject):
     @QtCore.Slot(int)
     def table_add_column(self, id: int) -> None:
         self._panel._on_table_add_column(int(id))
+
+    @QtCore.Slot(int, int)
+    def table_remove_row(self, id: int, row: int) -> None:
+        self._panel._on_table_remove_row(int(id), int(row))
+
+    @QtCore.Slot(int, int)
+    def table_remove_column(self, id: int, col: int) -> None:
+        self._panel._on_table_remove_column(int(id), int(col))
 
     @QtCore.Slot(int, int, str, str)
     def table_column_options(self, id: int, column_id: int,
@@ -1024,6 +1038,28 @@ class WebPanel(QtWidgets.QWidget):
 
         def mutate() -> None:
             table_ops.add_column(item, self._column_id)
+            self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_remove_row(self, id: int, row: int) -> None:
+        item = self._table_items.get(id)
+        if item is None or not item.rows:
+            return  # nothing to delete: no undo step
+
+        def mutate() -> None:
+            table_ops.remove_row(item, row)
+            self._send("patch", id, {"table": self._table_payload(id)})
+
+        self._table_mutate(id, mutate)
+
+    def _on_table_remove_column(self, id: int, col: int) -> None:
+        item = self._table_items.get(id)
+        if item is None or len(item.columns) <= 1:
+            return  # a table keeps at least one column
+
+        def mutate() -> None:
+            table_ops.remove_column(item, col)
             self._send("patch", id, {"table": self._table_payload(id)})
 
         self._table_mutate(id, mutate)

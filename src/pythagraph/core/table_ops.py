@@ -102,6 +102,27 @@ def add_row(item: TableItem) -> bool:
     return True
 
 
+def remove_row(item: TableItem, row: int) -> bool:
+    """Delete the data row at grid row ``row``; the header, the spare row
+    or no cell at all (-1) mean the last one.  True when it changed."""
+    if not item.rows:
+        return False
+    del item.rows[row - 1 if 1 <= row <= len(item.rows) else -1]
+    return True
+
+
+def remove_column(item: TableItem, col: int) -> bool:
+    """Delete column ``col``; the spare column or no cell at all (-1) mean
+    the last one.  A table keeps at least one column."""
+    if len(item.columns) <= 1:
+        return False
+    index = col if 0 <= col < len(item.columns) else len(item.columns) - 1
+    del item.columns[index]
+    for cells in item.rows:
+        del cells[index:index + 1]  # short rows simply miss the cell
+    return True
+
+
 def cell_text(item: TableItem, row: int, col: int) -> str:
     """Text of one grid cell (row 0 is the header); the spare row and
     column are empty."""

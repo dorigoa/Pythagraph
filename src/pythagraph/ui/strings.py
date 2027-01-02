@@ -146,6 +146,13 @@ TABLE_ADD_COLUMN = "Aggiungi colonna"
 # -- visual editor tables (phase 13c) ------------------------------------------
 TABLE_ROW_ADD = "+ riga"
 TABLE_COLUMN_ADD = "+ colonna"
+TABLE_ROW_REMOVE = "− riga"
+TABLE_COLUMN_REMOVE = "− colonna"
+TABLE_ROW_REMOVE_TIP = "Elimina la riga della cella attiva, oppure l'ultima"
+TABLE_COLUMN_REMOVE_TIP = (
+    "Elimina la colonna della cella attiva o quella scelta nell'elenco, "
+    "oppure l'ultima"
+)
 TABLE_ERRORS_COUNT = "{n} celle con errore"
 TABLE_COLUMN_CAPTION = "colonna:"
 TABLE_PLOT_CAPTION = "disegna:"

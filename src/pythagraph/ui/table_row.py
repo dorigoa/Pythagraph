@@ -235,16 +235,30 @@ class TableRow(QtWidgets.QWidget):
         layout.addWidget(self._delete)
 
         self._add_row = QtWidgets.QToolButton()
-        self._add_row.setText("+ riga")
+        self._add_row.setText(strings.TABLE_ROW_ADD)
         self._add_row.setAutoRaise(True)
         self._add_row.clicked.connect(self._on_add_row)
         layout.addWidget(self._add_row)
 
+        self._remove_row = QtWidgets.QToolButton()
+        self._remove_row.setText(strings.TABLE_ROW_REMOVE)
+        self._remove_row.setToolTip(strings.TABLE_ROW_REMOVE_TIP)
+        self._remove_row.setAutoRaise(True)
+        self._remove_row.clicked.connect(self._on_remove_row)
+        layout.addWidget(self._remove_row)
+
         self._add_column = QtWidgets.QToolButton()
-        self._add_column.setText("+ colonna")
+        self._add_column.setText(strings.TABLE_COLUMN_ADD)
         self._add_column.setAutoRaise(True)
         self._add_column.clicked.connect(self._on_add_column)
         layout.addWidget(self._add_column)
+
+        self._remove_column = QtWidgets.QToolButton()
+        self._remove_column.setText(strings.TABLE_COLUMN_REMOVE)
+        self._remove_column.setToolTip(strings.TABLE_COLUMN_REMOVE_TIP)
+        self._remove_column.setAutoRaise(True)
+        self._remove_column.clicked.connect(self._on_remove_column)
+        layout.addWidget(self._remove_column)
 
         layout.addSpacing(8)
         layout.addWidget(QtWidgets.QLabel(strings.TABLE_COLUMN_CAPTION))
@@ -280,6 +294,54 @@ class TableRow(QtWidgets.QWidget):
         self.model.append_column()
         self._sync_toolbar()
         self.changed.emit()
+
+    def _active_cell(self) -> tuple[int, int]:
+        """Grid row and column of the cell with the cursor, (-1, -1) when
+        the focus is elsewhere.  A cell being typed in is written first,
+        so undo brings it back together with its row or column."""
+        focus = QtWidgets.QApplication.focusWidget()
+        if focus is None or not (
+            focus is self.view or self.view.isAncestorOf(focus)
+        ):
+            return -1, -1
+        index = self.view.currentIndex()
+        cell = (index.row(), index.column())  # the commit may reset the model
+        self.view.setFocus()  # closes the open editor, which commits
+        return cell
+
+    def _after_remove(self, row: int, col: int) -> None:
+        self.model.beginResetModel()
+        self.model.endResetModel()
+        self._sync_toolbar()
+        if row >= 0 and col >= 0:  # the reset forgets the current cell
+            self.view.setCurrentIndex(self.model.index(
+                min(row, self.model.rowCount() - 1),
+                min(col, self.model.columnCount() - 1),
+            ))
+        self.changed.emit()
+
+    def _on_remove_row(self) -> None:
+        row, col = self._active_cell()
+        if not self.item.rows:
+            return
+        self.about_to_change.emit()
+        table_ops.remove_row(self.item, row)
+        self._after_remove(row, col)
+
+    def _on_remove_column(self) -> None:
+        row, col = self._active_cell()
+        if len(self.item.columns) <= 1:
+            return  # a table keeps at least one column
+        target = col
+        if target < 0:  # no active cell: the column chosen in the list
+            chosen = self._selected_column()
+            target = next(
+                (i for i, c in enumerate(self.item.columns) if c.id == chosen),
+                -1,
+            )
+        self.about_to_change.emit()
+        table_ops.remove_column(self.item, target)
+        self._after_remove(row, col)
 
     def _sync_toolbar(self) -> None:
         current = self._column_combo.currentData()

@@ -792,7 +792,10 @@ class Controller(QtCore.QObject):
     def _sync_tables(self) -> None:
         """Rebuild point/line geometry for every plotted table column."""
         for key in [k for k in list(self._specs) + list(self._point_specs)
-                    if isinstance(k, int) and self.doc.column(k) is not None]:
+                    if isinstance(k, int) and (
+                        self.doc.column(k) is not None
+                        or self.doc.item(k) is None  # a deleted column
+                    )]:
             self._specs.pop(key, None)
             self._point_specs.pop(key, None)
         for key in [k for k in list(self._handles) if isinstance(k, tuple)]:

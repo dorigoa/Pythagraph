@@ -51,6 +51,12 @@ function tableBuild(state) {
   addRow.textContent = labels.table_add_row;
   const addCol = makeButton("tbtn", () => send("table_add_column", state.id));
   addCol.textContent = labels.table_add_column;
+  ui.delRow = makeButton("tbtn", () => removeRow(state));
+  ui.delRow.textContent = labels.table_remove_row;
+  ui.delRow.title = labels.table_remove_row_tip;
+  ui.delCol = makeButton("tbtn", () => removeColumn(state));
+  ui.delCol.textContent = labels.table_remove_column;
+  ui.delCol.title = labels.table_remove_column_tip;
 
   ui.colSel = document.createElement("select");
   ui.colSel.className = "tsel";
@@ -70,7 +76,8 @@ function tableBuild(state) {
   for (const [key, text] of labels.locks) addOption(ui.lockSel, key, text);
   ui.lockSel.addEventListener("change", () => sendColumnOptions(state));
 
-  toolbar.append(handle, del, addRow, addCol, ui.colSel, ui.plotSel, ui.lockSel);
+  toolbar.append(handle, del, addRow, ui.delRow, addCol, ui.delCol,
+    ui.colSel, ui.plotSel, ui.lockSel);
   el.appendChild(toolbar);
 
   ui.scroll = document.createElement("div");
@@ -203,6 +210,33 @@ function commitCell(state, input) {
   return true;
 }
 
+/* The cell with the cursor, or null. */
+function activeCell(state) {
+  const input = document.activeElement;
+  return input && state.tableBox.sizer.contains(input) ? input : null;
+}
+
+/* Both remove commands send what is being typed first: undo brings it
+ * back together with the row or the column. */
+function removeRow(state) {
+  const input = activeCell(state);
+  if (input) commitCell(state, input);
+  send("table_remove_row", state.id, input ? Number(input.dataset.row) : -1);
+}
+
+function removeColumn(state) {
+  const input = activeCell(state);
+  let col = -1;
+  if (input) {
+    commitCell(state, input);
+    col = Number(input.dataset.col);
+  } else {
+    const column = selectedColumn(state);
+    if (column !== null) col = state.tableBox.model.columns.indexOf(column);
+  }
+  send("table_remove_column", state.id, col);
+}
+
 /* The controller asks for the focus on the whole table (new table, arrows
  * from a neighbouring row). */
 function focusTable(state) {
@@ -329,14 +363,33 @@ function applyTable(state, payload) {
   if (!ui) return;
   ui.model = { columns: payload.columns, rows: payload.rows };
   ui.errors = payload.errors || { header: {}, cells: {} };
+  ui.delRow.disabled = ui.model.rows.length === 0;
+  ui.delCol.disabled = ui.model.columns.length <= 1;
+  const active = activeCell(state);
+  const cell = active
+    ? [Number(active.dataset.row), Number(active.dataset.col)]
+    : null;
   rebuildColumnSelect(state);
   renderTable(state);
   for (const [row, rowEl] of ui.rendered) fillRow(state, rowEl, row);
   updateErrorLabel(state);
   const want = ui.wantCell;
   ui.wantCell = null;
-  if (want && ui.sizer.contains(document.activeElement)) {
+  if (want && activeCell(state)) {
     focusCell(state, want[0], want[1]);
+  } else if (cell && !activeCell(state)) {
+    // The cell with the cursor was deleted: the nearest one left.
+    focusCell(
+      state,
+      Math.min(cell[0], ui.model.rows.length + 1),
+      Math.min(cell[1], ui.model.columns.length)
+    );
+  } else if (
+    ui.editCell &&
+    (ui.editCell[0] > ui.model.rows.length + 1 ||
+      ui.editCell[1] > ui.model.columns.length)
+  ) {
+    ui.editCell = null; // a paste must not land outside the grid
   }
 }
 
