@@ -96,7 +96,8 @@ class PanelApi(Protocol):
     # -- widgets the controller must not reach into ----------------------------------
 
     def open_style(self, id: int, style: LineStyle) -> None:
-        """Open the style popup of a row (no popup in the visual panel yet)."""
+        """Open the style popup of a row (the visual panel opens the Qt
+        ``StylePopup`` at the position the page reported)."""
         ...
 
     def format_slider(self, id: int, value: float) -> str:

@@ -62,6 +62,7 @@ from ..core.latex_out import _FUNC_COMMANDS, to_latex  # noqa: PLC2701
 from ..core.parser import parse
 from ..core.printer import to_text
 from . import strings, web_scheme
+from .style_popup import StylePopup
 
 #: Milliseconds without a ``ready()`` before the window falls back to
 #: the text panel (phase 13b).
@@ -271,6 +272,10 @@ class _Bridge(QtCore.QObject):
     def create_slider_all(self, id: int) -> None:
         self._panel.create_slider.emit(int(id), None)
 
+    @QtCore.Slot(int, int, int)
+    def style_menu(self, id: int, x: int, y: int) -> None:
+        self._panel._on_style_menu(int(id), int(x), int(y))
+
 
 class WebPanel(QtWidgets.QWidget):
     """The visual panel: signals and methods of :class:`PanelApi`."""
@@ -338,6 +343,9 @@ class WebPanel(QtWidgets.QWidget):
         self._options_state: dict[int, dict[str, object]] = {}
         self._reg_state: dict[int, dict[str, object] | None] = {}
         self._missing: dict[int, tuple[str, ...]] = {}
+        #: Position (page pixels) the page asked for the style popup.
+        self._style_pos: dict[int, tuple[int, int]] = {}
+        self._popups: dict[int, StylePopup] = {}
 
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -448,8 +456,11 @@ class WebPanel(QtWidgets.QWidget):
                           self._plain, self._info, self._specs,
                           self._decimals, self._slider_values,
                           self._options_state, self._reg_state,
-                          self._missing):
+                          self._missing, self._style_pos):
                 store.pop(gone, None)
+            popup = self._popups.pop(gone, None)
+            if popup is not None:
+                popup.deleteLater()
         if self._last_focus not in alive:
             self._last_focus = None
         if self._focused_id not in alive:
@@ -635,7 +646,17 @@ class WebPanel(QtWidgets.QWidget):
         pass  # tables: phase 13c
 
     def open_style(self, id: int, style: LineStyle) -> None:
-        pass  # the style popup: phase 13c
+        """The existing Qt ``StylePopup`` (phase 13c), at the position the
+        page reported with ``style_menu``; never rewritten in HTML."""
+        old = self._popups.pop(id, None)
+        if old is not None:
+            old.deleteLater()
+        popup = StylePopup(self, style)
+        popup.applied.connect(lambda s, i=id: self.style_applied.emit(i, s))
+        self._popups[id] = popup
+        x, y = self._style_pos.pop(id, (40, 40))
+        point = self._view.viewport().mapToGlobal(QtCore.QPoint(x, y))
+        popup.show_at(point)
 
     def format_slider(self, id: int, value: float) -> str:
         return slider_math.fmt(value, self._decimals.get(id, 3))
@@ -821,6 +842,12 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_residuals(self, id: int) -> None:
         self.regression_residuals.emit(id)
+
+    def _on_style_menu(self, id: int, x: int, y: int) -> None:
+        """Right click or long press on the dot: remember where the page
+        is, then ask the controller (it answers with ``open_style``)."""
+        self._style_pos[id] = (x, y)
+        self.style_requested.emit(id)
 
     def _on_reorder(self, ids_json: str) -> None:
         """The page finished a drag: one message with the whole new order."""
