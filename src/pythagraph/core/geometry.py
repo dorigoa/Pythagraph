@@ -27,6 +27,7 @@ from .values import (
     KIND_POINT,
     GeometrySpec,
     Value,
+    align,
     expect_number,
     expect_point,
     geometry as geo,
@@ -46,6 +47,8 @@ CIRCLE_LIKE = ("circle", "arc")
 INTERSECTABLE = LINE_LIKE + CIRCLE_LIKE
 
 _TOL = 1e-12  # relative tolerance for tangency and degeneracy
+# A solution at the very end of a segment or arc carries rounding errors.
+_END_TOL = 1e-9
 
 
 def _arity(args: list[Value], n: int) -> None:
@@ -66,14 +69,27 @@ def _angle_scale() -> float:
     return angle_scale()
 
 
+def _one(data: np.ndarray, what: str) -> np.ndarray:
+    """The single entry of a coordinate or number, as a ``(1,)`` array.
+
+    While a curve is being sampled every literal arrives repeated once per
+    sample: equal entries are one value.  Different ones mean that the
+    object depends on the sampled variable."""
+    arr = np.asarray(data, dtype=np.float64).reshape(-1)
+    if arr.size == 0:
+        return NAN
+    if arr.size > 1 and not ((arr == arr[0]).all() or np.isnan(arr).all()):
+        raise MathError(f"{what}: un oggetto geometrico non può dipendere da x, y o t")
+    return arr[:1]
+
+
 def _scalar(v: Value, what: str) -> float:
-    """One scalar number (first entry); NaN stays NaN."""
-    arr = np.asarray(expect_number(v), dtype=np.float64).reshape(-1)
+    """One scalar number; NaN for anything not finite."""
+    data = expect_number(v, what)
     if v.is_list:
         raise MathError(f"{what} non può essere una lista")
-    if arr.size == 0:
-        return math.nan
-    return float(arr[0])
+    out = float(_one(data, what)[0])
+    return out if math.isfinite(out) else math.nan
 
 
 def _point(v: Value, what: str) -> tuple[np.ndarray, np.ndarray]:
@@ -85,16 +101,7 @@ def _point(v: Value, what: str) -> tuple[np.ndarray, np.ndarray]:
         raise MathError(f"{what} richiede un punto del piano (2 coordinate)")
     if v.is_list:
         raise MathError(f"{what} ammette un solo punto, non una lista")
-    out: list[np.ndarray] = []
-    for c in coords:
-        arr = np.asarray(c, dtype=np.float64).reshape(-1)
-        if arr.size != 1:
-            raise MathError(
-                f"un oggetto geometrico usa un punto solo: le coordinate di "
-                f"{what} non possono dipendere da x, y o t"
-            )
-        out.append(arr)
-    return out[0], out[1]
+    return _one(coords[0], what), _one(coords[1], what)
 
 
 def _floats(*arrays: np.ndarray) -> tuple[float, ...]:
@@ -142,12 +149,13 @@ def _line_points(spec: GeometrySpec) -> tuple[float, float, float, float]:
 
 
 def _circle_data(spec: GeometrySpec) -> tuple[float, float, float]:
-    cx, cy = _floats(*spec.coords[:2])
+    # The center comes first in a circle and last in an arc.
+    cx, cy = _floats(*spec.coords[-2:])
     r = float(np.asarray(spec.extra[0], dtype=np.float64).reshape(-1)[0])
     return cx, cy, r
 
 
-def _arc_angles(spec: GeometrySpec) -> tuple[float, float, float] | None:
+def arc_angles(spec: GeometrySpec) -> tuple[float, float, float] | None:
     """``(start, sweep, radius)`` of the arc in radians: the sweep runs
     from P to R through Q and is positive counter-clockwise.  ``None``
     when an input is undefined."""
@@ -170,7 +178,7 @@ def _arc_angles(spec: GeometrySpec) -> tuple[float, float, float] | None:
 
 def _segment_or_vector(shape: str) -> BuiltinFn:
     """``segment(P, Q)`` / ``vector(P, Q)``.  With two single 2D points the
-    result is a geometry object; with 3D points (or lists) it stays the
+    result is a geometry object; with 3D points it stays the
     list of two points the 3D sampler already knows (phases 10 and 14a)."""
 
     def call(args: list[Value], ctx: BuiltinCtx) -> Value:
@@ -180,7 +188,9 @@ def _segment_or_vector(shape: str) -> BuiltinFn:
                 raise MathError(f"{shape} richiede due punti")
         if len(args[0].data) != len(args[1].data):
             raise MathError("i punti devono avere lo stesso numero di coordinate")
-        if len(args[0].data) == 2 and not (args[0].is_list or args[1].is_list):
+        if args[0].is_list or args[1].is_list:
+            raise MathError(f"{shape} ammette un solo punto, non una lista")
+        if len(args[0].data) == 2:
             x1, y1 = _point(args[0], shape)
             x2, y2 = _point(args[1], shape)
             fx1, fy1, fx2, fy2 = _floats(x1, y1, x2, y2)
@@ -190,7 +200,8 @@ def _segment_or_vector(shape: str) -> BuiltinFn:
                 return _undefined(shape, 4)  # P = Q: undefined
             return geo(shape, (x1, y1, x2, y2))
         coords = tuple(
-            np.stack([ca, cb], axis=0) for ca, cb in zip(args[0].data, args[1].data)
+            np.stack(np.broadcast_arrays(ca, cb), axis=0)
+            for ca, cb in zip(args[0].data, args[1].data)
         )
         return point(tuple(np.atleast_2d(c) for c in coords), True)
 
@@ -230,19 +241,15 @@ def _circle(args: list[Value], ctx: BuiltinCtx) -> Value:
         with np.errstate(all="ignore"):
             r_arr = np.hypot(cx - px, cy - py)
     elif second.kind == KIND_NUMBER:
-        if second.is_list:
-            raise MathError("circle(C, r): il raggio non può essere una lista")
-        r_arr = np.asarray(expect_number(second), dtype=np.float64).reshape(-1)[:1]
-        if r_arr.size == 0:
-            r_arr = NAN
+        r_arr = np.array([_scalar(second, "il raggio di circle")])
     else:
         raise MathError("circle(C, P) oppure circle(C, r): il secondo argomento "
                         "è un punto o un numero")
     fcx, fcy = _floats(cx, cy)
     fr = float(r_arr.reshape(-1)[0])
-    if not math.isfinite(fcx) or not math.isfinite(fcy) or not (fr > 0.0):
+    if not all(math.isfinite(v) for v in (fcx, fcy, fr)) or fr <= 0.0:
         return _undefined("circle", 2, 1)
-    return geo("circle", (cx, cy), r_arr.reshape(1))
+    return geo("circle", (cx, cy), (r_arr.reshape(1),))
 
 
 def _arc(args: list[Value], ctx: BuiltinCtx) -> Value:
@@ -255,18 +262,15 @@ def _arc(args: list[Value], ctx: BuiltinCtx) -> Value:
     fxp, fyp, fxq, fyq, fxr, fyr = _floats(px, py, qx, qy, rx, ry)
     if not all(math.isfinite(v) for v in (fxp, fyp, fxq, fyq, fxr, fyr)):
         return _undefined("arc", 8, 1)
-    if fxp == fxr and fyp == fyr:
-        return _undefined("arc", 8, 1)
-    det = 2.0 * (fxp * (fyq - fyr) + fxq * (fyr - fyp) + fxr * (fyp - fyq))
-    scale = max(abs(det), 1e-300)
-    if abs(det) <= _TOL * scale:
-        return _undefined("arc", 8, 1)  # collinear
-    s2 = fxp * fxp + fyp * fyp
-    t2 = fxq * fxq + fyq * fyq
-    u2 = fxr * fxr + fyr * fyr
-    ux = (s2 * (fyq - fyr) + t2 * (fyr - fyp) + u2 * (fyp - fyq)) / det
-    uy = (s2 * (fxr - fxq) + t2 * (fxp - fxr) + u2 * (fxq - fxp)) / det
-    r = math.hypot(fxp - ux, fyp - uy)
+    ax, ay, bx, by = fxq - fxp, fyq - fyp, fxr - fxp, fyr - fyp
+    a2, b2 = ax * ax + ay * ay, bx * bx + by * by
+    det = 2.0 * _cross(ax, ay, bx, by)
+    if abs(det) <= _TOL * 2.0 * math.sqrt(a2) * math.sqrt(b2):
+        return _undefined("arc", 8, 1)  # collinear, or two equal points
+    ox = (by * a2 - ay * b2) / det  # center relative to P
+    oy = (ax * b2 - bx * a2) / det
+    ux, uy = fxp + ox, fyp + oy
+    r = math.hypot(ox, oy)
     if not math.isfinite(r) or r <= 0.0:
         return _undefined("arc", 8, 1)
     return geo(
@@ -282,7 +286,11 @@ def _polygon(args: list[Value], ctx: BuiltinCtx) -> Value:
     if len(args) == 1:
         v = args[0]
         if v.kind == KIND_POINT and v.is_list and len(v.data) == 2:
-            xs, ys = (np.asarray(c, dtype=np.float64).reshape(-1) for c in v.data)
+            xs, ys = (
+                np.concatenate([_one(row, "polygon") for row in np.atleast_2d(c)])
+                if np.size(c) else np.zeros(0)
+                for c in v.data
+            )
             if xs.size < 3:
                 raise MathError("polygon richiede almeno 3 punti")
             return geo("polygon", (xs, ys))
@@ -309,6 +317,8 @@ def _angle(args: list[Value], ctx: BuiltinCtx) -> Value:
         dot = ux * wx + uy * wy
         rad = np.abs(np.arctan2(cross, dot))
         out = rad / _angle_scale()
+    if (ux == 0.0 and uy == 0.0) or (wx == 0.0 and wy == 0.0):
+        return number(NAN)  # a side without length has no direction
     return number(np.where(np.isfinite(out), out, np.nan))
 
 
@@ -327,7 +337,9 @@ def _midpoint_fn(args: list[Value], ctx: BuiltinCtx) -> Value:
     pb = expect_point(args[1], "midpoint")
     if len(pa) != len(pb):
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple((ca + cb) / 2.0 for ca, cb in zip(pa, pb))
+    coords = tuple(
+        (a + b) / 2.0 for a, b in (align(ca, cb) for ca, cb in zip(pa, pb))
+    )
     return point(coords, args[0].is_list or args[1].is_list)
 
 
@@ -358,19 +370,18 @@ def _direction_of(spec: GeometrySpec) -> tuple[np.ndarray, np.ndarray] | None:
     return dx, dy
 
 
-def _parallel(args: list[Value], ctx: BuiltinCtx, sign: float) -> Value:
-    """``parallel(l, P)`` / ``perpendicular(l, P)``: ``sign`` is +1 for
-    the same direction, -1 to rotate it by 90 degrees."""
+def _parallel(args: list[Value], ctx: BuiltinCtx, turn: bool) -> Value:
+    """``parallel(l, P)``, or ``perpendicular(l, P)`` with ``turn``: the
+    direction of ``l`` rotated by 90 degrees."""
+    what = "perpendicular" if turn else "parallel"
     _arity(args, 2)
-    spec = _spec(args[0], "parallel/perpendicular", LINE_LIKE)
-    px, py = _point(args[1], "parallel/perpendicular")
+    spec = _spec(args[0], what, LINE_LIKE)
+    px, py = _point(args[1], what)
     d = _direction_of(spec)
     if d is None:
         return _undefined("line", 4)
     dx, dy = d
-    with np.errstate(all="ignore"):
-        nx, ny = sign * -dy, sign * dx
-    return _line_through((px, py), (nx, ny))
+    return _line_through((px, py), (-dy, dx) if turn else (dx, dy))
 
 
 def _bisector(args: list[Value], ctx: BuiltinCtx) -> Value:
@@ -388,8 +399,10 @@ def _bisector(args: list[Value], ctx: BuiltinCtx) -> Value:
         return _undefined("line", 4)
     with np.errstate(all="ignore"):
         bx, by = ux / lu + wx / lw, uy / lu + wy / lw
-    if math.hypot(*_floats(bx, by)) <= _TOL:
-        return _undefined("line", 4)  # opposite rays: no bisector
+        norm = math.hypot(*_floats(bx, by))
+        if norm <= _TOL:  # a straight angle: its bisector is perpendicular
+            bx, by, norm = -uy / lu, ux / lu, 1.0
+        bx, by = bx / norm, by / norm
     return _line_through((vx, vy), (bx, by))
 
 
@@ -414,7 +427,7 @@ def _on_support(shape: str, spec: GeometrySpec, x: float, y: float) -> bool:
         if length2 <= 0.0:
             return False
         t = ((x - x1) * dx + (y - y1) * dy) / length2
-        return t >= -_TOL
+        return t >= -_END_TOL
     if shape in ("segment", "vector"):
         x1, y1, x2, y2 = _line_points(spec)
         dx, dy = x2 - x1, y2 - y1
@@ -422,17 +435,17 @@ def _on_support(shape: str, spec: GeometrySpec, x: float, y: float) -> bool:
         if length2 <= 0.0:
             return False
         t = ((x - x1) * dx + (y - y1) * dy) / length2
-        return -_TOL <= t <= 1.0 + _TOL
+        return -_END_TOL <= t <= 1.0 + _END_TOL
     if shape == "arc":
-        angles = _arc_angles(spec)
+        angles = arc_angles(spec)
         if angles is None:
             return False
-        start, sweep, radius = angles
-        tx = math.atan2(y - spec.coords[6], x - spec.coords[7])
-        delta = (tx - start) % (2.0 * math.pi)
-        if sweep >= 0.0:
-            return delta <= sweep + _TOL
-        return delta >= sweep - _TOL
+        start, sweep, _radius_ = angles
+        cx, cy, _r = _circle_data(spec)
+        turned = math.atan2(y - cy, x - cx) - start
+        delta = (turned if sweep >= 0.0 else -turned) % math.tau
+        # Just before the start is the start itself, rounded.
+        return delta <= abs(sweep) + _END_TOL or delta >= math.tau - _END_TOL
     return False
 
 
@@ -454,25 +467,19 @@ def _line_circle(line_spec: GeometrySpec, circle_spec: GeometrySpec) -> list[tup
     lx, ly, lx2, ly2 = _line_points(line_spec)
     ccx, ccy, r = _circle_data(circle_spec)
     dx, dy = lx2 - lx, ly2 - ly
-    qa = dx * dx + dy * dy
-    if qa <= 0.0:
+    size = math.hypot(dx, dy)
+    if not (size > 0.0) or not math.isfinite(r):
         return []
-    qx, qy = lx - ccx, ly - ccy
-    qb = 2.0 * (dx * qx + dy * qy)
-    qc = qx * qx + qy * qy - r * r
-    disc = qb * qb - 4.0 * qa * qc
-    scale = max(qb * qb, 4.0 * abs(qa * qc))
-    if scale <= 0.0:
+    ux, uy = dx / size, dy / size
+    dist = _cross(ux, uy, lx - ccx, ly - ccy)  # signed, center to line
+    fx, fy = ccx - dist * uy, ccy + dist * ux  # foot of the perpendicular
+    h2 = (r - dist) * (r + dist)
+    scale = max(r * r, dist * dist)
+    if h2 < -_TOL * scale:
         return []
-    if disc < -_TOL * scale:
-        return []
-    if disc <= _TOL * scale:
-        t = -qb / (2.0 * qa)  # tangent: the two solutions coincide
-        return [(lx + t * dx, ly + t * dy)]
-    root = math.sqrt(disc)
-    t1 = (-qb - root) / (2.0 * qa)
-    t2 = (-qb + root) / (2.0 * qa)
-    return [(lx + t1 * dx, ly + t1 * dy), (lx + t2 * dx, ly + t2 * dy)]
+    # Tangent: the two solutions coincide.
+    h = math.sqrt(h2) if h2 > _TOL * scale else 0.0
+    return [(fx - h * ux, fy - h * uy), (fx + h * ux, fy + h * uy)]
 
 
 def _circle_circle(a: GeometrySpec, b: GeometrySpec) -> list[tuple[float, float]]:
@@ -494,7 +501,7 @@ def _circle_circle(a: GeometrySpec, b: GeometrySpec) -> list[tuple[float, float]
     ux, uy = dx / dist, dy / dist
     px, py = ax + along * ux, ay + along * uy
     if h2 <= _TOL * scale:
-        return [(px, py)]  # tangent
+        return [(px, py), (px, py)]  # tangent: the two solutions coincide
     h = math.sqrt(h2)
     nx, ny = -uy, ux  # the left normal of a->b
     return [(px + h * nx, py + h * ny), (px - h * nx, py - h * ny)]
@@ -525,11 +532,11 @@ def _intersection(args: list[Value], ctx: BuiltinCtx) -> Value:
     n = 1
     if len(args) == 3:
         nv = _scalar(args[2], "n dell'intersezione")
-        if math.isfinite(nv):
-            rounded = int(round(nv))
-            if rounded != nv or rounded not in (1, 2):
-                raise MathError("l'intersezione accetta n = 1 o n = 2")
-            n = rounded
+        if math.isnan(nv):
+            return point((NAN, NAN))
+        if nv not in (1.0, 2.0):
+            raise MathError("l'intersezione accetta n = 1 o n = 2")
+        n = int(nv)
     solutions = _support_solutions(a, b)
     if n > len(solutions):
         return point((NAN, NAN))
@@ -579,13 +586,13 @@ def _glider(args: list[Value], ctx: BuiltinCtx) -> Value:
             (np.array([cx + r * math.cos(theta)]), np.array([cy + r * math.sin(theta)]))
         )
     if shape == "arc":
-        angles = _arc_angles(spec)
+        angles = arc_angles(spec)
         if angles is None:
             return point((NAN, NAN))
         start, sweep, r = angles
         t = min(max(t, 0.0), 1.0)
         theta = start + t * sweep
-        cx, cy = float(spec.coords[6].reshape(-1)[0]), float(spec.coords[7].reshape(-1)[0])
+        cx, cy, _r = _circle_data(spec)
         return point(
             (np.array([cx + r * math.cos(theta)]), np.array([cy + r * math.sin(theta)]))
         )
@@ -600,7 +607,7 @@ def _polygon_glider(spec: GeometrySpec, t: float) -> Value:
     ys = np.asarray(spec.coords[1], dtype=np.float64).reshape(-1)
     n = xs.size
     t = min(max(t, 0.0), 1.0)
-    if n == 0 or not all(math.isfinite(xs).all() and math.isfinite(ys).all()):
+    if n == 0 or not (np.isfinite(xs).all() and np.isfinite(ys).all()):
         return point((NAN, NAN))
     lengths = np.hypot(np.roll(xs, -1) - xs, np.roll(ys, -1) - ys)
     total = float(lengths.sum())
@@ -634,7 +641,7 @@ def _length_fn(args: list[Value], ctx: BuiltinCtx) -> Value:
         return number(np.full(ctx.size, float(arr.shape[0])))
     spec = _spec(v, "length", ("segment", "vector", "arc"))
     if spec.shape == "arc":
-        angles = _arc_angles(spec)
+        angles = arc_angles(spec)
         if angles is None:
             return number(NAN)
         _, sweep, r = angles
@@ -656,7 +663,7 @@ def _perimeter(args: list[Value], ctx: BuiltinCtx) -> Value:
         return number(np.array([out]) if math.isfinite(out) else NAN)
     xs = np.asarray(spec.coords[0], dtype=np.float64).reshape(-1)
     ys = np.asarray(spec.coords[1], dtype=np.float64).reshape(-1)
-    if xs.size == 0 or not (math.isfinite(xs).all() and math.isfinite(ys).all()):
+    if xs.size == 0 or not (np.isfinite(xs).all() and np.isfinite(ys).all()):
         return number(NAN)
     lengths = np.hypot(np.roll(xs, -1) - xs, np.roll(ys, -1) - ys)
     out = float(lengths.sum())
@@ -673,7 +680,7 @@ def _area(args: list[Value], ctx: BuiltinCtx) -> Value:
         return number(np.array([out]) if math.isfinite(out) else NAN)
     xs = np.asarray(spec.coords[0], dtype=np.float64).reshape(-1)
     ys = np.asarray(spec.coords[1], dtype=np.float64).reshape(-1)
-    if xs.size == 0 or not (math.isfinite(xs).all() and math.isfinite(ys).all()):
+    if xs.size == 0 or not (np.isfinite(xs).all() and np.isfinite(ys).all()):
         return number(NAN)
     crossed = float(np.sum(xs * np.roll(ys, -1) - np.roll(xs, -1) * ys))
     out = abs(crossed) / 2.0
@@ -684,11 +691,6 @@ def _radius(args: list[Value], ctx: BuiltinCtx) -> Value:
     """``radius`` of a circle or of an arc."""
     _arity(args, 1)
     spec = _spec(args[0], "radius", CIRCLE_LIKE)
-    if spec.shape == "arc":
-        _, _, r = _arc_angles(spec)
-        if r is None:
-            return number(NAN)
-        return number(np.array([r]))
     _, _, r = _circle_data(spec)
     return number(np.array([r]) if math.isfinite(r) else NAN)
 
@@ -715,12 +717,9 @@ def _apply_to_value(
     defining point of a point value or of a geometry object.  The result
     has the same kind and shape as the argument."""
     if v.kind == KIND_POINT:
-        coords = list(v.data)
-        if len(coords) >= 2:
-            coords[0], coords[1] = _move_point(
-                coords[0], coords[1], move, scale, center
-            )
-        return point(tuple(coords), v.is_list)
+        if len(v.data) != 2:
+            raise MathError(f"{what} richiede un punto del piano (2 coordinate)")
+        return point(_move_point(v.data[0], v.data[1], move, scale, center), v.is_list)
     spec = _expect_any_geometry(v, what)
     shapes = spec.shape
     if shapes in LINE_LIKE:
@@ -819,9 +818,8 @@ def _reflect(args: list[Value], ctx: BuiltinCtx) -> Value:
     with np.errstate(all="ignore"):
         dx, dy = x2 - x1, y2 - y1
     length2 = float((dx * dx + dy * dy).reshape(-1)[0])
-    if not math.isfinite(length2) or length2 <= 0.0:
-        raise MathError("reflect richiede una retta, un segmento, una semiretta "
-                        "o un vettore con due punti distinti")
+    if not (length2 > 0.0):
+        length2 = math.nan  # undefined mirror: the image vanishes with it
     ddx, ddy = float(dx.reshape(-1)[0]), float(dy.reshape(-1)[0])
     px, py = float(x1.reshape(-1)[0]), float(y1.reshape(-1)[0])
 
@@ -869,8 +867,8 @@ GEOMETRY_FNS: dict[str, BuiltinFn] = {
     "polygon": _polygon,
     "angle": _angle,
     "midpoint": _midpoint_fn,
-    "parallel": lambda args, ctx: _parallel(args, ctx, 1.0),
-    "perpendicular": lambda args, ctx: _parallel(args, ctx, -1.0),
+    "parallel": lambda args, ctx: _parallel(args, ctx, False),
+    "perpendicular": lambda args, ctx: _parallel(args, ctx, True),
     "bisector": _bisector,
     "intersection": _intersection,
     "glider": _glider,

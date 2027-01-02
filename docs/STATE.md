@@ -53,7 +53,10 @@
   fine di `builtins.py`; sovrascrive `segment`, `vector`, `midpoint`,
   `length`). `LINE_LIKE`, `CIRCLE_LIKE`, `INTERSECTABLE`, `_TOL = 1e-12`
   (tangenza/degenerazione, relative alla scala). Gli errori sono
-  `MathError`; gli input `NaN` producono oggetti non definiti.
+  `MathError`; un solo numero `NaN` rende `NaN` tutto l'oggetto
+  (`values.geometry`). `arc_angles(spec)` -> (inizio, ampiezza, raggio).
+  `_one`: durante il campionamento un letterale arriva ripetuto; valori
+  diversi tra loro = l'oggetto dipende da `x`, errore.
 
 ### core/names.py, core/classify.py, core/workspace.py
 - `GEOMETRY_NAMES` (nome nuovo per lexer/LaTeX/MathLive): oggetti
@@ -73,10 +76,12 @@
 
 ### ui/controller.py, ui/compute3d.py, ui/strings.py
 - `DRAWABLE` include `GEOMETRY` e `SEGMENT_3D`; `_GEOMETRY_KINDS`:
-  `_resample` calcola quelle righe in thread con `ws.value` (come
+  `_resample` calcola quelle righe nel thread dell'interfaccia con `ws.value` (come
   `STAT_PLOT`): `_geometry_payload` → `CurveResult` (oggetti) o
   `PointResult` (punti, senza maniglia); `_geometry_text`: coordinate,
-  niente, «non definito». `strings.ROW_GEOMETRY_UNDEFINED`,
+  niente, «non definito». `_is_geometry(info)`: anche `c = f((1,2))` se
+  il valore è un oggetto. `Workspace.clear_values()` quando cambia
+  l'unità degli angoli. `strings.ROW_GEOMETRY_UNDEFINED`,
   `ROW_GEOMETRY_3D` («si disegna solo nel piano»). `compute3d`:
   `_geometry3_payload` disegna `segment`/`vector` su `z = 0`.
 
@@ -86,7 +91,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13c; la prossima è la 14b.
+- `main` contiene le fasi 1-13c; la 14a è sul branch `fase-14a`, poi 14b.
 - (14a) **Nessun motore separato**: ogni oggetto è una riga; il
   risultato (punto o oggetto) decide il disegno, non la sintassi.
   `segment`/`vector` senza nome restano `SEGMENT_3D` ma disegnabili
@@ -106,9 +111,10 @@
 
 ## Problemi noti
 
-- Mancano la 14b (disegno fine degli oggetti e mouse: etichette,
-  trace, drag dei punti letterali dentro gli oggetti) e la 14c
-  (strumenti da disegno).
+- Mancano la 14b (disegno fine, selezione, trascinamento dei punti
+  vincolati, etichette) e la 14c (strumenti da disegno).
+- `y = length(segment((0,0),(x,1)))`: un oggetto non può dipendere da
+  `x`; la curva non si disegna e la riga non mostra l'errore.
 - `angle` mostra solo il numero: `Workspace.geometry` restituisce i tre
   punti ma il disegno dell'angolo non c'è ancora.
 - Nomi nuovi riservati: un documento vecchio con `area`, `slope`,

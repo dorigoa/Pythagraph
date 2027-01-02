@@ -101,15 +101,14 @@ class GeometrySpec:
 def geometry(
     shape: str, coords: tuple[np.ndarray, ...], extra: tuple[np.ndarray, ...] = ()
 ) -> Value:
-    return Value(
-        KIND_GEOMETRY,
-        GeometrySpec(
-            shape,
-            tuple(np.asarray(c, dtype=np.float64) for c in coords),
-            tuple(np.asarray(e, dtype=np.float64) for e in extra),
-        ),
-        False,
-    )
+    """One geometry value.  A single undefined number makes all of them
+    undefined, so no measure survives on half an object."""
+    c = tuple(np.asarray(one, dtype=np.float64) for one in coords)
+    e = tuple(np.asarray(one, dtype=np.float64) for one in extra)
+    if not all(np.isfinite(one).all() for one in c + e):
+        c = tuple(np.full(one.shape, np.nan) for one in c)
+        e = tuple(np.full(one.shape, np.nan) for one in e)
+    return Value(KIND_GEOMETRY, GeometrySpec(shape, c, e), False)
 
 
 def expect_geometry(v: Value, what: str = "il valore") -> GeometrySpec:

@@ -379,6 +379,11 @@ class Workspace:
             return external
         return self.value(line)
 
+    def clear_values(self) -> None:
+        """Forget every computed value: a setting they depend on changed
+        (the angle unit), not their texts."""
+        self._static.clear()
+
     # -- reading -----------------------------------------------------------
 
     def info(self, id: int) -> LineInfo | None:

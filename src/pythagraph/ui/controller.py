@@ -432,8 +432,14 @@ class Controller(QtCore.QObject):
 
     def apply_settings(self) -> None:
         """Dialog accepted: push settings into canvas and samplers, redraw."""
+        scale = builtins.angle_scale()
         self._apply_canvas_settings()
         self._apply_limits()
+        if builtins.angle_scale() != scale:
+            self.ws.update()  # the table columns too
+            self._push_table_errors()
+            self._push_rows()
+            self._sync_tables()
         self._resample_all()
         self._emit()
 
@@ -470,7 +476,10 @@ class Controller(QtCore.QObject):
         self.canvas.set_display_options(
             options, s.text_scale, s.width_scale, s.same_scale, s.lock_view
         )
+        scale = builtins.angle_scale()
         builtins.set_angle_unit(s.angle_unit)
+        if builtins.angle_scale() != scale:
+            self.ws.clear_values()  # ``sin(90)``, ``angle(...)``, ``rotate``
         if self.canvas3d is not None:
             self.canvas3d.set_display_options(s.text_scale, s.width_scale)
             self.canvas3d.set_grid_visible(s.show_grid)
@@ -682,6 +691,11 @@ class Controller(QtCore.QObject):
                 self._c3d.clear_scene()
             if crossing:
                 self._resample_all()  # rows edited while space was showing
+        if crossing:  # «si disegna solo nel piano» comes and goes
+            for id in self.ws.order():
+                info = self.ws.info(id)
+                if info is not None and info.error is None and self._is_geometry(info):
+                    self._refresh_row(id)
         self._last_mode = self.doc.mode
 
     # -- document editing ---------------------------------------------------------
@@ -1237,14 +1251,10 @@ class Controller(QtCore.QObject):
 
     def _kind_text(self, id: int, info: LineInfo) -> tuple[str, bool]:
         kind = info.result.plot_as or info.kind
+        if self._is_geometry(info):
+            return self._geometry_text(id, kind)
         if kind in (LineKind.VALUE, LineKind.VALUE_DEF):
             return self._value_text(id)
-        if kind is LineKind.GEOMETRY:
-            if self.doc.mode == "3d":
-                # Phase 14a: only ``segment``/``vector`` (SEGMENT_3D) are
-                # drawn in space, on the z = 0 plane.
-                return strings.ROW_GEOMETRY_3D, False
-            return self._geometry_text(id)
         if kind in (LineKind.IMPLICIT, LineKind.INEQUALITY):
             payload = self._geoms.get(id)
             status = getattr(payload, "status", None)
@@ -1293,9 +1303,7 @@ class Controller(QtCore.QObject):
             return f"= colore ({', '.join(str(round(c, 3)) for c in value.data)})"
         if value.kind == KIND_FUNCTION:
             return "= funzione"
-        if value.kind == KIND_GEOMETRY:
-            return ""  # objects carry no text of their own (phase 14a)
-        return ""
+        return ""  # geometry objects included: no text of their own
 
     @staticmethod
     def _format_number(v: float) -> str:
@@ -1311,8 +1319,23 @@ class Controller(QtCore.QObject):
         if info is None or info.error is not None:
             return False
         kind = info.result.plot_as or info.kind
-        pool = DRAWABLE3D if self.doc.mode == "3d" else DRAWABLE
-        return kind in pool
+        if self.doc.mode == "3d":
+            return kind in DRAWABLE3D
+        return kind in DRAWABLE or self._is_geometry(info)
+
+    def _is_geometry(self, info: LineInfo) -> bool:
+        """Rows handled as geometry (phase 14a): a call to a geometric
+        function, or any value that turns out to be an object, like
+        ``c = f((1, 2))`` with ``f(P) = circle(P, 1)``."""
+        kind = info.result.plot_as or info.kind
+        if kind in _GEOMETRY_KINDS:
+            return True
+        if kind not in (LineKind.VALUE, LineKind.VALUE_DEF):
+            return False
+        try:
+            return self.ws.value(info.id).kind == KIND_GEOMETRY
+        except Exception:  # noqa: BLE001 - ``_value_text`` reports it
+            return False
 
     def _view_state(self) -> tuple[float, float, float, float, float, float]:
         view = self.canvas.view
@@ -1341,12 +1364,19 @@ class Controller(QtCore.QObject):
             kind = info.result.plot_as or info.kind
             if kind not in (LineKind.EXPLICIT_Y, LineKind.EXPLICIT_X):
                 self._forget_features(id)
-            if kind in _GEOMETRY_KINDS:
+            if self._is_geometry(info):
                 # Phase 14a: cheap geometry, computed here (not in the
                 # worker) so the figure follows the mouse; rebuilt on
                 # every view change.
-                self._geoms[id] = self._geometry_payload(id)
+                self._seq[id] = self._seq.get(id, 0) + 1  # drop late results
+                self._traces.pop(id, None)
+                payload = self._geometry_payload(id)
+                if payload is None:
+                    self._geoms.pop(id, None)
+                else:
+                    self._geoms[id] = payload
                 self._rebuild_drawable(id)
+                self._schedule_emit()  # no worker answer will do it
                 continue
             if kind is LineKind.STAT_PLOT:
                 # Cheap geometry: computed here, not in the worker.
@@ -1486,20 +1516,22 @@ class Controller(QtCore.QObject):
             value = self.ws.value(id)
         except MathError:
             return None
+        except Exception:  # a bug of ours must not stop the other rows
+            traceback.print_exc()
+            return None
         if value.kind == KIND_GEOMETRY:
             segs, groups = geometry_segments(value.data, self._geometry_bounds())
             return CurveResult(segs, groups, np.zeros(0, dtype=np.float64))
-        if value.kind == KIND_POINT and not value.is_list:
-            coords = value.data[:2]
-            cols = [np.asarray(c, dtype=np.float64).reshape(-1) for c in coords]
-            if not cols or min(c.size for c in cols) == 0:
-                return None
-            pts = np.stack(cols, axis=1)[:1]
+        if value.kind == KIND_POINT and len(value.data) == 2:
+            cols = np.broadcast_arrays(
+                *[np.asarray(c, dtype=np.float64).reshape(-1) for c in value.data]
+            )
+            pts = np.stack(cols, axis=1)
             keep = np.isfinite(pts).all(axis=1)
             return PointResult(pts[keep])
         return None
 
-    def _geometry_text(self, id: int) -> tuple[str, bool]:
+    def _geometry_text(self, id: int, kind: LineKind) -> tuple[str, bool]:
         """Text under a geometry row: coordinates for points, nothing
         for objects, «non definito» when the solution is missing."""
         try:
@@ -1509,17 +1541,16 @@ class Controller(QtCore.QObject):
         except Exception:  # a bug of ours: never leave the old message
             traceback.print_exc()
             return strings.ROW_CALC_FAILED, True
-        if value.kind == KIND_GEOMETRY:
-            return "", False
-        if value.kind == KIND_POINT:
-            cols = [np.asarray(c, dtype=np.float64).reshape(-1) for c in value.data[:2]]
-            if not cols or min(c.size for c in cols) == 0:
-                return "", False
-            x, y = float(cols[0][0]), float(cols[1][0])
-            if not (math.isfinite(x) and math.isfinite(y)):
+        if kind is LineKind.SEGMENT_3D and value.kind == KIND_POINT:
+            return "", False  # two points in space: drawn by the 3D canvas
+        if value.kind in (KIND_GEOMETRY, KIND_POINT):
+            data = value.data.coords if value.kind == KIND_GEOMETRY else value.data
+            if not value.is_list and not all(np.isfinite(c).all() for c in data):
                 return strings.ROW_GEOMETRY_UNDEFINED, False
-            return f"= ({self._format_number(x)}, {self._format_number(y)})", False
-        return "", False
+            plane = value.kind == KIND_GEOMETRY or len(value.data) == 2
+            if self.doc.mode == "3d" and plane and kind is not LineKind.SEGMENT_3D:
+                return strings.ROW_GEOMETRY_3D, False
+        return self._format_value(value), False
 
     def _rebuild_drawable(self, id: int) -> None:
         item = self.doc.item(id)
@@ -1568,7 +1599,7 @@ class Controller(QtCore.QObject):
         elif isinstance(payload, CurveResult) and (
             kind in _TRACE_KINDS
             or kind is LineKind.DISTRIBUTION
-            or kind in _GEOMETRY_KINDS  # phase 14a: object outlines
+            or self._is_geometry(info)  # phase 14a: object outlines
         ):
             dash_on, dash_off = _dash_params(item.style)
             self._specs[id] = [
@@ -2044,6 +2075,8 @@ class Controller(QtCore.QObject):
         if best_id is None:
             self._set_selected(None)
             return False
+        if best_id not in self._traces:
+            return False  # an object has no function to follow (phase 14a)
         self._trace_id = best_id
         self._trace_grid_px = None
         self._trace_t = None

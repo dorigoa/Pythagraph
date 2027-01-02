@@ -15,6 +15,7 @@ import math
 
 import numpy as np
 
+from ..core.geometry import arc_angles
 from ..core.values import GeometrySpec
 
 ARC_SEGMENTS = 256
@@ -76,7 +77,7 @@ def _two_point(spec: GeometrySpec) -> tuple[np.ndarray, np.ndarray]:
 def _polygon(spec: GeometrySpec) -> tuple[np.ndarray, np.ndarray]:
     xs = np.asarray(spec.coords[0], dtype=np.float64).reshape(-1)
     ys = np.asarray(spec.coords[1], dtype=np.float64).reshape(-1)
-    if xs.size < 2 or not (math.isfinite(xs).all() and math.isfinite(ys).all()):
+    if xs.size < 2 or not (np.isfinite(xs).all() and np.isfinite(ys).all()):
         return _empty()
     pts = np.stack([xs, ys], axis=1)
     closed = np.vstack([pts, pts[:1]])  # the closing side is included
@@ -84,30 +85,21 @@ def _polygon(spec: GeometrySpec) -> tuple[np.ndarray, np.ndarray]:
 
 
 def _circle_arc(spec: GeometrySpec, full: bool) -> tuple[np.ndarray, np.ndarray]:
-    vals = tuple(float(c.reshape(-1)[0]) for c in spec.coords)
-    extra = float(spec.extra[0].reshape(-1)[0]) if spec.extra else math.nan
+    vals = _coords(spec)
+    radius = float(spec.extra[0].reshape(-1)[0]) if spec.extra else math.nan
+    if vals is None or not math.isfinite(radius) or radius <= 0.0:
+        return _empty()
+    cx, cy = vals[-2:]  # first in a circle, last in an arc
     if full:
-        if len(vals) < 2 or not all(math.isfinite(v) for v in vals[:2]):
-            return _empty()
-        if not math.isfinite(extra) or extra <= 0.0:
-            return _empty()
-        cx, cy = vals[0], vals[1]
         theta = np.linspace(0.0, 2.0 * math.pi, ARC_SEGMENTS + 1)
     else:
-        if len(vals) < 8 or not all(math.isfinite(v) for v in vals + [extra]):
+        angles = arc_angles(spec)
+        if angles is None:
             return _empty()
-        if extra <= 0.0:
-            return _empty()
-        px, py, qx, qy, rx, ry, cx, cy = vals
-        tp = math.atan2(py - cy, px - cx)
-        tq = math.atan2(qy - cy, qx - cx)
-        tr = math.atan2(ry - cy, rx - cx)
-        two_pi = 2.0 * math.pi
-        ccw = ((tq - tp) % two_pi) <= ((tr - tp) % two_pi)
-        sweep = (tr - tp) % two_pi if ccw else ((tr - tp) % two_pi) - two_pi
-        theta = tp + np.linspace(0.0, sweep, ARC_SEGMENTS + 1)
+        start, sweep, _radius = angles
+        theta = start + np.linspace(0.0, sweep, ARC_SEGMENTS + 1)
     pts = np.stack(
-        [cx + extra * np.cos(theta), cy + extra * np.sin(theta)], axis=1
+        [cx + radius * np.cos(theta), cy + radius * np.sin(theta)], axis=1
     )
     return _polyline(pts)
 

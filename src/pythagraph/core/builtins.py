@@ -480,10 +480,11 @@ def _distance(args: list[Value], ctx: BuiltinCtx) -> Value:
     pa, pb = expect_point(args[0], "distance"), expect_point(args[1], "distance")
     if len(pa) != len(pb):
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    total = np.zeros(np.broadcast(*[c for c in pa + pb]).shape)
+    total = np.zeros(1)
     for ca, cb in zip(pa, pb):
+        a, b = align(ca, cb)  # two lists: as long as the shorter one
         with np.errstate(all="ignore"):
-            total = total + (ca - cb) ** 2
+            total = total + (a - b) ** 2
     with np.errstate(all="ignore"):
         out = np.sqrt(total)
     return numeric(out)
@@ -506,11 +507,13 @@ def _triangle(args: list[Value], ctx: BuiltinCtx) -> Value:
     pts = [expect_point(a, "triangle") for a in args]
     if len({len(p) for p in pts}) != 1:
         raise MathError("i punti devono avere lo stesso numero di coordinate")
-    coords = tuple(np.stack([p[k] for p in pts], axis=0) for k in range(len(pts[0])))
-    return point(
-        tuple(np.atleast_2d(c) for c in coords), args[0].is_list or args[1].is_list
-        or args[2].is_list
+    if any(a.is_list for a in args):
+        raise MathError("triangle ammette tre punti singoli, non una lista")
+    coords = tuple(
+        np.stack(np.broadcast_arrays(*[p[k] for p in pts]), axis=0)
+        for k in range(len(pts[0]))
     )
+    return point(coords, True)
 
 
 def _channel(x: np.ndarray, name: str) -> float:
