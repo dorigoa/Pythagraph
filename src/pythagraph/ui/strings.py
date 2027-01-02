@@ -94,6 +94,12 @@ EDITOR_TEXT = "&Testo"
 EDITOR_VISUAL = "&Visuale (in prova)"
 ROW_T_RANGE = "intervallo di t"
 ROW_LABEL = "etichetta"
+# -- on-screen keyboard (phase 13c) --------------------------------------------
+KEYPAD_TOGGLE = "Tastiera su schermo"
+KEYPAD_CLOSE = "Chiudi la tastiera"
+KEYPAD_PAGE2 = "altre funzioni"
+KEYPAD_PAGE1 = "tasti base"
+KEYPAD_PIECEWISE = "a tratti"
 
 # -- 3D mode (phase 10) ---------------------------------------------------------
 MODE_2D = "Piano &2D"

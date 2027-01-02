@@ -452,3 +452,68 @@ math-field::part(virtual-keyboard-toggle) {
 .terrors:empty {
   display: none;
 }
+
+/* -- phase 13c: on-screen keyboard -------------------------------------------- */
+
+#keypadbar {
+  position: fixed;
+  right: 8px;
+  bottom: 6px;
+  z-index: 20;
+}
+
+.kbclose {
+  border: 1px solid var(--pg-border);
+  border-radius: 4px;
+  background: var(--pg-base);
+  color: var(--pg-text);
+  font-size: 16px;
+  padding: 3px 10px;
+  cursor: pointer;
+}
+
+.kbclose:hover {
+  background: var(--pg-hover);
+}
+
+#keypad {
+  position: fixed;
+  right: 8px;
+  bottom: 42px;
+  z-index: 20;
+  max-width: 420px;
+  padding: 6px;
+  border: 1px solid var(--pg-border);
+  border-radius: 6px;
+  background: var(--pg-base);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+.kbpage {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  max-width: 408px;
+}
+
+.kbkey,
+.kbswap {
+  min-width: 30px;
+  border: 1px solid var(--pg-border);
+  border-radius: 4px;
+  background: var(--pg-window);
+  color: var(--pg-text);
+  font-size: 14px;
+  padding: 4px 7px;
+  cursor: pointer;
+}
+
+.kbkey:hover,
+.kbswap:hover {
+  background: var(--pg-hover);
+}
+
+.kbswap {
+  font-size: 12px;
+  color: var(--pg-muted);
+}

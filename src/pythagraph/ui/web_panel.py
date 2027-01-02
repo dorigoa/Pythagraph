@@ -151,6 +151,12 @@ def _config_labels() -> dict[str, object]:
         "plot_modes": [list(pair) for pair in strings.TABLE_PLOT_MODES],
         "locks": [list(pair) for pair in strings.TABLE_LOCKS],
         "cells_error": strings.TABLE_ERRORS_COUNT,
+        # on-screen keyboard
+        "keypad": strings.KEYPAD_TOGGLE,
+        "keypad_close": strings.KEYPAD_CLOSE,
+        "keypad_page2": strings.KEYPAD_PAGE2,
+        "keypad_page1": strings.KEYPAD_PAGE1,
+        "keypad_piecewise": strings.KEYPAD_PIECEWISE,
     }
 
 
