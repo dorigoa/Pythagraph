@@ -91,7 +91,7 @@
 
 ## Decisioni
 
-- `main` contiene le fasi 1-13c; la 14a è sul branch `fase-14a`, poi 14b.
+- `main` contiene le fasi 1-14a; la prossima è la 14b.
 - (14a) **Nessun motore separato**: ogni oggetto è una riga; il
   risultato (punto o oggetto) decide il disegno, non la sintassi.
   `segment`/`vector` senza nome restano `SEGMENT_3D` ma disegnabili
