@@ -109,6 +109,10 @@ class PanelApi(Protocol):
 
     def set_slider_playing(self, id: int, playing: bool) -> None: ...
 
+    def move_slider(self, id: int, value: float) -> None:
+        """Playback: move the handle, unless the user is holding it."""
+        ...
+
     def refresh_table(self, id: int) -> None:
         """Repaint a table row after cells were written from the outside."""
         ...

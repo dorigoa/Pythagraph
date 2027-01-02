@@ -593,6 +593,8 @@ class WebPanel(QtWidgets.QWidget):
                 "table": self._table_payload(item.id),
             }
         assert isinstance(item, ExpressionItem)
+        if item.id in self._specs and item.slider is not None:
+            self._specs[item.id] = item.slider  # a new object after an undo
         if self._synced.get(item.id) != (item.text, item.latex):
             self._rewrite(item.id, item.text, item.latex)
         info, is_error = self._info.get(item.id, ("", False))
@@ -607,15 +609,12 @@ class WebPanel(QtWidgets.QWidget):
         }
         # Everything the controller pushes row by row is cached, so a
         # full sync (undo, file, switching panels) carries it all back.
-        slider = self._slider_payload(item.id)
-        if slider is not None:
-            payload["slider"] = slider
+        # The empty ones travel too, or the page would keep the old block.
+        payload["slider"] = self._slider_payload(item.id)
+        payload["regression"] = self._reg_state.get(item.id)
+        payload["missing"] = list(self._missing.get(item.id, ()))
         if item.id in self._options_state:
             payload["options"] = self._options_state[item.id]
-        if item.id in self._reg_state:
-            payload["regression"] = self._reg_state[item.id]
-        if item.id in self._missing:
-            payload["missing"] = list(self._missing[item.id])
         return payload
 
     # -- PanelApi: per-row updates ---------------------------------------------------
@@ -628,6 +627,9 @@ class WebPanel(QtWidgets.QWidget):
 
     def set_info(self, id: int, text: str, is_error: bool,
                  missing: tuple[str, ...]) -> None:
+        if (self._info.get(id) == (text, is_error)
+                and self._missing.get(id, ()) == tuple(missing)):
+            return  # a dragged slider refreshes every row: send the changes
         self._info[id] = (text, is_error)
         if missing:
             self._missing[id] = missing
@@ -718,6 +720,8 @@ class WebPanel(QtWidgets.QWidget):
             None if not text else
             {"text": text, "error": is_error, "button": show_button}
         )
+        if self._reg_state.get(id) == state:
+            return
         self._reg_state[id] = state
         self._send("patch", id, {"regression": state})
 
@@ -758,7 +762,7 @@ class WebPanel(QtWidgets.QWidget):
         popup.applied.connect(lambda s, i=id: self.style_applied.emit(i, s))
         self._popups[id] = popup
         x, y = self._style_pos.pop(id, (40, 40))
-        point = self._view.viewport().mapToGlobal(QtCore.QPoint(x, y))
+        point = self._view.mapToGlobal(QtCore.QPoint(x, y))
         popup.show_at(point)
 
     def format_slider(self, id: int, value: float) -> str:
@@ -766,9 +770,17 @@ class WebPanel(QtWidgets.QWidget):
 
     def set_slider_playing(self, id: int, playing: bool) -> None:
         spec = self._specs.get(id)
-        if spec is not None:
-            spec.playing = playing
+        if spec is None:
+            return
+        spec.playing = playing
         self._send("patch", id, {"slider": {"playing": playing}})
+
+    def move_slider(self, id: int, value: float) -> None:
+        """Playback: the page ignores it while the user holds the handle."""
+        if id not in self._specs:
+            return
+        self._slider_values[id] = value
+        self._send("patch", id, {"slider": {"value": value}})
 
     def refresh_table(self, id: int) -> None:
         """Repaint a table row after cells were written from the outside
@@ -875,7 +887,6 @@ class WebPanel(QtWidgets.QWidget):
         delta = -1 if direction == "up" else 1
         index = self._order.index(id) + delta
         if 0 <= index < len(self._order):
-            # A table has no editor field: the focus only scrolls to it.
             self.focus_row(self._order[index])
 
     def _on_focused(self, id: int) -> None:
@@ -892,14 +903,15 @@ class WebPanel(QtWidgets.QWidget):
     # -- phase 13c: slider messages -------------------------------------------
 
     def _on_slider(self, id: int, value: float, phase: str) -> None:
-        """One drag is one undo step: ``inizio`` grabs the handle (the
-        controller snapshots), ``mossa`` moves it, ``fine`` releases."""
+        """One drag is one undo step: ``inizio`` opens it (the controller
+        snapshots), ``mossa`` carries a value, ``fine`` closes it.  The
+        page sends ``inizio`` at the first movement, not at the click."""
         if phase == "inizio":
             self.slider_drag.emit(id, True)
-        if phase != "fine":
+        elif phase == "mossa":
+            self._slider_values[id] = value
             self.slider_value.emit(id, value)
-        if phase == "fine":
-            self.slider_value.emit(id, value)
+        elif phase == "fine":
             self.slider_drag.emit(id, False)
 
     def _on_slider_limits(self, id: int, field: str, text: str) -> None:
@@ -968,8 +980,8 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_table_cell(self, id: int, row: int, col: int, text: str) -> None:
         item = self._table_items.get(id)
-        if item is None:
-            return
+        if item is None or text == table_ops.cell_text(item, row, col):
+            return  # nothing changes: no undo step
 
         def mutate() -> None:
             accepted, structure = table_ops.edit_cell(
@@ -984,9 +996,9 @@ class WebPanel(QtWidgets.QWidget):
 
     def _on_table_paste(self, id: int, row: int, col: int, text: str) -> None:
         grid = table_ops.parse_paste(text)
-        if not grid:
+        item = self._table_items.get(id)
+        if not grid or item is None:
             return
-        item = self._table_items[id]
 
         def mutate() -> None:
             table_ops.paste_grid(item, grid, row, col, self._column_id)
@@ -1039,5 +1051,7 @@ class WebPanel(QtWidgets.QWidget):
             return
         if not ids or sorted(ids) != sorted(self._order):
             return  # not the rows of this document: ignore
+        if ids == self._order:
+            return  # dropped where it was: no undo step
         self._order = ids
         self.order_changed.emit(ids)

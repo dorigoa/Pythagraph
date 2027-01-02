@@ -18,6 +18,7 @@ const TABLE_COL_W = 96;
 appliers.tableBuild = tableBuild;
 appliers.table = applyTable;
 appliers.tableErrors = applyTableErrors;
+appliers.tableFocus = focusTable;
 
 function tableBuild(state) {
   const el = state.el;
@@ -26,9 +27,9 @@ function tableBuild(state) {
   const ui = {
     model: null,
     errors: { header: {}, cells: {} },
-    maxRows: 0,
     selCol: null,
-    editCell: null,
+    editCell: null, // the cell that had the focus last
+    wantCell: null, // Enter on the spare row: the cell below comes later
     rendered: new Map(), // grid row -> element
     scrollFrame: 0,
   };
@@ -37,7 +38,7 @@ function tableBuild(state) {
   handle.textContent = "⋮⋮";
   handle.title = labels.handle;
   handle.addEventListener("pointerdown", (event) => startDrag(state, event));
-  el.appendChild(handle);
+  state.handle = handle; // startDrag listens on it
 
   const toolbar = document.createElement("div");
   toolbar.className = "ttoolbar";
@@ -69,7 +70,7 @@ function tableBuild(state) {
   for (const [key, text] of labels.locks) addOption(ui.lockSel, key, text);
   ui.lockSel.addEventListener("change", () => sendColumnOptions(state));
 
-  toolbar.append(del, addRow, addCol, ui.colSel, ui.plotSel, ui.lockSel);
+  toolbar.append(handle, del, addRow, addCol, ui.colSel, ui.plotSel, ui.lockSel);
   el.appendChild(toolbar);
 
   ui.scroll = document.createElement("div");
@@ -88,6 +89,18 @@ function tableBuild(state) {
       if (!text) return;
       event.preventDefault();
       event.stopPropagation();
+      const input = document.activeElement;
+      const inCell = ui.sizer.contains(input);
+      // A single value is ordinary typing, at the caret.
+      if (inCell && !/[\t\r\n;,]/.test(text)) {
+        const from = input.selectionStart;
+        if (!input.readOnly) {
+          input.setRangeText(text, from, input.selectionEnd, "end");
+        }
+        return;
+      }
+      // What was being typed in the cell gives way to the pasted text.
+      if (inCell) cleanValue.set(input, input.value);
       const cell = ui.editCell || [0, 0];
       send("table_paste", state.id, cell[0], cell[1], text);
     },
@@ -99,8 +112,8 @@ function tableBuild(state) {
   ui.errorsEl.className = "terrors";
   el.appendChild(ui.errorsEl);
 
-  wireCellEvents(state);
   state.tableBox = ui;
+  wireCellEvents(state);
 }
 
 function addOption(select, value, text) {
@@ -124,6 +137,7 @@ function wireCellEvents(state) {
     const input = event.target;
     if (!input.classList || !input.classList.contains("tcell")) return;
     commitCell(state, input);
+    if (!ui.sizer.contains(event.relatedTarget)) send("focused", -1);
   });
 
   ui.sizer.addEventListener("keydown", (event) => {
@@ -133,17 +147,22 @@ function wireCellEvents(state) {
     const col = Number(input.dataset.col);
     if (event.key === "Enter") {
       event.preventDefault();
-      commitCell(state, input);
-      focusCell(state, row + 1, col);
+      const sent = commitCell(state, input);
+      // On the spare row the next one exists only when Python answers.
+      if (!focusCell(state, row + 1, col) && sent) ui.wantCell = [row + 1, col];
     } else if (event.key === "ArrowUp" || event.key === "ArrowDown") {
       event.preventDefault();
-      focusCell(state, row + (event.key === "ArrowUp" ? -1 : 1), col);
+      const up = event.key === "ArrowUp";
+      // Nowhere to go inside the table: the neighbouring row.
+      if (!focusCell(state, row + (up ? -1 : 1), col)) {
+        send("move", state.id, up ? "up" : "down");
+      }
     } else if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
       // The caret moves inside the text, unless it sits at the edge.
       const atEdge =
         event.key === "ArrowLeft"
           ? input.selectionStart === 0
-          : input.selectionStart === input.value.length;
+          : input.selectionEnd === input.value.length;
       if (!atEdge) return;
       event.preventDefault();
       focusCell(state, row, col + (event.key === "ArrowLeft" ? -1 : 1));
@@ -162,20 +181,44 @@ function cellText(state, row, col) {
   return dataRow && col < dataRow.length ? dataRow[col] : "";
 }
 
+/* Sends the cell when it was edited; true when something left.  The page
+ * keeps its own copy up to date: Python answers only when the shape of the
+ * table changes. */
 function commitCell(state, input) {
   const row = Number(input.dataset.row);
   const col = Number(input.dataset.col);
-  if (input.value === cellText(state, row, col)) return;
-  send("table_cell", state.id, row, col, input.value);
+  const text = input.value;
+  if (!cleanValue.has(input) || text === cleanValue.get(input)) return false;
+  cleanValue.set(input, text);
+  const model = state.tableBox.model;
+  if (col < model.columns.length) {
+    if (row === 0) model.columns[col].header = text;
+    else if (row <= model.rows.length) {
+      const cells = model.rows[row - 1];
+      while (cells.length <= col) cells.push("");
+      cells[col] = text;
+    }
+  }
+  send("table_cell", state.id, row, col, text);
+  return true;
+}
+
+/* The controller asks for the focus on the whole table (new table, arrows
+ * from a neighbouring row). */
+function focusTable(state) {
+  const ui = state.tableBox;
+  if (ui.sizer.contains(document.activeElement)) return;
+  const cell = ui.editCell || [0, 0];
+  if (!focusCell(state, cell[0], cell[1])) focusCell(state, 0, 0);
 }
 
 function focusCell(state, row, col) {
   const ui = state.tableBox;
   const model = ui.model;
-  if (!model) return;
+  if (!model) return false;
   const totalRows = model.rows.length + 2;
   const totalCols = model.columns.length + 1;
-  if (row < 0 || col < 0 || row >= totalRows || col >= totalCols) return;
+  if (row < 0 || col < 0 || row >= totalRows || col >= totalCols) return false;
   const top = row * TABLE_ROW_H;
   const st = ui.scroll.scrollTop;
   const height = ui.scroll.clientHeight;
@@ -185,7 +228,10 @@ function focusCell(state, row, col) {
   const input = ui.sizer.querySelector(
     `input.tcell[data-row="${row}"][data-col="${col}"]`
   );
-  if (input) input.focus();
+  if (!input) return false;
+  input.focus();
+  input.select(); // typing replaces the cell, as in a spreadsheet
+  return true;
 }
 
 function scheduleRender(state) {
@@ -213,35 +259,51 @@ function renderTable(state) {
   const first = Math.max(0, Math.floor(st / TABLE_ROW_H) - 2);
   const last = Math.min(totalRows - 1, Math.ceil((st + viewH) / TABLE_ROW_H) + 2);
 
-  for (const [key, el] of Array.from(ui.rendered)) {
-    const row = Number(key);
-    if (row < first || row > last) {
-      el.remove();
-      ui.rendered.delete(key);
-    }
+  for (const [row, el] of Array.from(ui.rendered)) {
+    if (row >= first && row <= last) continue;
+    // The cell being edited stays, even when it scrolls out of sight.
+    if (row < totalRows && el.contains(document.activeElement)) continue;
+    el.remove();
+    ui.rendered.delete(row);
   }
   for (let row = first; row <= last; row++) {
-    if (ui.rendered.has(String(row))) continue;
+    if (ui.rendered.has(row)) continue;
     const rowEl = document.createElement("div");
     rowEl.className = row === 0 ? "trow trow-header" : "trow";
     rowEl.style.top = `${row * TABLE_ROW_H}px`;
-    for (let col = 0; col < totalCols; col++) {
-      const input = document.createElement("input");
-      input.className = "tcell";
-      input.type = "text";
-      input.spellcheck = false;
-      input.dataset.row = String(row);
-      input.dataset.col = String(col);
-      input.value = cellText(state, row, col);
-      if (row > 0 && col < model.columns.length && model.columns[col].computed) {
-        input.readOnly = true; // computed column: the workspace decides
-        input.classList.add("tcomputed");
-      }
-      decorateError(state, input, row, col);
-      rowEl.appendChild(input);
-    }
-    ui.sizer.appendChild(rowEl);
-    ui.rendered.set(String(row), rowEl);
+    rowEl.dataset.row = String(row);
+    fillRow(state, rowEl, row);
+    // In order, because Tab follows the order of the elements.
+    let next = ui.sizer.firstElementChild;
+    while (next && Number(next.dataset.row) < row) next = next.nextElementSibling;
+    ui.sizer.insertBefore(rowEl, next);
+    ui.rendered.set(row, rowEl);
+  }
+}
+
+/* Brings a rendered row in line with the model: number of cells (the
+ * columns may have changed), values, read-only columns, errors. */
+function fillRow(state, rowEl, row) {
+  const columns = state.tableBox.model.columns;
+  const totalCols = columns.length + 1;
+  while (rowEl.children.length > totalCols) rowEl.lastElementChild.remove();
+  while (rowEl.children.length < totalCols) {
+    const input = document.createElement("input");
+    input.className = "tcell";
+    input.type = "text";
+    input.spellcheck = false;
+    input.dataset.row = String(row);
+    input.dataset.col = String(rowEl.children.length);
+    rowEl.appendChild(input);
+  }
+  for (let col = 0; col < totalCols; col++) {
+    const input = rowEl.children[col];
+    setInputValue(input, cellText(state, row, col));
+    // Computed column: the workspace decides.
+    const computed = row > 0 && col < columns.length && columns[col].computed;
+    input.readOnly = computed;
+    input.classList.toggle("tcomputed", computed);
+    decorateError(state, input, row, col);
   }
 }
 
@@ -265,26 +327,16 @@ function decorateError(state, input, row, col) {
 function applyTable(state, payload) {
   const ui = state.tableBox;
   if (!ui) return;
-  const hadFocus = ui.scroll.contains(document.activeElement);
   ui.model = { columns: payload.columns, rows: payload.rows };
   ui.errors = payload.errors || { header: {}, cells: {} };
-  ui.maxRows = payload.max_rows || 0;
   rebuildColumnSelect(state);
-  // Values come back from Python; the cell under the cursor keeps what
-  // the user is typing (it has not been committed yet).
-  for (const [, rowEl] of ui.rendered) {
-    for (const input of rowEl.querySelectorAll("input.tcell")) {
-      if (input === document.activeElement) continue;
-      const row = Number(input.dataset.row);
-      const col = Number(input.dataset.col);
-      const text = cellText(state, row, col);
-      if (input.value !== text) input.value = text;
-    }
-  }
   renderTable(state);
+  for (const [row, rowEl] of ui.rendered) fillRow(state, rowEl, row);
   updateErrorLabel(state);
-  if (hadFocus && ui.editCell) {
-    focusCell(state, ui.editCell[0], ui.editCell[1]);
+  const want = ui.wantCell;
+  ui.wantCell = null;
+  if (want && ui.sizer.contains(document.activeElement)) {
+    focusCell(state, want[0], want[1]);
   }
 }
 
@@ -293,7 +345,7 @@ function applyTableErrors(state, errors) {
   if (!ui) return;
   ui.errors = errors || { header: {}, cells: {} };
   for (const [, rowEl] of ui.rendered) {
-    for (const input of rowEl.querySelectorAll("input.tcell")) {
+    for (const input of rowEl.children) {
       decorateError(state, input, Number(input.dataset.row),
         Number(input.dataset.col));
     }

@@ -84,6 +84,8 @@ def split_csv(text: str) -> tuple[list[str], list[list[str]]]:
 
 def is_expression_header(text: str) -> bool:
     """True when a header computes the column (a read-only cell)."""
+    if not text.strip():
+        return False
     kind, _error = split_header(text)
     return kind is not None and kind[0] == "expr"
 
@@ -100,6 +102,16 @@ def add_row(item: TableItem) -> bool:
     return True
 
 
+def cell_text(item: TableItem, row: int, col: int) -> str:
+    """Text of one grid cell (row 0 is the header); the spare row and
+    column are empty."""
+    if row < 0 or not 0 <= col < len(item.columns):
+        return ""
+    if row == 0:
+        return item.columns[col].header
+    return item.cell(row - 1, col) if row - 1 < len(item.rows) else ""
+
+
 def edit_cell(
     item: TableItem, row: int, col: int, text: str,
     factory: ColumnIDFactory,
@@ -111,11 +123,13 @@ def edit_cell(
         return False, False
     if row == 0:
         if col >= len(item.columns):
-            if not add_column(item, factory):
-                return False, False
+            add_column(item, factory)
+            item.columns[-1].header = text
             return True, True
         item.columns[col].header = text
-        return True, False
+        # The name also shows in the column list, and an expression makes
+        # the whole column read-only: the view rebuilds itself.
+        return True, True
     data_row = row - 1
     structure = False
     if col >= len(item.columns):

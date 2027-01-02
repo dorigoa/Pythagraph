@@ -111,7 +111,7 @@ class ExpressionPanel(QtWidgets.QScrollArea):
             index += 1
             if isinstance(item, TableItem):
                 assert isinstance(row, TableRow)
-                row.refresh()
+                row.set_item(item)
             else:
                 assert isinstance(row, ExpressionRow)
                 if row.editor_text() != item.text:
@@ -286,6 +286,11 @@ class ExpressionPanel(QtWidgets.QScrollArea):
         row = self.row(id)
         if row is not None:
             row.slider_row().set_playing(playing)
+
+    def move_slider(self, id: int, value: float) -> None:
+        row = self.row(id)
+        if row is not None:
+            row.slider_row().follow_value(value)
 
     def refresh_table(self, id: int) -> None:
         """Repaint a table after the controller wrote cells from outside."""

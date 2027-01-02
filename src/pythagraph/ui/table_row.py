@@ -54,12 +54,12 @@ class TableValueModel(QtCore.QAbstractTableModel):
     # -- Qt model ------------------------------------------------------------
 
     def rowCount(self, parent: QtCore.QModelIndex | QtCore.QPersistentModelIndex = None) -> int:  # type: ignore[assignment]
-        if parent.isValid():
+        if parent is not None and parent.isValid():
             return 0
         return len(self.item.rows) + 2  # header, data, one spare row
 
     def columnCount(self, parent: QtCore.QModelIndex | QtCore.QPersistentModelIndex = None) -> int:  # type: ignore[assignment]
-        if parent.isValid():
+        if parent is not None and parent.isValid():
             return 0
         return len(self.item.columns) + 1  # one spare column
 
@@ -100,9 +100,11 @@ class TableValueModel(QtCore.QAbstractTableModel):
     ) -> bool:
         if role != QtCore.Qt.ItemDataRole.EditRole or not index.isValid():
             return False
-        self.about_to_change.emit()
         col, row = index.column(), index.row()
         text = str(value)
+        if text == table_ops.cell_text(self.item, row, col):
+            return True  # Enter without an edit: no undo step
+        self.about_to_change.emit()
         if row == 0:
             if col >= len(self.item.columns):
                 self.append_column()
@@ -121,7 +123,10 @@ class TableValueModel(QtCore.QAbstractTableModel):
         if row - 1 == len(self.item.rows):
             if len(self.item.rows) >= MAX_TABLE_ROWS:
                 return False
+            # The spare row becomes real: a new spare one appears below it.
+            self.beginInsertRows(QtCore.QModelIndex(), row + 1, row + 1)
             self.item.rows.append([""] * len(self.item.columns))
+            self.endInsertRows()
         self.item.set_cell(row - 1, col, text)
         self.changed.emit()
         return True
@@ -349,8 +354,12 @@ class TableRow(QtWidgets.QWidget):
                 self.model.index(max(self.model.rowCount() - 1, 0), max(self.model.columnCount() - 1, 0)),
             )
 
-    def refresh(self) -> None:
+    def set_item(self, item: TableItem) -> None:
+        """The document may hold a new object for the same table (undo, a
+        file): without this the grid would keep editing the old one."""
         self.model.beginResetModel()
+        self.item = item
+        self.model.item = item
         self.model.endResetModel()
         self._sync_toolbar()
 

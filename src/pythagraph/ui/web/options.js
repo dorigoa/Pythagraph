@@ -15,7 +15,8 @@ appliers.missing = applyMissing;
 function initOptionsBox(state) {
   const box = document.createElement("div");
   box.className = "optionsbox";
-  const ui = { box, groups: {} };
+  box.hidden = true;
+  const ui = { box };
 
   // t interval (parametric and polar rows)
   ui.t = group(box, labels.t_range);
@@ -35,12 +36,14 @@ function initOptionsBox(state) {
   const vCap = caption(labels.v_range);
   ui.vMin = textField("0");
   ui.vMax = textField("1");
-  ui.mesh = check(labels.mesh, () => sendSurface(state));
-  ui.colormap = check(labels.colormap, () => sendSurface(state));
+  const mesh = check(labels.mesh, () => sendSurface(state));
+  const colormap = check(labels.colormap, () => sendSurface(state));
+  ui.mesh = mesh.input;
+  ui.colormap = colormap.input;
   ui.uv.append(
     uCap, ui.uMin, dash(), ui.uMax,
     vCap, ui.vMin, dash(), ui.vMax,
-    ui.mesh, ui.colormap
+    mesh.lab, colormap.lab
   );
   box.appendChild(ui.uv);
   for (const input of [ui.uMin, ui.uMax, ui.vMin, ui.vMax]) {
@@ -57,9 +60,10 @@ function initOptionsBox(state) {
 
   // point options (points)
   ui.pointGroup = group(box, "");
-  ui.pointGroup.group.hidden = true; // no caption: checkboxes only
-  ui.join = check(labels.point_join, () => sendPoint(state));
-  ui.fill = check(labels.point_fill, () => sendPoint(state));
+  const join = check(labels.point_join, () => sendPoint(state));
+  const fill = check(labels.point_fill, () => sendPoint(state));
+  ui.join = join.input;
+  ui.fill = fill.input;
   ui.shape = document.createElement("select");
   ui.shape.className = "pshape";
   ui.shape.tabIndex = -1;
@@ -70,7 +74,7 @@ function initOptionsBox(state) {
     ui.shape.appendChild(option);
   }
   ui.shape.addEventListener("change", () => sendPoint(state));
-  ui.pointGroup.group.append(ui.join, ui.fill, ui.shape);
+  ui.pointGroup.group.append(join.lab, fill.lab, ui.shape);
 
   state.el.appendChild(box);
   state.optionsBox = ui;
@@ -126,9 +130,10 @@ function check(text, onToggle) {
   lab.className = "optcheck";
   const input = document.createElement("input");
   input.type = "checkbox";
+  input.tabIndex = -1;
   input.addEventListener("change", onToggle);
   lab.append(input, document.createTextNode(text));
-  return input;
+  return { lab, input };
 }
 
 function sendRange(state) {
@@ -154,47 +159,42 @@ function sendPoint(state) {
 }
 
 /* One group per key; a key present with null hides its group.  A field
- * under the cursor is never rewritten (the controller may push while the
- * user types). */
+ * being typed in is never rewritten (setInputValue in panel.js). */
 function applyOptions(state, patch) {
   const ui = state.optionsBox;
   if (!ui) return;
-  const active = document.activeElement;
-  const setText = (input, text) => {
-    if (input !== active && input.value !== text) input.value = text;
-  };
   if ("t" in patch) {
     ui.t.group.hidden = patch.t === null || patch.t === undefined;
     if (patch.t) {
       ui.tMin.placeholder = patch.t_hint ? patch.t_hint[0] : "0";
       ui.tMax.placeholder = patch.t_hint ? patch.t_hint[1] : "1";
-      setText(ui.tMin, patch.t[0]);
-      setText(ui.tMax, patch.t[1]);
+      setInputValue(ui.tMin, patch.t[0]);
+      setInputValue(ui.tMax, patch.t[1]);
     }
   }
   if ("surface" in patch) {
     ui.uv.hidden = patch.surface === null || patch.surface === undefined;
     if (patch.surface) {
-      setText(ui.uMin, patch.surface.umin);
-      setText(ui.uMax, patch.surface.umax);
-      setText(ui.vMin, patch.surface.vmin);
-      setText(ui.vMax, patch.surface.vmax);
-      if (ui.mesh !== active) ui.mesh.checked = patch.surface.mesh;
-      if (ui.colormap !== active) ui.colormap.checked = patch.surface.colormap;
+      setInputValue(ui.uMin, patch.surface.umin);
+      setInputValue(ui.uMax, patch.surface.umax);
+      setInputValue(ui.vMin, patch.surface.vmin);
+      setInputValue(ui.vMax, patch.surface.vmax);
+      ui.mesh.checked = patch.surface.mesh;
+      ui.colormap.checked = patch.surface.colormap;
     }
   }
   if ("label" in patch) {
     ui.labelGroup.group.hidden = patch.label === null || patch.label === undefined;
     if (patch.label !== null && patch.label !== undefined) {
-      setText(ui.labelIn, patch.label);
+      setInputValue(ui.labelIn, patch.label);
     }
   }
   if ("point" in patch) {
     ui.pointGroup.group.hidden = patch.point === null || patch.point === undefined;
     if (patch.point) {
       ui.shape.value = patch.point.shape;
-      if (ui.join !== active) ui.join.checked = patch.point.join;
-      if (ui.fill !== active) ui.fill.checked = patch.point.fill;
+      ui.join.checked = patch.point.join;
+      ui.fill.checked = patch.point.fill;
     }
   }
   const anyVisible =

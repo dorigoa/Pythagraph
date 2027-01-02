@@ -94,9 +94,11 @@ class SliderRow(QtWidgets.QWidget):
             slider_math.travel(spec), spec.step
         )
         self._programmatic = True
-        self._min_edit.setText(_fmt(spec.min, self._decimals))
-        self._max_edit.setText(_fmt(spec.max, self._decimals))
-        self._step_edit.setText("" if spec.step is None else _fmt(spec.step, self._decimals))
+        self._min_edit.setText(slider_math.fmt(spec.min, self._decimals))
+        self._max_edit.setText(slider_math.fmt(spec.max, self._decimals))
+        self._step_edit.setText(
+            "" if spec.step is None else slider_math.fmt(spec.step, self._decimals)
+        )
         self._set_mode_index(spec.mode)
         self._speed_spin.setValue(spec.speed)
         if value is not None:
@@ -111,6 +113,11 @@ class SliderRow(QtWidgets.QWidget):
         self._programmatic = True
         self._slider.setValue(self._value_to_pos(value))
         self._programmatic = False
+
+    def follow_value(self, value: float) -> None:
+        """Playback: the handle follows, unless the user is holding it."""
+        if not self._slider.isSliderDown():
+            self.set_value(value)
 
     def set_playing(self, playing: bool) -> None:
         self._spec.playing = playing

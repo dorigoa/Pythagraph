@@ -141,13 +141,14 @@ function wireStyleMenu(state, button) {
   let timer = null;
   button.addEventListener("contextmenu", (event) => {
     event.preventDefault();
-    send("style_menu", state.id, event.clientX, event.clientY);
+    send("style_menu", state.id, Math.round(event.clientX),
+      Math.round(event.clientY));
   });
   button.addEventListener("pointerdown", (event) => {
     if (event.button !== 0) return;
     state.eyeLongFired = false;
-    const startX = event.clientX;
-    const startY = event.clientY;
+    const startX = Math.round(event.clientX);
+    const startY = Math.round(event.clientY);
     timer = window.setTimeout(() => {
       timer = null;
       state.eyeLongFired = true;
@@ -176,8 +177,6 @@ function wireStyleMenu(state, button) {
 
 function buildTableRow(state) {
   state.kind = "table";
-  removeEditor(state);
-  state.el.replaceChildren();
   appliers.tableBuild(state);
 }
 
@@ -223,12 +222,71 @@ function buildPlainInput(state) {
 // ---------------------------------------------------------------- events
 
 /* The field that had the focus last: the on-screen keyboard inserts into
- * it (keypad.js). */
+ * it (keypad.js).  A row state, or {input} for cells, limits and options. */
 let lastField = null;
 
 function rememberField(state) {
   lastField = state;
 }
+
+/* The small text fields (slider limits, options, table cells).  The value
+ * Python knows is kept aside: a field is "dirty" while the user is typing
+ * in it, and only then a patch must leave it alone. */
+const cleanValue = new WeakMap();
+
+function setInputValue(input, text) {
+  if (
+    input === document.activeElement &&
+    cleanValue.has(input) &&
+    input.value !== cleanValue.get(input)
+  ) {
+    return; // being typed in, not sent yet
+  }
+  if (input.value !== text) input.value = text;
+  cleanValue.set(input, text);
+}
+
+function isSmallField(el) {
+  return (
+    el instanceof HTMLInputElement &&
+    (el.type === "text" || el.type === "number") &&
+    !el.classList.contains("plain")
+  );
+}
+
+document.addEventListener("focusin", (event) => {
+  if (!isSmallField(event.target)) return;
+  cleanValue.set(event.target, event.target.value);
+  if (event.target.type === "text") rememberField({ input: event.target });
+});
+// "change" is the moment the value is sent (focus lost, or Enter); the
+// table cells commit by themselves (commitCell in table.js).
+document.addEventListener("change", (event) => {
+  if (isSmallField(event.target) && !event.target.classList.contains("tcell")) {
+    cleanValue.set(event.target, event.target.value);
+  }
+});
+
+// The browser sends no "change" for what the on-screen keyboard wrote.
+document.addEventListener("focusout", (event) => {
+  const el = event.target;
+  if (!isSmallField(el) || el.classList.contains("tcell")) return;
+  if (cleanValue.has(el) && el.value !== cleanValue.get(el)) {
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+});
+
+/* Ctrl+Z outside the formulas: first the typing not sent yet (the browser
+ * does it), then the application history. */
+document.addEventListener("keydown", (event) => {
+  if (event.defaultPrevented || !(event.ctrlKey || event.metaKey)) return;
+  const key = event.key.toLowerCase();
+  if (key !== "z" && key !== "y") return;
+  const el = event.target;
+  if (isSmallField(el) && el.value !== cleanValue.get(el)) return;
+  event.preventDefault();
+  send("command", key === "y" || event.shiftKey ? "redo" : "undo");
+});
 
 /* Undo and redo are the application's, never the field's own.  Returns
  * true when the key was handled. */
@@ -419,10 +477,11 @@ function onDragEnd(event) {
   if (scrollFrame) window.cancelAnimationFrame(scrollFrame);
   state.el.classList.remove("dragging");
   drag = null;
-  if (!moved) return;
+  if (!moved || event.type === "pointercancel") return;
   const el = state.el;
-  if (targetEl) container.insertBefore(el, targetEl);
-  else container.appendChild(el);
+  if (el.nextElementSibling === targetEl) return; // dropped where it was
+  container.insertBefore(el, targetEl); // null: at the end
+  if (state.mf) configureField(state.mf); // mounted again
   send("reorder", JSON.stringify(domOrder()));
 }
 
@@ -449,7 +508,8 @@ function applyItem(state, item) {
   }
   if ("visible" in item) {
     state.eye.style.background = item.visible ? item.color : "transparent";
-    state.eye.title = item.visible ? labels.hide : labels.show;
+    state.eye.title =
+      `${item.visible ? labels.hide : labels.show} — ${labels.style}`;
     state.el.classList.toggle("hidden-row", !item.visible);
   }
   if ("info" in item) {
@@ -490,9 +550,11 @@ function applyContent(state, item) {
 function doLoad(items) {
   // First drop the rows that left the document: then the others are
   // already in place and no field is moved (moving one loses the focus).
-  const wanted = new Set(items.map((item) => item.id));
+  const wanted = new Map(items.map((item) => [item.id, item]));
   for (const [id, state] of Array.from(rows)) {
-    if (!wanted.has(id)) {
+    const item = wanted.get(id);
+    // Another document may use the same id for the other kind of row.
+    if (!item || (state.kind !== null && state.kind !== item.kind)) {
       state.el.remove();
       rows.delete(id);
     }
@@ -504,7 +566,8 @@ function doLoad(items) {
       if (state.mf) configureField(state.mf); // mounted again
     }
     if (item.kind === "table") {
-      buildTableRow(state);
+      // Built once: an undo must not take the focus away from a cell.
+      if (state.kind !== "table") buildTableRow(state);
       appliers.table(state, item.table);
       return;
     }
@@ -522,13 +585,21 @@ function doFocus(id) {
   const state = rows.get(id);
   if (!state) return;
   state.el.scrollIntoView({ block: "nearest" });
+  if (state.kind === "table") {
+    appliers.tableFocus(state);
+    return;
+  }
   const field = state.mf || state.input;
   if (field) field.focus();
 }
 
 // ---------------------------------------------------------------- startup
 
-new QWebChannel(qt.webChannelTransport, (channel) => {
-  bridge = channel.objects.bridge;
-  send("ready");
+// Not before the other modules have registered themselves: Python answers
+// "ready" with the whole document.
+document.addEventListener("DOMContentLoaded", () => {
+  new QWebChannel(qt.webChannelTransport, (channel) => {
+    bridge = channel.objects.bridge;
+    send("ready");
+  });
 });

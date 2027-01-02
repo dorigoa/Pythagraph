@@ -50,7 +50,9 @@
 
 ### ui/panel_api.py
 - `PanelApi`: come 13b più `table_will_change(id)`, emesso **prima**
-  della modifica (lo snapshot dell'annullamento vive lì).
+  della modifica (lo snapshot dell'annullamento vive lì; a
+  `table_changed` il gruppo si chiude: una cella = un annullamento), e
+  `move_slider(id, valore)`: la maniglia segue l'animazione.
 
 ### ui/web_panel.py, ui/web/
 - `WebPanel(document=None)`: il documento genera gli id delle colonne
@@ -58,7 +60,8 @@
 - Ponte (JS→Python): 13b (`ready`, `changed`, `changed_text`,
   `blur_text`, `enter`, `backspace_empty`, `remove`, `move`, `focused`,
   `toggle`, `command`, `paste`) più 13c:
-  - slider: `slider(id, valore, fase)` con fase `inizio`/`mossa`/`fine`
+  - slider: `slider(id, valore, fase)` con fase `inizio` (al primo
+    movimento, non al clic)/`mossa` (la sola che porta il valore)/`fine`
     (un trascinamento = un passo di annullamento via `slider_drag`; al
     massimo un messaggio per `requestAnimationFrame`), `slider_limits(id,
     campo, testo)`, `slider_play(id, playing)`, `slider_mode(id, modo)`,
@@ -76,10 +79,14 @@
   `regression`, `missing`, `table` (intera, rev crescente), `tableErrors`.
 - JavaScript diviso: `panel.js` (nucleo, righe, campi, riordino),
   `slider.js`, `options.js`, `table.js`, `keypad.js`; ogni modulo si
-  registra in `handlers`, `appliers`, `boxHooks`.
+  registra in `handlers`, `appliers`, `boxHooks`; il ponte parte a
+  `DOMContentLoaded`, quando tutti sono registrati. I campi piccoli
+  (limiti, opzioni, celle) si scrivono solo con `setInputValue`, che non
+  tocca quello in cui l'utente sta scrivendo.
 
 ### ui/controller.py, ui/expression_panel.py, ui/main_window.py
-- `Controller._on_table_will_change(id)`: snapshot prima della modifica.
+- `Controller._push_rows()`: dopo annulla/apri rimanda slider e opzioni
+  di ogni riga (gli oggetti del documento sono nuovi).
 - `ExpressionPanel.table_will_change`: collega `TableRow.about_to_change`.
 - `MainWindow._editor_mode`: senza voce salvata il predefinito è
   «visuale» se Qt WebEngine c'è; «Testo» scelto resta.
@@ -94,12 +101,12 @@
   a `PanelApi` e lo implementa in entrambi i pannelli; 3) nel pannello
   testuale: widget in `ExpressionRow`/`ExpressionPanel`; nel visuale:
   campo nel payload di `_item_payload` + un applier in `panel.js`
-  (campo → funzione in `appliers`) + slot sul `_Bridge` se serve un
+  (campo → funzione in `appliers`, chiamata in `applyItem`) + slot sul `_Bridge` se serve un
   messaggio nuovo.
 - (13c) Slider: i calcoli puri stanno in `core/slider_math.py`;
   l'arrotondamento al passo vive nella pista a `divisions` gradini,
   come nel `QSlider` testuale. Durante il trascinamento la pagina
-  ignora il `value` dei patch; Python non rimanda la maniglia.
+  ignora il `value` dei patch.
 - (13c) Tabella: Python è l'unica fonte; ogni modifica passa da
   `table_ops` e annuncia `table_will_change` prima, `table_changed`
   dopo. La pagina renderizza solo le righe visibili (finestra around
@@ -114,9 +121,11 @@
 
 ## Problemi noti
 
-- La maniglia dello slider non si muove durante l'animazione (come nel
-  pannello testuale: il controller aggiorna il testo, non la maniglia).
-- `web_panel.py` (~1040 righe) e `controller.py` (~2590): da dividere.
+- `web_panel.py` (~1060 righe), `controller.py` (~2620) e `panel.js`
+  (~600): da dividere.
+- I limiti degli slider non hanno un passo di annullamento proprio.
+- Incolla: una sola colonna con la virgola decimale ("1,5" per riga)
+  viene letta come due colonne separate da virgola.
 - `latex_in.py` (~970 righe) ripete la grammatica di `parser.py`.
 - Se la pagina non arriva a `ready()` in 10 s o il processo web muore,
   si torna al testo con un avviso (l'impostazione resta «visuale»).

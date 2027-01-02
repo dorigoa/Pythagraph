@@ -317,14 +317,20 @@ class Controller(QtCore.QObject):
             self._c3d.panel = panel
         panel.sync_rows(self.doc.items)
         self._sync_workspace()
+        self._push_rows()
         for item in self.doc.items:
-            if isinstance(item, TableItem):
-                continue
-            self._refresh_row(item.id)
-            self._sync_options(item.id)
             payload = self._geoms.get(item.id)
             if isinstance(payload, RegressionResult):
                 self._apply_regression(item.id, payload)
+
+    def _push_rows(self) -> None:
+        """Values, slider and options of every row, changed or not.  After
+        an undo or a file the items are new objects: a row whose text is
+        the same would keep editing the ``SliderSpec`` of the old one."""
+        for item in self.doc.items:
+            if not isinstance(item, TableItem):
+                self._refresh_row(item.id)
+                self._sync_options(item.id)
 
     def start(self) -> None:
         """Push the initial document into the workspace and draw."""
@@ -398,7 +404,15 @@ class Controller(QtCore.QObject):
             self._apply_canvas_settings()
             changed = self.ws.update()
             self._after_update(changed)
+            self._push_rows()
             self._apply_mode()
+            if self.doc.mode != "3d":
+                # Style, visibility and intervals are not in the workspace:
+                # the rows they changed must be drawn again too.
+                for id in list(self._geoms):
+                    self._rebuild_drawable(id)
+                self._resample_all()
+                self._schedule_emit()
         finally:
             self._restoring = False
         if focus_id is not None:
@@ -570,6 +584,7 @@ class Controller(QtCore.QObject):
             self._apply_limits()
             changed = self.ws.update()
             self._after_update(changed)
+            self._push_rows()
             self._apply_mode(force=True)
         finally:
             self._restoring = False
@@ -727,7 +742,10 @@ class Controller(QtCore.QObject):
         self._before(("table", id))
 
     def _on_table_changed(self, id: int) -> None:
-        self._before(("table", id))  # same key: grouped, records nothing twice
+        # The snapshot is already taken (``_on_table_will_change``).  The
+        # group ends here: every cell is one undo step, however fast the
+        # user fills the next one.
+        self.history.end_group()
         self._touch()
         self._sync_timer.start(DEBOUNCE_MS)
 
@@ -1170,6 +1188,7 @@ class Controller(QtCore.QObject):
                 direction = 1
             self._play_dirs[item.id] = direction
             self._on_slider_value(item.id, value)
+            self.panel.move_slider(item.id, value)
             still_playing = still_playing or spec.playing
         if not still_playing:
             self._play_timer.stop()
@@ -1201,6 +1220,8 @@ class Controller(QtCore.QObject):
             self._expand_limits(id)
         else:
             self.panel.set_slider(id, None)
+        if (info.result.plot_as or info.kind) is not LineKind.REGRESSION:
+            self.panel.set_regression(id, "", False, False)
 
     def _kind_text(self, id: int, info: LineInfo) -> tuple[str, bool]:
         kind = info.result.plot_as or info.kind
@@ -1945,7 +1966,7 @@ class Controller(QtCore.QObject):
             self._trace_t = payload.t
             # Cache the curve at the grid points: the nearest one to the
             # cursor picks the parameter, whose value is then recomputed.
-            self._trace_grid_px = view.world_to_px(
+            self._trace_grid_px = self.canvas.view.world_to_px(
                 info.world(payload.t)[0].T
             )
         self._set_selected(best_id)

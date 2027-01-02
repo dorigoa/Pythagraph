@@ -61,7 +61,10 @@ def fmt(value: float, decimals: int) -> str:
     """Short text of a slider number: at most ``decimals`` places."""
     if abs(value) >= 1e6 or (value != 0.0 and abs(value) < 1e-6):
         return f"{value:.4g}"
-    return f"{value:.{decimals}f}".rstrip("0").rstrip(".") or "0"
+    text = f"{value:.{decimals}f}"
+    if "." in text:  # without decimals the zeros are digits: 10 is not 1
+        text = text.rstrip("0").rstrip(".")
+    return "0" if text in ("", "-0") else text
 
 
 def parse_number(text: str) -> tuple[float, bool]:

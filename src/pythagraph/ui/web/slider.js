@@ -5,7 +5,9 @@
  * `divisions` steps between min and max, and the step rounding lives in
  * the track itself.  A drag sends slider(id, value, phase) with phase
  * "inizio"/"mossa"/"fine" — one undo step — and at most one message per
- * animation frame.  Python never moves the handle while the user holds
+ * animation frame.  "inizio" leaves at the first movement: a click that
+ * moves nothing changes nothing.  The arrow keys do the same, one step
+ * each.  Python never moves the handle while the user holds
  * it: the "value" of a patch is ignored during the drag.
  */
 
@@ -15,6 +17,7 @@ appliers.slider = applySlider;
 function initSliderBox(state) {
   const box = document.createElement("div");
   box.className = "sliderbox";
+  box.hidden = true; // until Python says the row is a slider
   const ui = { box, data: null, dragging: false, raf: 0, pending: null };
 
   const line = document.createElement("div");
@@ -35,7 +38,9 @@ function initSliderBox(state) {
   }
 
   ui.playBtn = makeButton("splay", () => {
-    const playing = !(ui.data && ui.data.playing);
+    if (!ui.data) return;
+    const playing = !ui.data.playing;
+    ui.data.playing = playing; // Python sends no echo of it
     ui.playBtn.textContent = playing ? "⏸" : "▶";
     ui.playBtn.title = playing ? labels.slider_pause : labels.slider_play;
     send("slider_play", state.id, playing);
@@ -53,6 +58,7 @@ function initSliderBox(state) {
     ui.modeSel.appendChild(option);
   }
   ui.modeSel.addEventListener("change", () => {
+    if (ui.data) ui.data.mode = ui.modeSel.value;
     send("slider_mode", state.id, ui.modeSel.value);
   });
   line.appendChild(ui.modeSel);
@@ -69,6 +75,7 @@ function initSliderBox(state) {
     if (!Number.isFinite(value)) value = 1;
     value = Math.min(Math.max(value, 0.1), 20);
     ui.speedIn.value = String(value);
+    if (ui.data) ui.data.speed = value;
     send("slider_speed", state.id, value);
   });
   line.appendChild(ui.speedIn);
@@ -79,30 +86,34 @@ function initSliderBox(state) {
   ui.track.min = "0";
   ui.track.max = "1000";
   ui.track.value = "0";
-  ui.track.addEventListener("pointerdown", () => {
-    ui.dragging = true;
-    send("slider", state.id, posToValue(ui, Number(ui.track.value)), "inizio");
-  });
-  ui.track.addEventListener("input", () => {
-    if (!ui.dragging) return; // keyboard on the track: nothing, as in Qt
-    ui.pending = Number(ui.track.value);
-    if (ui.raf) return;
-    ui.raf = window.requestAnimationFrame(() => {
-      ui.raf = 0;
-      if (!ui.dragging || ui.pending === null) return;
-      send("slider", state.id, posToValue(ui, ui.pending), "mossa");
-      ui.pending = null;
-    });
-  });
-  window.addEventListener("pointerup", () => {
+  const flush = () => {
+    ui.raf = 0;
+    if (ui.pending === null) return;
+    const pos = ui.pending;
+    ui.pending = null;
+    send("slider", state.id, posToValue(ui, pos), "mossa");
+  };
+  const finish = () => {
     if (!ui.dragging) return;
+    if (ui.raf) window.cancelAnimationFrame(ui.raf);
+    flush(); // the last position, when its frame has not come yet
     ui.dragging = false;
-    if (ui.raf) {
-      window.cancelAnimationFrame(ui.raf);
-      ui.raf = 0;
-    }
+    window.removeEventListener("pointerup", finish);
+    window.removeEventListener("pointercancel", finish);
     send("slider", state.id, posToValue(ui, Number(ui.track.value)), "fine");
+  };
+  ui.track.addEventListener("input", () => {
+    const pos = Number(ui.track.value);
+    if (!ui.dragging) {
+      ui.dragging = true;
+      window.addEventListener("pointerup", finish);
+      window.addEventListener("pointercancel", finish);
+      send("slider", state.id, posToValue(ui, pos), "inizio");
+    }
+    ui.pending = pos;
+    if (!ui.raf) ui.raf = window.requestAnimationFrame(flush);
   });
+  ui.track.addEventListener("change", finish); // released, or a key
 
   box.append(line, ui.track);
   state.el.appendChild(box);
@@ -149,20 +160,21 @@ function applySlider(state, patch) {
   if (!ui) return;
   if (patch === null || patch === undefined) {
     ui.data = null;
-    ui.box.style.display = "none";
+    ui.box.hidden = true;
     return;
   }
+  if (!ui.data && !("min" in patch)) return; // a late update of a gone slider
   ui.data = Object.assign(ui.data || {}, patch);
   const data = ui.data;
-  ui.box.style.display = "";
+  ui.box.hidden = false;
+  if ("value" in patch && !("min" in patch)) {
+    moveHandle(ui, patch.value); // playback: only the handle
+    return;
+  }
 
-  const active = document.activeElement;
-  const setField = (input, text) => {
-    if (input !== active) input.value = text;
-  };
-  setField(ui.minIn, fmtNumber(data.min, data.decimals));
-  setField(ui.maxIn, fmtNumber(data.max, data.decimals));
-  setField(
+  setInputValue(ui.minIn, fmtNumber(data.min, data.decimals));
+  setInputValue(ui.maxIn, fmtNumber(data.max, data.decimals));
+  setInputValue(
     ui.stepIn,
     data.step === null || data.step === undefined
       ? ""
@@ -171,9 +183,11 @@ function applySlider(state, patch) {
   ui.playBtn.textContent = data.playing ? "⏸" : "▶";
   ui.playBtn.title = data.playing ? labels.slider_pause : labels.slider_play;
   if (ui.modeSel.value !== data.mode) ui.modeSel.value = data.mode;
-  setField(ui.speedIn, String(data.speed));
+  setInputValue(ui.speedIn, String(data.speed));
   ui.track.max = String(Math.max(data.divisions, 1));
-  if ("value" in patch && !ui.dragging) {
-    ui.track.value = String(valueToPos(ui, patch.value));
-  }
+  if ("value" in patch) moveHandle(ui, patch.value);
+}
+
+function moveHandle(ui, value) {
+  if (!ui.dragging) ui.track.value = String(valueToPos(ui, value));
 }
